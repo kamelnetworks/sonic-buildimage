@@ -48,16 +48,20 @@ PARSE = textwrap.dedent('''
     import json, sys
     from sonic_platform_base.sonic_xcvr.xcvr_api_factory import XcvrApiFactory
     rows = json.loads(sys.argv[1])
+    overrides = json.loads(sys.argv[2])
     eeprom = bytearray(0x200)
     eeprom[0x180:0x1f8] = b'\\xff' * (0x1f8 - 0x180)
     for offset, row in rows.items():
         eeprom[int(offset):int(offset) + 16] = bytes.fromhex(row)
+    for offset, value in overrides.items():
+        eeprom[int(offset)] = value
     api = XcvrApiFactory(lambda start, length: bytes(eeprom[start:start + length]),
                          lambda *args: True).create_xcvr_api()
     out = {'api': type(api).__name__ if api else None}
     if api:
         out['info'] = api.get_transceiver_info()
         out['dom'] = api.get_transceiver_dom_real_value()
+        out['thresholds'] = api.get_transceiver_threshold_info()
     print(json.dumps(out))
 ''')
 
@@ -98,10 +102,10 @@ class SonicPlatformCommonPatchSeriesTest(unittest.TestCase):
                 cwd=temporary, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, f'{name}: {result.stderr}')
 
-    def parse(self, tree):
+    def parse(self, tree, overrides=None):
         env = dict(os.environ, PYTHONPATH=f'{tree}:{PY_COMMON}', PYTHONDONTWRITEBYTECODE='1')
         result = subprocess.run(
-            [sys.executable, '-c', PARSE, json.dumps(EEPROM_ROWS)],
+            [sys.executable, '-c', PARSE, json.dumps(EEPROM_ROWS), json.dumps(overrides or {})],
             env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout.strip().splitlines()[-1])
@@ -127,6 +131,30 @@ class SonicPlatformCommonPatchSeriesTest(unittest.TestCase):
         self.assertAlmostEqual(dom['voltage'], 3.372, places=3)
         self.assertAlmostEqual(dom['tx1power'], 1.538, places=3)
         self.assertAlmostEqual(dom['rx1power'], -14.815, places=3)
+
+    def test_dwdm_sfp_without_8472_compliance_stays_unsupported(self):
+        # A0h byte 94 is zero: 0x0B does not declare SFF-8472 compliance and
+        # must keep the previous unsupported result.
+        with tempfile.TemporaryDirectory(prefix='platform-common-quilt-') as temporary:
+            self.patched_tree(temporary)
+            out = self.parse(temporary, {0x5e: 0x00})
+        self.assertIsNone(out['api'])
+
+    def test_dwdm_sfp_compliant_without_ddm_decodes_identity(self):
+        # Byte 94 still declares SFF-8472 compliance; byte 92 clears DDM.
+        with tempfile.TemporaryDirectory(prefix='platform-common-quilt-') as temporary:
+            self.patched_tree(temporary)
+            out = self.parse(temporary, {0x5c: 0x00})
+        self.assertEqual(out['api'], 'Sff8472Api')
+        info = out['info']
+        self.assertEqual(info['type'], 'DWDM-SFP/SFP+')
+        self.assertEqual(info['model'], 'HUA-SFP-10G-DWDM')
+        self.assertEqual(info['serial'].strip(), 'INEBA0060061')
+        self.assertEqual(out['dom']['temperature'], 'N/A')
+        self.assertEqual(out['dom']['voltage'], 'N/A')
+        self.assertEqual(out['dom']['tx1power'], 'N/A')
+        self.assertEqual(out['dom']['rx1power'], 'N/A')
+        self.assertEqual(set(out['thresholds'].values()), {'N/A'})
 
 
 if __name__ == '__main__':
