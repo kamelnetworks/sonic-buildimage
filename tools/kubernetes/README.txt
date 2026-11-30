@@ -6,25 +6,33 @@ socket, /dev, or host filesystem. No Kubernetes API token is mounted. Run source
 builds as the unprivileged builder user. Privilege is needed for nested containers,
 mounts and SONiC image assembly; use a dedicated build namespace and trusted source.
 
+The manifests are templates. Render them with the generic defaults below, or
+override the environment variables for a site:
+
+  SONIC_BUILD_NAMESPACE       namespace to create/use (sonic-build)
+  SONIC_BUILD_PVC             persistent workspace claim (sonic-work)
+  SONIC_BUILD_STORAGE_CLASS   StorageClass (unset: cluster default)
+  SONIC_BUILD_NODE            hostname for nodeSelector (unset: no nodeSelector)
+  SONIC_BUILD_WORKSPACE_GIB   PVC/emptyDir size and in-pod budget (150)
+
 Provision:
-  kubectl apply -f tools/kubernetes/builder.yaml
-  kubectl wait -n sonic-build --for=condition=Ready pod/sonic-builder --timeout=300s
+  tools/kubernetes/render.sh tools/kubernetes/builder.yaml | kubectl apply -f -
+  kubectl wait -n "${SONIC_BUILD_NAMESPACE:-sonic-build}" --for=condition=Ready pod/sonic-builder --timeout=300s
 
 The manifest requests 4 CPUs / 32 GiB RAM and limits 8 CPUs / 48 GiB RAM.
-It uses a 500 GiB ReadWriteOnce PVC through tera-compressed. Change the storage
-class and size for other clusters. Keep SONIC_WORKSPACE_BUDGET_GIB in the pod
-bootstrap in sync with the usable volume capacity. Each manifest writes its mode
-and budget to /etc/sonic-build-workspace.conf, which survives sudo environment
-filtering. Recreate existing pods to install this metadata before image builds.
-Worktree, artifacts and Docker layers persist
-across pod replacement. Delete only the pod to restart it; deleting the PVC can
-remove the complete workspace. Bootstrap package versions follow Ubuntu updates;
-record resolved image and package versions when measuring repeatability.
+It uses a ReadWriteOnce PVC sized by SONIC_BUILD_WORKSPACE_GIB. Leave
+SONIC_BUILD_STORAGE_CLASS unset to use the cluster default StorageClass. Each
+manifest writes its mode and the same workspace budget to
+/etc/sonic-build-workspace.conf, which survives sudo environment filtering.
+Recreate existing pods to install this metadata before image builds. Worktree,
+artifacts and Docker layers persist across pod replacement. Delete only the pod
+to restart it; deleting the PVC can remove the complete workspace. Bootstrap
+package versions follow Ubuntu updates; record resolved image and package
+versions when measuring repeatability.
 
-Docker's bridge MTU must match the pod eth0 MTU (1450 in this cluster), otherwise
-large transfers inside nested containers can stall. The daemon reads that value
-at startup. Keep overlay2 on a filesystem supporting d_type (the tested temporary
-workspace is XFS); do not put /var/lib/docker on overlayfs or NFS.
+Docker's bridge MTU must match the pod eth0 MTU, otherwise large transfers inside
+nested containers can stall. The daemon reads that value at startup. Keep overlay2
+on a filesystem supporting d_type; do not put /var/lib/docker on overlayfs or NFS.
 
 The manifests require the unified cgroup v2 hierarchy to be visible in the
 privileged pod. Docker's cgroup parent is set to the Kubernetes pod cgroup so
@@ -33,15 +41,11 @@ Docker can create siblings outside the pod and escape those aggregate limits.
 The bootstrap verifies the parent before starting the daemon.
 
 Stage source at /work/src/sonic-buildimage, owned by UID 1000:
-  git clone --recurse-submodules --branch kamel/202611-master \
-    https://github.com/kamelnetworks/sonic-buildimage.git /work/src/sonic-buildimage
-
-The three modified component branches are published in their Kamel forks. The
-supplied migration bundles provide an alternative way to seed their Git objects;
-see migration-status.txt for commits and bundles.
+  git clone --recurse-submodules <repository-url> /work/src/sonic-buildimage
 
 Run:
-  kubectl exec -n sonic-build sonic-builder -- sudo -u builder bash -lc \
+  kubectl exec -n "${SONIC_BUILD_NAMESPACE:-sonic-build}" sonic-builder -- \
+    sudo -u builder bash -lc \
     'cd /work/src/sonic-buildimage; tools/kubernetes/build.sh'
 
 PLATFORM defaults to marvell-teralynx. Pass PLATFORM=broadcom or PLATFORM=mellanox
@@ -65,8 +69,8 @@ Component example (run inside the pod as builder):
 
 Bookworm build passes are disabled for this initial Trixie component validation.
 Validate any required Bookworm images separately before treating a full hardware
-image as release-ready. Tests remain enabled. INCLUDE_FIPS=n preserves the existing Kamel CI policy
-using conventional cryptography packages. SONIC_CONFIG_BUILD_JOBS controls
+image as release-ready. Tests remain enabled. INCLUDE_FIPS=n preserves the CI
+policy using conventional cryptography packages. SONIC_CONFIG_BUILD_JOBS controls
 concurrent packages; SONIC_CONFIG_MAKE_JOBS controls concurrency within each package.
 The initial 2 x 4 setting gives large packages four compiler jobs while keeping
 total compilation concurrency within the pod's eight-CPU limit.
@@ -99,31 +103,31 @@ local work, append DOCKER_NO_CACHE_FLAG= to the script invocation to reuse Docke
 layers; use a fresh build for release validation. Debian artifact caches are keyed
 by SONiC build dependencies and persist in /work/cache.
 
-To restore the saved toolchain into a new pod before configuring the source:
-  gzip -dc ../build-support/cache/sonic-slave-trixie-727c90ef0e2.tar.gz | \
-    kubectl exec -i -n sonic-build sonic-builder -- docker load
+To restore a previously saved toolchain into a new pod before configuring the
+source:
+  gzip -dc <saved-slave-image.tar.gz> | \
+    kubectl exec -i -n "${SONIC_BUILD_NAMESPACE:-sonic-build}" sonic-builder -- docker load
 
 The archive checksum and image ID are saved alongside it. It is a build environment
 image, not a switch installer. Make verifies the computed slave tag and reuses the
 loaded image only while the Dockerfile and pinned inputs match. A cold build is not evidence
 of an incremental build speedup; measure both after the first successful image.
 
-preflight.yaml provides a separate temporary 70 GiB workspace to diagnose runtime
-and component compilation while persistent storage is unavailable. It is not an
-image-build workspace. Deleting that pod deletes its source, logs and build cache.
+preflight.yaml provides a separate temporary workspace sized by
+SONIC_BUILD_WORKSPACE_GIB to diagnose runtime and component compilation while
+persistent storage is unavailable. It is not an image-build workspace. Deleting
+that pod deletes its source, logs and build cache.
 
-An additional ephemeral-builder.yaml targets k8s-1 with a 150 GiB local workspace,
-750m CPU / 24 GiB memory requests and 8 CPU / 48 GiB memory limits. This is a
-cluster-specific fallback for component builds when the PVC cannot mount. Like
-the preflight pod, it is rejected for full-image targets: its total 150 GiB limit
-cannot provide 150 GiB free after source and Docker layers are present. Check node filesystem space
-and existing requests before using it. Kubernetes may evict it under disk pressure;
-copy logs and final artifacts out promptly. The persistent manifest remains the
-preferred configuration for repeatable builds and incremental caches.
+ephemeral-builder.yaml provides a local emptyDir workspace on the node selected by
+SONIC_BUILD_NODE (or any eligible node when unset). It uses the same workspace
+budget and 750m CPU / 24 GiB memory requests with 8 CPU / 48 GiB memory limits.
+This is a fallback for component builds when the PVC cannot mount. Like the
+preflight pod, it is rejected for full-image targets because its workspace is not
+persistent. Check node filesystem space and existing requests before using it.
+Kubernetes may evict it under disk pressure; copy logs and final artifacts out
+promptly. The persistent manifest remains the preferred configuration for
+repeatable builds and incremental caches.
 
-Validation checkpoint (2026-10-20): the Marvell Teralynx/Silverstone-x installer
-build completes with exit 0 in the preserved sonic-builder pod. Read-only payload,
-archive, Silverstone platform and nine exact-kernel-ABI module checks pass; the
-exported installer checksum matches the pod copy. See HANDOFF.txt for artifact
-paths, checksums and source provenance. DVS, hardware boot/module loading and
-other platform images remain pending. The PR remains draft.
+For GitHub Actions, define repository variables with the names above and pass
+them to the render step, for example SONIC_BUILD_NAMESPACE from
+${{ vars.SONIC_BUILD_NAMESPACE }}.
