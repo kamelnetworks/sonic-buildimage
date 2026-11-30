@@ -177,8 +177,10 @@ class _FakeStdout:
 class _FakePopen:
     def __init__(self, owner, cmd):
         self._owner = owner
-        data = owner.responses.get(cmd)
-        self.returncode = 0 if data is not None else 1
+        forced = getattr(owner, 'popen_returncodes', {}).get(cmd)
+        data = None if forced is not None else owner.responses.get(cmd)
+        self.returncode = forced if forced is not None else (
+            0 if data is not None else 1)
         self.stdout = _FakeStdout(owner, data.splitlines(True) if data else [])
 
     def wait(self):

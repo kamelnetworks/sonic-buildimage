@@ -381,6 +381,7 @@ def test_presence_changes_visible_at_next_psud_poll(bmc):
 # returns the same analog byte as the raw command would have.
 
 SDR_CMD = 'stdbuf -oL ipmitool sdr elist'
+SDR_PLAIN_CMD = 'ipmitool sdr elist'
 PSU_RAW = 'ipmitool raw 0x04 0x2D {}'
 
 
@@ -813,6 +814,20 @@ def test_raw_fallback_does_not_block_on_a_threaded_scan(bmc):
             if not helper._sensor_scan_running:
                 break
             time.sleep(0.01)
+
+
+def test_missing_stdbuf_falls_back_to_plain_sdr_elist(bmc):
+    captures = [(0x0f, 'PSUL_VOut', ' 78 c0 00 00', '12.00 Volts'),
+                (0x10, 'PSUL_COut', ' 0a c0 00 00', '3.00 Amps')]
+    configure(bmc, captures)
+    bmc.popen_returncodes = {SDR_CMD: 127}      # no stdbuf in the container
+    bmc.responses[SDR_PLAIN_CMD] = bmc.responses[SDR_CMD]
+    warm(bmc, captures)
+    assert SDR_CMD in bmc.calls and SDR_PLAIN_CMD in bmc.calls
+    forget_raw_cache()
+    bmc.calls.clear()
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+    assert bmc.calls == []
 
 
 def test_failed_scan_is_retried_after_the_window_not_every_read(bmc):
