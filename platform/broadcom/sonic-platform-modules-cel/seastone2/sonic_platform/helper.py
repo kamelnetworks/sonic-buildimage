@@ -41,8 +41,53 @@ CACHE_TTLS = (
     ("ipmitool fru list ", CACHE_TTL_READ),
     ("ipmitool fru print ", CACHE_TTL_READ),
 )
+# Bulk sensor snapshot (kamelnetworks/sonic-buildimage#214)
+#
+# #163 removed duplicate reads, but every remaining distinct sensor read was
+# still its own ipmitool process, and on this platform ipmitool startup plus
+# the KCS open cost ~0.17 s of CPU per process. psud polls ten PSU sensors per
+# 3-second cycle and thermalctld reads every fan speed and temperature once a
+# minute, so pmon burned 0.5-1.5 cores on process churn alone.
+#
+# `ipmitool sdr elist` returns every sensor (number, status and converted
+# reading) from one process, so a burst of `raw 0x04 0x2d <id>` reads is served
+# from one snapshot. The snapshot reports physical values, while psu.py,
+# thermal.py and fan.py read the raw analog byte; both are related by the
+# conversion this platform already applies (analog byte * scale), so the byte
+# is recovered by inverting that conversion. A converted reading only replaces
+# a raw read when it inverts to a whole byte in range; otherwise the read falls
+# back to the original raw command, so values and N/A-on-failure behaviour stay
+# exactly as before when the BMC scales a sensor differently.
+#
+# Discrete status sensors carry event bits rather than an analog value and are
+# not part of an SDR reading, so they keep their raw read.
+SENSOR_SNAPSHOT_CMD = "ipmitool sdr elist"
+SENSOR_SNAPSHOT_TTL = CACHE_TTL_READ
+_SENSOR_READ = re.compile(
+    r'^ipmitool raw 0x04 0x2d (?:0x([0-9a-f]{1,2})|([0-9]{1,3}))$')
+_SENSOR_NUMBER = re.compile(r'^\s*(?:0x([0-9a-f]+)|([0-9a-f]+)h|([0-9]+))\s*$')
+_FIRST_NUMBER = re.compile(r'[-+]?[0-9]+(?:\.[0-9]+)?')
+# sensor number -> physical value of one analog byte (psu.py / thermal.py /
+# fan.py formulas). Several candidates cover a BMC that already applies the
+# scaling in its SDR; the first one that yields a whole byte wins.
+ANALOG_SCALES = {
+    0x0d: (1.0,), 0x0e: (1.0,), 0x17: (1.0,), 0x18: (1.0,),  # PSU temps, C
+    0x0f: (0.1,), 0x19: (0.1,),                              # VOUT, V
+    0x10: (0.3,), 0x1a: (0.3,),                              # COUT, A
+    0x11: (5.0,), 0x1b: (5.0,),                              # POUT, W
+}
+ANALOG_SCALES.update({sid: (1.0,) for sid in
+                      (0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                       0x4c, 0x56)})                          # board/ASIC temps
+ANALOG_SCALES.update({sid: (150.0, 1.0) for sid in range(0x80, 0x88)})
+ANALOG_SCALES.update({sid: (100.0, 1.0) for sid in (0x8a, 0x8b)})  # PSU fans
+# A byte recovered from a two-decimal converted reading must be whole.
+_RAW_TOLERANCE = 0.02
+
 _cache = {}
 _presence_replies = {}
+_sensor_snapshot = None
+_sensor_pending = None
 _FRU_FIELD_COMMAND = re.compile(
     r"^(ipmitool fru (?:list|print) [0-9]+) \| grep "
     r"'(Board Part Number|Board Serial|Product Name|Product Serial)'\s*$")
@@ -55,6 +100,98 @@ def clear_cache():
     """Forgets every cached ipmitool reply."""
     _cache.clear()
     _presence_replies.clear()
+    _drop_sensor_snapshot()
+
+
+def _drop_sensor_snapshot():
+    global _sensor_snapshot, _sensor_pending
+    _sensor_snapshot = None
+    _sensor_pending = None
+
+
+def _sensor_read_id(key):
+    """Sensor number of a `raw 0x04 0x2d` read, or None."""
+    match = _SENSOR_READ.match(key)
+    if not match:
+        return None
+    hex_id, dec_id = match.groups()
+    return int(hex_id, 16) if hex_id else int(dec_id)
+
+
+def _sensor_number(text):
+    match = _SENSOR_NUMBER.match(text.strip().lower())
+    if not match:
+        return None
+    hex_id, suffixed, dec_id = match.groups()
+    if hex_id:
+        return int(hex_id, 16)
+    if suffixed:
+        return int(suffixed, 16)
+    return int(dec_id)
+
+
+def _parse_sdr_elist(output):
+    """Maps sensor number -> converted reading from `ipmitool sdr elist`."""
+    readings = {}
+    for line in output.splitlines():
+        fields = line.split('|')
+        if len(fields) < 5:
+            continue
+        sensor_id = _sensor_number(fields[1])
+        if sensor_id is None:
+            continue
+        value = _FIRST_NUMBER.search(fields[4])
+        if value is not None:
+            readings[sensor_id] = float(value.group())
+    return readings
+
+
+def _analog_byte(reading, scales):
+    """Recovers the analog byte from a converted SDR reading, or None."""
+    if reading is None:
+        return None
+    for scale in scales:
+        raw = reading / scale
+        rounded = int(round(raw))
+        if 0 <= rounded <= 0xFF and abs(raw - rounded) <= _RAW_TOLERANCE:
+            return rounded
+    return None
+
+
+def _snapshot_reply(sensor_id, now):
+    """
+    Answers one analog sensor read from the bulk snapshot when possible.
+
+    Returns (exit status, output) in the shape of a `raw 0x04 0x2d` reply,
+    or None to let the caller issue the original raw command.
+    """
+    global _sensor_snapshot, _sensor_pending
+    scales = ANALOG_SCALES.get(sensor_id)
+    if scales is None:
+        return None
+    snapshot = _sensor_snapshot
+    if snapshot is not None and snapshot[0] > now:
+        raw = _analog_byte(snapshot[1].get(sensor_id), scales)
+        return None if raw is None else (0, " {:02x} c0 00 00".format(raw))
+    # No usable snapshot. A single sensor read stays one raw call; the bulk
+    # read is only paid for once a second distinct sensor is asked for in
+    # this window, which is what the daemon cycles do and a one-off CLI read
+    # does not.
+    if _sensor_pending is not None and _sensor_pending[0] > now:
+        if _sensor_pending[1] == sensor_id:
+            return None
+    else:
+        _sensor_pending = (now + SENSOR_SNAPSHOT_TTL, sensor_id)
+        return None
+    ret, data = subprocess.getstatusoutput(SENSOR_SNAPSHOT_CMD)
+    # Expire from completion: the readings describe the BMC state as it was
+    # when the slow bulk command answered.
+    finished = time.monotonic()
+    readings = _parse_sdr_elist(data) if ret == 0 else {}
+    _sensor_snapshot = (finished + SENSOR_SNAPSHOT_TTL, readings)
+    _sensor_pending = None
+    raw = _analog_byte(readings.get(sensor_id), scales)
+    return None if raw is None else (0, " {:02x} c0 00 00".format(raw))
 
 
 def _observe_presence(key, result):
@@ -110,6 +247,7 @@ def run_ipmitool(cmd):
         # A threshold/power write or an unknown ipmitool command:
         # whatever is cached may describe the state before it.
         _cache.clear()
+        _drop_sensor_snapshot()
     # Known LED-only writes do not change sensors or FRU records. In
     # particular, cold thermalctld sets each drawer LED twice; clearing these
     # unrelated readings forces another set of serialized BMC requests.
@@ -118,6 +256,11 @@ def run_ipmitool(cmd):
         return subprocess.getstatusoutput(cmd)
 
     now = time.monotonic()
+    sensor_id = _sensor_read_id(key)
+    if sensor_id is not None:
+        reply = _snapshot_reply(sensor_id, now)
+        if reply is not None:
+            return reply
     entry = _cache.get(key)
     if entry is not None and entry[0] > now:
         return entry[1]
