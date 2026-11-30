@@ -2,9 +2,9 @@
 
 The platform scripts bind transceiver EEPROMs to the i2c device classes
 optoe1 (SFF-8436/8636 QSFP), optoe2 (SFF-8472 SFP) and optoe3 (CMIS
-QSFP-DD/OSFP, with page and bank select).  The SONiC kernel ships an
-optoe.ko that handles all three (CONFIG_EEPROM_OPTOE=m, see
-patches-sonic/driver-support-optoe*.patch in sonic-linux-kernel).
+QSFP-DD/OSFP, with page select).  The SONiC kernel ships an
+optoe.ko that handles all three (CONFIG_EEPROM_OPTOE=m, see the
+driver-support-optoe*.patch series in sonic-linux-kernel).
 
 The platform package used to build and install its own copy of optoe.c,
 written before optoe3 existed, into /lib/modules/<kver>/extra.  With
