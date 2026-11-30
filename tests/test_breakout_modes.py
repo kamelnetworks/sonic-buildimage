@@ -248,6 +248,60 @@ class SonixHwskuTest(unittest.TestCase):
         self.assertTrue(any("Ethernet0 (lanes 1,2) cannot be produced" in n for n in notes), notes)
 
 
+class HwskuDiscoveryTest(unittest.TestCase):
+    """Platform checks discover HWSKUs with either config source."""
+
+    def make_platform(self, hwskus):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        data = {"interfaces": {"Ethernet0": {
+            "index": "1,1,1,1", "lanes": "1,2,3,4",
+            "breakout_modes": {
+                "1x100G": ["Eth1/1"],
+                "4x25G[10G]": ["Eth1/1", "Eth1/2", "Eth1/3", "Eth1/4"],
+            },
+        }}}
+        with open(os.path.join(directory, "platform.json"), "w") as handle:
+            json.dump(data, handle)
+        for name, files in hwskus.items():
+            hwsku_dir = os.path.join(directory, name)
+            os.makedirs(hwsku_dir)
+            for filename, content in files.items():
+                with open(os.path.join(hwsku_dir, filename), "w") as handle:
+                    json.dump(content, handle)
+        return directory
+
+    def hwsku_json(self):
+        return {"interfaces": {"Ethernet0": {"default_brkout_mode": "1x100G"}}}
+
+    def test_platform_wide_discovers_hwsku_json_only(self):
+        platform_dir = self.make_platform({"SONIX": {"hwsku.json": self.hwsku_json()}})
+        report, _ = run_check(platform_dir)
+        self.assertEqual(report.errors, [])
+        self.assertTrue(any("SONIX: hwsku.json yields" in info for info in report.infos), report.infos)
+
+    def test_explicit_hwsku_json_only(self):
+        platform_dir = self.make_platform({"SONIX": {"hwsku.json": self.hwsku_json()}})
+        report = cbm.Report()
+        cbm.check_platform(platform_dir, report, only_hwsku="SONIX")
+        self.assertEqual(report.errors, [])
+        self.assertTrue(any("SONIX: hwsku.json yields" in info for info in report.infos), report.infos)
+
+    def test_explicit_hwsku_without_config_fails(self):
+        platform_dir = self.make_platform({"Empty": {}})
+        report = cbm.Report()
+        cbm.check_platform(platform_dir, report, only_hwsku="Empty")
+        self.assertTrue(any("Empty: neither port_config.ini nor hwsku.json" in error for error in report.errors),
+                        report.errors)
+
+    def test_missing_explicit_hwsku_fails(self):
+        platform_dir = self.make_platform({})
+        report = cbm.Report()
+        cbm.check_platform(platform_dir, report, only_hwsku="Missing")
+        self.assertTrue(any("no HWSKU directory named Missing" in error for error in report.errors),
+                        report.errors)
+
+
 class ConfigBcmTest(unittest.TestCase):
     def test_missing_flex_is_an_error(self):
         _, (plat,) = run_check(SEASTONE2)

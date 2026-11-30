@@ -9,7 +9,7 @@ script checks, without any SONiC runtime:
   ``portconfig.BreakoutCfg`` parses it; the alias list matches the number of
   child ports; equivalent parsed modes use the same aliases; the child
   port names of one interface never collide with another interface.
-* every HWSKU (a subdirectory with a ``port_config.ini``):
+* every HWSKU (a subdirectory with a ``port_config.ini`` or a ``hwsku.json``):
 
   - with ``hwsku.json``: the PORT table sonic-cfggen derives from
     ``platform.json`` + ``hwsku.json`` must agree with ``port_config.ini`` on
@@ -525,12 +525,20 @@ def check_platform(platform_dir, report, emit_hwsku=False, only_hwsku=None):
     report.info("%s: %d interfaces, modes %s" % (
         platform.name, len(platform.interfaces),
         sorted({m for p in platform.interfaces.values() for m in p["modes"]})))
+    found = False
     for entry in sorted(os.listdir(platform_dir)):
-        hwsku_dir = os.path.join(platform_dir, entry)
         if only_hwsku and entry != only_hwsku:
             continue
-        if os.path.isdir(hwsku_dir) and os.path.isfile(os.path.join(hwsku_dir, "port_config.ini")):
+        found = True
+        hwsku_dir = os.path.join(platform_dir, entry)
+        has_port_config = os.path.isfile(os.path.join(hwsku_dir, "port_config.ini"))
+        has_hwsku_json = os.path.isfile(os.path.join(hwsku_dir, "hwsku.json"))
+        if os.path.isdir(hwsku_dir) and (has_port_config or has_hwsku_json):
             check_hwsku(platform, hwsku_dir, report, emit_hwsku)
+        elif only_hwsku:
+            report.error("%s/%s: neither port_config.ini nor hwsku.json" % (platform.name, entry))
+    if only_hwsku and not found:
+        report.error("%s: no HWSKU directory named %s" % (platform.name, only_hwsku))
     return platform
 
 
