@@ -130,11 +130,15 @@ static ssize_t set_fpga_reg_value(struct device *dev, struct device_attribute *d
     uint32_t value;
     uint32_t mode = 8;
     char *tok;
-    char clone[count + 1];
+    char clone[32]; /* "reg value", plus the NUL */
     char *pclone = clone;
     char *last;
 	struct fpga_priv *fpga = dev_get_drvdata(dev);
 	
+    if (count >= sizeof(clone)) {
+        return -EINVAL;
+    }
+
     strscpy(clone, buf, sizeof(clone));
     mutex_lock(&fpga->fpga_lock);
     tok = strsep((char**)&pclone, " ");

@@ -452,9 +452,13 @@ static ssize_t set_fpga_reg_value(struct device *dev,
     uint32_t value;
     uint32_t mode = 8;
     char *tok;
-    char clone[count + 1];
+    char clone[32]; /* "reg value", plus the NUL */
     char *pclone = clone;
     ssize_t status;
+
+    if (count >= sizeof(clone)) {
+        return -EINVAL;
+    }
 
     strscpy(clone, buf, sizeof(clone));
 
@@ -613,10 +617,14 @@ static ssize_t cpld1_setreg_store(struct device *dev,
 
     uint8_t addr, value;
     char *tok;
-    char clone[count + 1];
+    char clone[32]; /* "reg value", plus the NUL */
     char *pclone = clone;
     ssize_t status;
     int err;
+
+    if (count >= sizeof(clone)) {
+        return -EINVAL;
+    }
 
     strscpy(clone, buf, sizeof(clone));
 
@@ -737,10 +745,14 @@ static ssize_t cpld2_setreg_store(struct device *dev,
 {
     uint8_t addr, value;
     char *tok;
-    char clone[count + 1];
+    char clone[32]; /* "reg value", plus the NUL */
     char *pclone = clone;
     ssize_t status;
     int err;
+
+    if (count >= sizeof(clone)) {
+        return -EINVAL;
+    }
 
     strscpy(clone, buf, sizeof(clone));
 

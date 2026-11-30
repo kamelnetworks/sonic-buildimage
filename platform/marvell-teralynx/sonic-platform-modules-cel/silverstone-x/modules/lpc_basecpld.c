@@ -137,9 +137,13 @@ static ssize_t setreg_store(struct device *dev, struct device_attribute *devattr
     uint16_t addr;
     uint8_t value;
     char *tok;
-    char clone[count + 1];
+    char clone[32]; /* "reg value", plus the NUL */
     char *pclone = clone;
     char *last;
+
+    if (count >= sizeof(clone)) {
+        return -EINVAL;
+    }
 
     strscpy(clone, buf, sizeof(clone));
 
