@@ -41,6 +41,7 @@ CONFIG_SETUP_POST_MIGRATION_FLAG=${CONFIG_SETUP_VAR_DIR}/pending_post_migration
 CONFIG_SETUP_INITIALIZATION_FLAG=${CONFIG_SETUP_VAR_DIR}/pending_initialization
 CONFIG_SETUP_CONF=/etc/config-setup/config-setup.conf
 PENDING_CONFIG_MIGRATION_FLAG=/etc/sonic/pending_config_migration
+PENDING_CONFIG_SAVE_FLAG=/etc/sonic/pending_config_save
 
 TACACS_JSON_BACKUP=tacacs.json
 
@@ -475,8 +476,9 @@ cleanup_config_db_exports()
 
 # Export CONFIG_DB of every namespace to a temporary file next to the config_db
 # file it may replace. Fills CONFIG_DB_EXPORTS and CONFIG_DB_EXPORT_FILES (host
-# first, then asic0..N). Fails if an export fails or does not produce a JSON
-# object, so a failed export is never mistaken for a config difference.
+# first, then asic0..N). Fails if an export fails or does not produce exactly
+# one JSON object, so a failed or ambiguous export is never mistaken for a
+# config difference.
 export_config_dbs()
 {
     local -a namespaces=("")
@@ -512,7 +514,7 @@ export_config_dbs()
             cleanup_config_db_exports
             return 1
         }
-        if ! jq -e 'type == "object"' "$tmp" > /dev/null 2>&1; then
+        if ! jq -s -e 'length == 1 and (.[0] | type == "object")' "$tmp" > /dev/null 2>&1; then
             cleanup_config_db_exports
             return 1
         fi
@@ -534,8 +536,12 @@ config_db_file_matches_export()
         rc=2
     elif ! jq -S . "$export_file" > "$db_canon" 2>/dev/null; then
         rc=2
-    elif ! cmp -s "$file_canon" "$db_canon"; then
-        rc=1
+    elif cmp -s "$file_canon" "$db_canon"; then
+        rc=0
+    else
+        rc=$?
+        # cmp returns 1 for different and 2 for an error.
+        [[ $rc -eq 1 ]] || rc=2
     fi
     rm -f "$file_canon" "$db_canon"
     return $rc
@@ -638,11 +644,49 @@ save_migrated_config()
     return $failed
 }
 
+# Retry a save that failed after do_config_migration had already copied and
+# loaded the old image's config. Never copy /etc/sonic/old_config again: a
+# config the operator saved after the failed save is newer than that copy.
+# Load the current saved config instead, migrate it, and save only if needed.
+retry_migrated_config_save()
+{
+    if [[ "$WARM_BOOT" == "true" ]]; then
+        # CONFIG_DB came from the redis dump and can hold unsaved runtime
+        # changes, so don't persist it over the saved config. Retry on the
+        # next cold boot.
+        echo "Warm boot detected; keeping the pending config save for the next cold boot."
+        return 1
+    fi
+
+    echo "Retrying the config save from the current config_db.json..."
+    if ! reload_configdb; then
+        echo "Failed to load the current config_db.json; keeping the pending config save."
+        logger -t config-setup -p user.warning "Failed to load the current config_db.json while retrying the save; it will be retried on the next boot."
+        return 1
+    fi
+
+    do_db_migration
+    if ! save_migrated_config; then
+        echo "Retrying the config save failed; keeping the pending config save."
+        return 1
+    fi
+
+    rm -f "$PENDING_CONFIG_SAVE_FLAG" "$PENDING_CONFIG_MIGRATION_FLAG"
+}
+
 # Perform configuration migration from backup copy.
 #  - This step is performed when a new image is installed and SONiC switch boots into it
 do_config_migration()
 {
     local save_failed=0
+
+    # Once the old config has been loaded, a failed save is retried from the
+    # current config_db.json only. Copying old_config again here would put the
+    # pre-upgrade file over a config saved after the failure.
+    if [ -e "$PENDING_CONFIG_SAVE_FLAG" ]; then
+        retry_migrated_config_save
+        return $?
+    fi
 
     # Identify list of files to migrate
     copy_list="minigraph.xml snmp.yml acl.json port_config.json frr telemetry credentials golden_config_db.json"
@@ -663,7 +707,7 @@ do_config_migration()
         echo "Warm reboot detected..."
         load_cold_booted_namespaces
         do_db_migration
-        rm -f "$PENDING_CONFIG_MIGRATION_FLAG"
+        rm -f "$PENDING_CONFIG_SAVE_FLAG" "$PENDING_CONFIG_MIGRATION_FLAG"
         exit 0
     elif check_all_config_db_present; then
         echo "Use config_db.json from old system..."
@@ -683,11 +727,12 @@ do_config_migration()
     fi
 
     if [[ $save_failed -ne 0 ]]; then
-        echo "Keeping ${PENDING_CONFIG_MIGRATION_FLAG} so the save is retried on the next boot."
+        touch "$PENDING_CONFIG_SAVE_FLAG"
+        echo "Keeping ${PENDING_CONFIG_MIGRATION_FLAG} and ${PENDING_CONFIG_SAVE_FLAG}; the next boot retries the save from the current config."
         return 1
     fi
 
-    rm -f "$PENDING_CONFIG_MIGRATION_FLAG"
+    rm -f "$PENDING_CONFIG_SAVE_FLAG" "$PENDING_CONFIG_MIGRATION_FLAG"
 }
 
 # Take a backup of current SONiC configuration
@@ -711,7 +756,7 @@ do_config_backup()
 boot_config()
 {
     check_system_warm_boot
-    if [ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] || [ -e  ${CONFIG_SETUP_POST_MIGRATION_FLAG} ]; then
+    if [ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] || [ -e "$PENDING_CONFIG_SAVE_FLAG" ] || [ -e  ${CONFIG_SETUP_POST_MIGRATION_FLAG} ]; then
         do_config_migration
     fi
 
