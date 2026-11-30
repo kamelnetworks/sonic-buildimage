@@ -1,0 +1,34 @@
+From cc82caa04d50f1b20c49aca6dfcb2069c14d5466 Mon Sep 17 00:00:00 2001
+From: Kamel Build <build@kamelnetworks.invalid>
+Date: Mon, 30 Nov 2026 19:42:42 +0000
+Subject: [PATCH] test: skip netns tests when sysfs mount is denied
+
+---
+ tests/nl-test-util.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/tests/nl-test-util.c b/tests/nl-test-util.c
+index c0884af..37b5b03 100644
+--- a/tests/nl-test-util.c
++++ b/tests/nl-test-util.c
+@@ -218,9 +218,16 @@ struct nltst_netns *nltst_netns_enter(void)
+ 	}
+ 	_nltst_assert_errno(r == 0);
+ 
+-	/* We need a read-only /sys so that the platform knows there's no udev. */
++	/* We need a read-only /sys so that the platform knows there's no udev.
++	 *
++	 * Docker's default system-path masking (without
++	 * --security-opt systempaths=unconfined) denies this mount with EPERM.
++	 * Treat that like an unavailable private netns: the namespace tests
++	 * skip themselves, while every other libnl test keeps running. */
+ 	mount(NULL, "/sys", "sysfs", MS_SLAVE, NULL);
+ 	r = mount("sys", "/sys", "sysfs", MS_RDONLY, NULL);
++	if (r != 0 && errno == EPERM)
++		return nsdata;
+ 	_nltst_assert_errno(r == 0);
+ 
+ 	nsdata->is_unshared = true;
+-- 
+2.47.3
+
