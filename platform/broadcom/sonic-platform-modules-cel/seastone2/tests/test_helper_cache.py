@@ -529,8 +529,13 @@ def test_psu_cycle_values_match_and_steady_state_needs_no_raw_analog_reads(bmc):
 
     assert read_psu_cycle() == PSU_CYCLE_VALUES   # first pass: raw + one scan
     assert bmc.calls.count(SDR_CMD) == 1
-    all_raw = raw_sensor_calls(bmc)
-    assert len(all_raw) == 10                     # 8 analog + 2 status
+    # The first analog read is a lone raw call; the second starts the scan.
+    # The exec batch then supplies every analog sensor, so only the two
+    # discrete status sensors still need their own raw reads.
+    assert raw_sensor_calls(bmc) == [PSU_RAW.format('0x0f'),
+                                     PSU_RAW.format('0x10'),
+                                     PSU_RAW.format('0x72'),
+                                     PSU_RAW.format('0x73')]
 
     forget_raw_cache()
     bmc.calls.clear()
@@ -631,8 +636,12 @@ def test_whole_byte_reading_is_not_trusted_without_a_paired_raw_reply(bmc):
                     (0x10, 'PSUL_COut', ' 0a c0 00 00', '3.00 Amps')])
     assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
     assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x10') == (True, ' 0a c0 00 00')
-    # Drop the observation/verification for 0x0f but keep the snapshot.
+    # Drop the paired raw sample and verification for 0x0f but keep the
+    # SDR snapshot: without any fresh actual raw reply it must not serve.
     with helper._sensor_lock:
+        snapshot = helper._sensor_snapshot
+        if snapshot is not None:
+            helper._sensor_snapshot = snapshot._replace(raw_readings={})
         helper._sensor_verified.pop(0x0f, None)
         helper._sensor_observations.pop(0x0f, None)
     forget_raw_cache()
@@ -780,6 +789,59 @@ def test_expiry_starts_at_the_line_timestamp(bmc):
         bmc.clock.advance(0.2)          # now 3.1 s after the line was read
         assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
         assert raw_sensor_calls(bmc) == [raw_cmd(0x0f)]
+
+
+def test_raw_sample_does_not_approve_a_later_snapshot_conversion(bmc):
+    # Actual SDR conversion 2x-10: raw 0x0a prints 10 and happens to agree
+    # with the assumed identity scale, but raw 0x0b prints 12. A sensor-wide
+    # approval from the first snapshot would answer 0x0c for the second.
+    captures = [
+        (0x01, 'Base_Temp_U5', ' 0a c0 00 00', '10 degrees C'),
+        (0x0f, 'PSUL_VOut', ' 78 c0 00 00', '12.00 Volts'),
+    ]
+    warm(bmc, captures)
+    bmc.clock.advance(helper.SENSOR_SNAPSHOT_TTL + 1)
+    bmc.responses[SDR_CMD] = sdr_elist([
+        ('Base_Temp_U5', 0x01, '12 degrees C'),
+        ('PSUL_VOut', 0x0f, '12.00 Volts'),
+    ])
+    bmc.responses[raw_cmd(0x01)] = ' 0b c0 00 00'
+    forget_raw_cache()
+    bmc.calls.clear()
+    # The next raw read starts a fresh comparison, and the second sensor
+    # queues the new snapshot. The changed value must not inherit 0x01's
+    # old approval or status bytes from the first snapshot.
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x01') == (True, ' 0b c0 00 00')
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+    forget_raw_cache()
+    bmc.calls.clear()
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x01') == (True, ' 0b c0 00 00')
+    assert raw_sensor_calls(bmc) == [raw_cmd(0x01)]
+
+
+def test_plain_fallback_discounts_buffered_lines_from_their_scan_start(bmc):
+    # Without stdbuf an early line can sit in the pipe until ipmitool exits.
+    # The whole fallback reply is therefore aged from scan start, not from
+    # the moment a buffered line finally appears.
+    captures = [
+        (0x01, 'Base_Temp_U5', ' 0e c0 00 00', '14 degrees C'),
+        (0x0f, 'PSUL_VOut', ' 78 c0 00 00', '12.00 Volts'),
+        (0x10, 'PSUL_COut', ' 0a c0 00 00', '3.00 Amps'),
+        (0x11, 'PSUL_POut', ' 0c c0 00 00', '60.00 Watts'),
+    ]
+    configure(bmc, captures)
+    bmc.popen_returncodes = {SDR_CMD: 127}
+    bmc.responses[SDR_PLAIN_CMD] = bmc.responses[SDR_CMD]
+    bmc.scan_line_delay = 1.2                 # 4.8 s total, over the TTL
+    with patch.object(helper, '_read_sensor_batch', lambda started: (1, {})):
+        warm(bmc, captures)
+    assert SDR_PLAIN_CMD in bmc.calls
+    forget_raw_cache()
+    bmc.calls.clear()
+    # The last line arrived when the process exited, but it was read at
+    # scan start and is already older than the freshness bound.
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x11') == (True, ' 0c c0 00 00')
+    assert raw_sensor_calls(bmc) == [raw_cmd(0x11)]
 
 
 def test_raw_fallback_is_not_delayed_by_a_running_scan(bmc):

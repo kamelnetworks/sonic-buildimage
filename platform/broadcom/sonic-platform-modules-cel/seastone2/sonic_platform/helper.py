@@ -2,8 +2,10 @@
 
 import os
 import re
+import shlex
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from collections import namedtuple
@@ -57,28 +59,39 @@ CACHE_TTLS = (
 # thermal.py and fan.py read the raw analog byte, exactly as the original raw
 # command returned it.
 #
-# A converted SDR reading is only trusted after this process has seen an actual
-# `raw 0x04 0x2d` reply for that sensor number and the two agree byte for byte.
-# ipmitool applies the SDR's own M/B coefficients, offsets and signed format
-# before printing, so a whole-byte inversion alone proves nothing; without
-# such a paired observation (or with a reading that is ambiguous between two
-# known scales, e.g. a fan at 150 which is byte 1 at scale 150 and byte 150 at
-# scale 1) the read falls back to the original raw command. Duplicate sensor
-# numbers, non-ok status, unavailable readings and unit mismatches also fall
-# back, so neither identity nor value can be silently replaced.
+# A converted SDR reading is only trusted for the snapshot in which a real
+# `raw 0x04 0x2d` reply for the same sensor was observed. ipmitool applies the
+# SDR's own M/B coefficients, offsets and signed format before printing, so a
+# whole-byte inversion alone proves nothing; after one agreeing sample the
+# old code approved the sensor forever and copied the old status bytes into
+# later snapshots (a 2x-10 conversion agrees with identity at byte 10 but
+# prints 12 for byte 11). Approvals are therefore never carried across
+# snapshots. Within a snapshot the fresh batch raw sample below is the
+# authoritative value and status; the SDR conversion is only used when that
+# sample agrees with it. Ambiguous scales (a fan at 150 is byte 1 at scale
+# 150 or byte 150 at scale 1), duplicate numbers, non-ok/unavailable
+# readings and unit mismatches always fall back to the original raw command.
+#
+# The scan also runs the known analog sensors through one `ipmitool exec`
+# process. Those raw replies are actual sensor bytes and status words, so
+# they are both the fresh comparison for the SDR snapshot and an efficient
+# way to verify every sensor in a cycle. If `ipmitool exec` is unavailable
+# the old per-sensor raw observation path still verifies the current
+# snapshot only.
 #
 # The bulk read runs in a background thread and timestamps every line when it
 # arrives, not when the scan ends. `stdbuf -oL` keeps ipmitool from block
-# buffering its output through a pipe (plain ipmitool is used if stdbuf is
-# missing), so a line is stamped when the BMC read it, not seconds later.
-# Each reading therefore expires three seconds after it was read; a scan
-# slower than that simply serves only its recent readings. A raw fallback
-# never waits for a running or failed scan.
+# buffering its output through a pipe. If stdbuf is missing, plain ipmitool
+# output may only be flushed at exit, so the fallback stamps every line at
+# scan start instead: an early buffered line can then never be treated as
+# fresher than the age bound from scan start. A raw fallback never waits for
+# a running or failed scan.
 #
 # Discrete status sensors carry event bits rather than an analog value and are
 # not part of an SDR reading, so they keep their raw read.
 SENSOR_SNAPSHOT_CMD = "stdbuf -oL ipmitool sdr elist"
 SENSOR_SNAPSHOT_FALLBACK_CMD = "ipmitool sdr elist"
+SENSOR_BATCH_MARKER = 'seastone2-sensor-'
 SENSOR_SNAPSHOT_TTL = CACHE_TTL_READ
 SENSOR_SCAN_TRIGGER_TTL = CACHE_TTL_READ
 _SENSOR_READ = re.compile(
@@ -115,7 +128,10 @@ for _sid in (0x8a, 0x8b):                               # PSU fans
 del _sid
 
 _SdrReading = namedtuple('_SdrReading', 'value decimals unit status stamp')
-_Snapshot = namedtuple('_Snapshot', 'readings duplicate started finished')
+_RawReading = namedtuple('_RawReading', 'byte suffix stamp')
+_Snapshot = namedtuple(
+    '_Snapshot', 'readings duplicate started finished raw_readings')
+_Snapshot.__new__.__defaults__ = (None,)
 
 _cache = {}
 _presence_replies = {}
@@ -125,8 +141,10 @@ _sensor_pending = None
 _sensor_scan_running = False
 _sensor_next_scan = 0.0
 _sensor_generation = 0
-_sensor_verified = {}       # sensor number -> (scale, status-byte suffix)
-_sensor_observations = {}   # sensor number -> (byte, suffix, stamp)
+# sensor number -> (scale, status-byte suffix), valid for one snapshot only
+_sensor_verified = {}
+# sensor number -> (byte, suffix, stamp, used-by-a-snapshot)
+_sensor_observations = {}
 # Tests replace this with a synchronous or queued runner; None starts a
 # background thread, so callers never wait for the scan.
 _sensor_executor = None
@@ -255,8 +273,14 @@ def _parse_sdr_elist(records):
     return readings, duplicate
 
 
-def _read_sdr_elist(cmd):
-    """Runs the bulk read, stamping each line when it arrives."""
+def _read_sdr_elist(cmd, fixed_stamp=None):
+    """
+    Runs a bulk read, stamping each line when it arrives.
+
+    fixed_stamp is used for the plain-ipmitool fallback: without stdbuf the
+    pipe may only deliver old lines when the process exits, so the earliest
+    defensible time for every line is scan start, never its arrival.
+    """
     records = []
     try:
         proc = subprocess.Popen(cmd, shell=True,
@@ -266,7 +290,8 @@ def _read_sdr_elist(cmd):
         return 1, records
     try:
         for line in proc.stdout:
-            records.append((line, time.monotonic()))
+            records.append((line, fixed_stamp if fixed_stamp is not None
+                            else time.monotonic()))
     except Exception:
         try:
             proc.kill()
@@ -284,32 +309,101 @@ def _read_sdr_elist(cmd):
         return 1, records
 
 
+def _parse_sensor_batch(records):
+    """Parses marker-delimited actual raw replies from one exec process."""
+    readings = {}
+    current = None
+    for line, stamp in records:
+        text = line.strip()
+        if text.startswith(SENSOR_BATCH_MARKER):
+            try:
+                current = int(text[len(SENSOR_BATCH_MARKER):], 16)
+            except ValueError:
+                current = None
+            continue
+        if current is None:
+            continue
+        parts = text.split()
+        try:
+            byte = int(parts[0], 16)
+        except (IndexError, ValueError):
+            current = None
+            continue
+        if 0 <= byte <= 0xFF:
+            readings[current] = _RawReading(
+                byte, ' '.join(parts[1:]), stamp)
+        current = None
+    return readings
+
+
+def _read_sensor_batch(scan_started):
+    """
+    Reads every known analog sensor once with one ipmitool process.
+
+    `exec` runs the listed `raw 0x04 0x2d` commands inside a single process,
+    so the result is actual raw bytes and status words, not an inverted SDR
+    conversion. Echo markers keep the replies paired with sensor numbers.
+    """
+    path = None
+    try:
+        fd, path = tempfile.mkstemp(
+            prefix='seastone2-sensors-', suffix='.txt')
+        with os.fdopen(fd, 'w') as script:
+            for sensor_id in sorted(SENSOR_SPECS):
+                script.write('echo {}{:02x}\n'.format(
+                    SENSOR_BATCH_MARKER, sensor_id))
+                script.write('raw 0x04 0x2d 0x{:02x}\n'.format(sensor_id))
+        quoted = shlex.quote(path)
+        ret, records = _read_sdr_elist(
+            'stdbuf -oL ipmitool exec ' + quoted)
+        if ret == 127:
+            # No stdbuf: exec may flush all raw replies only at exit, so age
+            # them from scan start rather than treating the pipe as fresh.
+            ret, records = _read_sdr_elist(
+                'ipmitool exec ' + quoted, fixed_stamp=scan_started)
+        return ret, _parse_sensor_batch(records)
+    except Exception:
+        return 1, {}
+    finally:
+        if path is not None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
 def _verify_reading(snapshot, sensor_id, reading, byte, suffix):
-    """Trusts one sensor's SDR conversion only if a raw reply agrees."""
+    """Trusts one snapshot's SDR conversion only if a raw reply agrees."""
     spec = SENSOR_SPECS.get(sensor_id)
     if spec is None or sensor_id in snapshot.duplicate or reading is None:
-        return
+        return False
     expected = _sensor_byte(reading, spec)
     if expected is None or expected != byte:
-        return
+        return False
     with _sensor_lock:
-        # A clear/write may have dropped the snapshot meanwhile.
+        # A clear/write or another snapshot may have replaced it meanwhile.
         if _sensor_snapshot is not snapshot:
-            return
+            return False
         _sensor_verified[sensor_id] = (spec[0], suffix)
+        return True
 
 
 def _verify_snapshot(snapshot):
-    """Pairs the new snapshot with recent raw replies for the same sensors."""
+    """Pairs the new snapshot with recent, not-yet-used raw replies."""
     with _sensor_lock:
         observations = dict(_sensor_observations)
-    for sensor_id, (byte, suffix, stamp) in observations.items():
-        if abs(snapshot.finished - stamp) > SENSOR_SNAPSHOT_TTL:
+    for sensor_id, (byte, suffix, stamp, used) in observations.items():
+        if used or abs(snapshot.finished - stamp) > SENSOR_SNAPSHOT_TTL:
             continue
         reading = snapshot.readings.get(sensor_id)
         if reading is None or abs(reading.stamp - stamp) > SENSOR_SNAPSHOT_TTL:
             continue
-        _verify_reading(snapshot, sensor_id, reading, byte, suffix)
+        if _verify_reading(snapshot, sensor_id, reading, byte, suffix):
+            with _sensor_lock:
+                current = _sensor_observations.get(sensor_id)
+                if current is not None and current[2] == stamp:
+                    _sensor_observations[sensor_id] = (
+                        byte, suffix, stamp, True)
 
 
 def _remember_sensor_raw(sensor_id, output):
@@ -326,13 +420,16 @@ def _remember_sensor_raw(sensor_id, output):
     byte, suffix = byte, ' '.join(parts[1:])
     stamp = time.monotonic()
     with _sensor_lock:
-        _sensor_observations[sensor_id] = (byte, suffix, stamp)
         snapshot = _sensor_snapshot
     # A snapshot read may already have finished for this raw reply.
+    verified = False
     if snapshot is not None:
         reading = snapshot.readings.get(sensor_id)
         if reading is not None and abs(reading.stamp - stamp) <= SENSOR_SNAPSHOT_TTL:
-            _verify_reading(snapshot, sensor_id, reading, byte, suffix)
+            verified = _verify_reading(
+                snapshot, sensor_id, reading, byte, suffix)
+    with _sensor_lock:
+        _sensor_observations[sensor_id] = (byte, suffix, stamp, verified)
 
 
 def _scan_once():
@@ -340,20 +437,30 @@ def _scan_once():
     global _sensor_pending
     with _sensor_lock:
         generation = _sensor_generation
+    scan_started = time.monotonic()
     ret, records = _read_sdr_elist(SENSOR_SNAPSHOT_CMD)
     if ret == 127:
-        # No stdbuf in this container; plain ipmitool still streams or not.
-        ret, records = _read_sdr_elist(SENSOR_SNAPSHOT_FALLBACK_CMD)
+        # No stdbuf in this container: apply the scan-start age bound.
+        ret, records = _read_sdr_elist(
+            SENSOR_SNAPSHOT_FALLBACK_CMD, fixed_stamp=scan_started)
     finished = time.monotonic()
     readings, duplicate = _parse_sdr_elist(records)
+    raw_readings = {}
+    if ret == 0:
+        # A single exec process supplies actual raw bytes and status words
+        # for every analog sensor; this is the only cross-snapshot proof.
+        _, raw_readings = _read_sensor_batch(scan_started)
     snapshot = None
     if ret == 0:
         snapshot = _Snapshot(readings, duplicate, records[0][1] if records
-                             else finished, finished)
+                             else finished, finished, raw_readings)
     with _sensor_lock:
         published = generation == _sensor_generation
         if published:
             _sensor_snapshot = snapshot
+            # Approvals and status words belong to one snapshot only. The
+            # next snapshot must be proven by its own fresh raw samples.
+            _sensor_verified.clear()
             # A failed bulk read is retried after the freshness window, not
             # on every following sensor read; raw fallbacks are unaffected.
             _sensor_next_scan = finished + SENSOR_SNAPSHOT_TTL if ret else 0.0
@@ -422,18 +529,29 @@ def _snapshot_reply(sensor_id, now):
         verified = _sensor_verified.get(sensor_id)
     if snapshot is not None:
         reading = snapshot.readings.get(sensor_id)
+        raw = (snapshot.raw_readings or {}).get(sensor_id)
         fresh = (reading is not None and
                  reading.stamp <= now < reading.stamp + SENSOR_SNAPSHOT_TTL)
+        raw_fresh = (raw is not None and
+                     raw.stamp <= now < raw.stamp + SENSOR_SNAPSHOT_TTL)
+        if sensor_id in snapshot.duplicate:
+            return None
+        if fresh and raw_fresh:
+            expected = _sensor_byte(reading, spec)
+            if expected is not None and expected == raw.byte:
+                # Fresh actual raw bytes are authoritative for both value
+                # and status; no old status suffix is reused.
+                return 0, _format_sensor_reply(raw.byte, raw.suffix)
+            # The SDR conversion disagrees with the actual raw sample.
+            return None
         if fresh and verified is not None:
             byte = _sensor_byte(reading, spec)
             scale, suffix = verified
             if byte is not None and scale == spec[0]:
                 return 0, _format_sensor_reply(byte, suffix)
-        if fresh or (reading is not None and sensor_id in snapshot.duplicate):
-            # The snapshot already describes this sensor. It is unusable or
-            # not yet proven; another bulk read would not change that, so
-            # the fallback raw reply (which also proves the conversion)
-            # runs immediately instead of starting a scan.
+        if fresh:
+            # The current snapshot is unusable or not yet proven; another
+            # bulk read would not change it, so prove it with the raw read.
             return None
     _maybe_start_sensor_scan(sensor_id, now)
     return None
