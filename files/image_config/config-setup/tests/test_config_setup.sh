@@ -172,6 +172,24 @@ CONFIG_DB_PATH="${FAKE_DIR}/"
 CONFIG_COPY_LOG="${FAKE_DIR}/config-copies.log"
 FAKE_OLD_CONFIG="${FAKE_DIR}/old_config"
 
+# Failure injection for persisting the save-retry marker: touch fails to
+# create it and mv fails to rename the migration marker over it. The script's
+# other touch and mv calls still use the real commands.
+MARKER_TRANSITION_FAIL=false
+touch() {
+    if [[ "$MARKER_TRANSITION_FAIL" == "true" && "$1" == "$PENDING_CONFIG_SAVE_FLAG" ]]; then
+        return 1
+    fi
+    command touch "$@"
+}
+mv() {
+    if [[ "$MARKER_TRANSITION_FAIL" == "true" && "$1" == "-f" && \
+          "$2" == "$PENDING_CONFIG_MIGRATION_FLAG" && "$3" == "$PENDING_CONFIG_SAVE_FLAG" ]]; then
+        return 1
+    fi
+    command mv "$@"
+}
+
 # Copy config_db.json from a fake /etc/sonic/old_config and log each copy, so
 # the retry tests can prove the old config is not replayed.
 copy_config_files_and_directories() {
@@ -203,6 +221,13 @@ run_config_migration() {
 run_config_migration_with_pending_flag() {
     touch "$PENDING_CONFIG_MIGRATION_FLAG"
     run_config_migration
+}
+
+# boot_config only calls do_config_migration when a pending flag is set.
+run_boot_migration_if_pending() {
+    if [[ -e "$PENDING_CONFIG_MIGRATION_FLAG" || -e "$PENDING_CONFIG_SAVE_FLAG" ]]; then
+        run_config_migration
+    fi
 }
 
 # #136 with the #96 fallback: the old file has valid_speeds, so it is loaded
@@ -390,6 +415,38 @@ assert_eq "retry from migrated file: field left in saved file" false \
     "$(jq '[.PORT[] | has("valid_speeds")] | any' "$CONFIG_DB_JSON")"
 assert_eq "retry from migrated file: pending flags cleared" "missing missing" \
     "$([ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] && echo present || echo missing) $([ -e "$PENDING_CONFIG_SAVE_FLAG" ] && echo present || echo missing)"
+
+
+# Marker-failure regression: if the save marker cannot be created, the
+# old-image copy path must not stay armed. Otherwise a later boot could copy
+# old_config over a config the operator saved after the failed attempt.
+mkdir -p "$FAKE_OLD_CONFIG"
+echo "$OLD_CONFIG" > "${FAKE_OLD_CONFIG}/config_db.json"
+rm -f "$CONFIG_DB_JSON" "$PENDING_CONFIG_MIGRATION_FLAG" "$PENDING_CONFIG_SAVE_FLAG"
+: > "$CONFIG_COPY_LOG"
+echo '{}' > "$FAKE_CONFIG_DB"
+MARKER_TRANSITION_FAIL=true
+run_config_migration_with_pending_flag
+assert_eq "marker failure: exit status" 1 "$RC"
+assert_eq "marker failure: migration flag disarmed" missing \
+    "$([ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] && echo present || echo missing)"
+assert_eq "marker failure: save flag not created" missing \
+    "$([ -e "$PENDING_CONFIG_SAVE_FLAG" ] && echo present || echo missing)"
+assert_eq "marker failure: first boot copied old config" "config_db.json" \
+    "$(cat "$CONFIG_COPY_LOG")"
+MARKER_TRANSITION_FAIL=false
+
+# The operator saves a newer config after the failure. With the old copy path
+# disarmed, the next boot does not replay old_config over it.
+NEW_CONFIG='{"PORT": {"Ethernet0": {"speed": "40000"}},
+"VERSIONS": {"DATABASE": {"VERSION": "version_202605_01"}}}'
+echo "$NEW_CONFIG" > "$CONFIG_DB_JSON"
+cp "$CONFIG_DB_JSON" "${FAKE_DIR}/marker-newer.json"
+run_boot_migration_if_pending
+assert_eq "marker failure: later boot copied old config again" "config_db.json" \
+    "$(cat "$CONFIG_COPY_LOG")"
+assert_eq "marker failure: newer config preserved" "" \
+    "$(cmp "$CONFIG_DB_JSON" "${FAKE_DIR}/marker-newer.json" 2>&1)"
 
 # Multi-ASIC: a difference in one ASIC namespace alone counts.
 NUM_ASIC=2

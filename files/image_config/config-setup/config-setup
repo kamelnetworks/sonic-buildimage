@@ -674,6 +674,30 @@ retry_migrated_config_save()
     rm -f "$PENDING_CONFIG_SAVE_FLAG" "$PENDING_CONFIG_MIGRATION_FLAG"
 }
 
+# Persist the transition to a save-only retry. On the next boot the save flag
+# takes precedence over the migration flag, so a failed save cannot replay
+# old_config over a config the operator saved after the failure. A full
+# filesystem can refuse to create the save marker; renaming the existing
+# migration marker also persists the transition. If neither works, remove the
+# migration marker rather than leave the old-image copy path armed.
+persist_config_save_retry()
+{
+    if touch "$PENDING_CONFIG_SAVE_FLAG"; then
+        return 0
+    fi
+
+    if [[ -e "$PENDING_CONFIG_MIGRATION_FLAG" ]] && \
+       mv -f "$PENDING_CONFIG_MIGRATION_FLAG" "$PENDING_CONFIG_SAVE_FLAG"; then
+        echo "Created ${PENDING_CONFIG_SAVE_FLAG} by renaming the migration marker."
+        return 0
+    fi
+
+    echo "Failed to create ${PENDING_CONFIG_SAVE_FLAG}; not saving the migrated config."
+    logger -t config-setup -p user.warning "Failed to create ${PENDING_CONFIG_SAVE_FLAG}; the migrated config was not saved and the old-image copy path was disarmed."
+    rm -f "$PENDING_CONFIG_MIGRATION_FLAG"
+    return 1
+}
+
 # Perform configuration migration from backup copy.
 #  - This step is performed when a new image is installed and SONiC switch boots into it
 do_config_migration()
@@ -713,6 +737,9 @@ do_config_migration()
         echo "Use config_db.json from old system..."
         # Don't save over the file if it could not be loaded at all
         if reload_configdb; then
+            # Persist the transition to a save-only retry before attempting
+            # the write. If this fails, the old copy path is disarmed.
+            persist_config_save_retry || return 1
             do_db_migration
             save_migrated_config || save_failed=1
         else
@@ -727,7 +754,6 @@ do_config_migration()
     fi
 
     if [[ $save_failed -ne 0 ]]; then
-        touch "$PENDING_CONFIG_SAVE_FLAG"
         echo "Keeping ${PENDING_CONFIG_MIGRATION_FLAG} and ${PENDING_CONFIG_SAVE_FLAG}; the next boot retries the save from the current config."
         return 1
     fi
