@@ -10,16 +10,17 @@ sfputil showed no EEPROM data and xcvrd left TRANSCEIVER_INFO and the
 DOM tables empty for the port.
 
 SFF-8024 describes 0x0B as "DWDM-SFP/SFP+ (not using SFF-8472)", so do
-not assume the SFF-8472 API applies. Use it only when the module declares
-SFF-8472 compliance in A0h byte 94; other 0x0B modules keep the previous
-unsupported result. These modules keep the SFP serial ID layout, and DDM
-is read only when byte 92 advertises it. The legacy sonic_sfp/sfputilbase
-already treats 0x0B as an SFP.
+not assume the SFF-8472 API applies. Use it only when A0h byte 94 reports
+an assigned SFF-8472 compliance code (SFF-8472 Table 8-8 values 0x01-0x0A);
+zero, reserved values, and unreadable replies keep the previous unsupported
+result. These modules keep the SFP serial ID layout, and DDM is read only
+when byte 92 advertises it. The legacy sonic_sfp/sfputilbase already treats
+0x0B as an SFP.
 
 Refs: kamelnetworks/sonic-buildimage#22
 ---
 diff --git a/sonic_platform_base/sonic_xcvr/eeprom_rw.py b/sonic_platform_base/sonic_xcvr/eeprom_rw.py
-index 6f1201d..e7dcfbd 100644
+index 6f1201d..0d2bf76 100644
 --- a/sonic_platform_base/sonic_xcvr/eeprom_rw.py
 +++ b/sonic_platform_base/sonic_xcvr/eeprom_rw.py
 @@ -12,6 +12,8 @@ class ModuleEepromLowerMemoryInfo:
@@ -34,12 +35,12 @@ index 6f1201d..e7dcfbd 100644
 @@ -41,6 +43,14 @@ class ModuleEepromLowerMemoryInfo:
              return None
          return id_byte_raw[0]
-
+ 
 +    def get_sff8472_compliance(self):
 +        """Return A0h byte 94, the SFF-8472 compliance revision (0 = none)."""
 +        compliance = self.reader(self._translate(self.SFF8472_COMPLIANCE_OFFSET),
 +                                 self.SFF8472_COMPLIANCE_LENGTH)
-+        if compliance is None:
++        if not compliance:
 +            return None
 +        return compliance[0]
 +
@@ -47,18 +48,21 @@ index 6f1201d..e7dcfbd 100644
          name_data = self.reader(self._translate(self.VENDOR_NAME_OFFSET), self.VENDOR_NAME_LENGTH)
          if name_data is None:
 diff --git a/sonic_platform_base/sonic_xcvr/xcvr_api_factory.py b/sonic_platform_base/sonic_xcvr/xcvr_api_factory.py
-index 4bc1cf7..b915bf3 100644
+index 4bc1cf7..da0e12c 100644
 --- a/sonic_platform_base/sonic_xcvr/xcvr_api_factory.py
 +++ b/sonic_platform_base/sonic_xcvr/xcvr_api_factory.py
-@@ -112,6 +112,14 @@ class XcvrApiFactory(object):
+@@ -112,6 +112,17 @@ class XcvrApiFactory(object):
                                       AmphBackplaneMemMap, AmphBackplaneImpl)),
          }
-
-+        # DWDM-SFP/SFP+ (0x0B) is defined as not using SFF-8472, but some
-+        # modules keep the SFP serial ID layout and declare compliance in
-+        # A0h byte 94. Only those can use the SFF-8472 API; others keep the
-+        # previous "no API" behaviour.
-+        if id == 0x0B and self.lower_memory_info.get_sff8472_compliance():
+ 
++        # SFF-8472 Table 8-8 assigns compliance codes 0x01-0x0A in A0h byte
++        # 94. Identifier 0x0B is defined as not using SFF-8472, so only an
++        # assigned code is evidence that it does; 0x00, reserved 0x0B-0xFF,
++        # and unreadable replies keep the previous "no API" behaviour.
++        compliance = None
++        if id == 0x0B:
++            compliance = self.lower_memory_info.get_sff8472_compliance()
++        if compliance is not None and 0x01 <= compliance <= 0x0A:
 +            id_mapping[0x0B] = (self._create_api,
 +                                (Sff8472Codes, Sff8472MemMap, Sff8472Api))
 +
@@ -66,13 +70,13 @@ index 4bc1cf7..b915bf3 100644
          if id in id_mapping:
              func, args = id_mapping[id]
 diff --git a/tests/sonic_xcvr/test_eeprom_rw.py b/tests/sonic_xcvr/test_eeprom_rw.py
-index ff629cb..adf917a 100644
+index ff629cb..e8bd2d4 100644
 --- a/tests/sonic_xcvr/test_eeprom_rw.py
 +++ b/tests/sonic_xcvr/test_eeprom_rw.py
-@@ -28,6 +28,24 @@ class TestModuleEepromLowerMemoryInfo(object):
+@@ -28,6 +28,29 @@ class TestModuleEepromLowerMemoryInfo(object):
          info = ModuleEepromLowerMemoryInfo(reader)
          assert info.get_revision_compliance() is None
-
+ 
 +    def test_get_sff8472_compliance(self):
 +        reader = MagicMock(return_value=bytes([0x05]))
 +        info = ModuleEepromLowerMemoryInfo(reader)
@@ -91,13 +95,18 @@ index ff629cb..adf917a 100644
 +        info = ModuleEepromLowerMemoryInfo(reader)
 +        assert info.get_sff8472_compliance() is None
 +
++    def test_get_sff8472_compliance_empty(self):
++        reader = MagicMock(return_value=b'')
++        info = ModuleEepromLowerMemoryInfo(reader)
++        assert info.get_sff8472_compliance() is None
++
      def test_get_vendor_name(self):
          reader = MagicMock(return_value=b'Credo')
          info = ModuleEepromLowerMemoryInfo(reader)
-@@ -79,6 +97,11 @@ class TestModuleEepromLowerMemoryInfo(object):
+@@ -79,6 +102,11 @@ class TestModuleEepromLowerMemoryInfo(object):
              ModuleEepromLowerMemoryInfo.REV_OFFSET + offset,
              ModuleEepromLowerMemoryInfo.REV_LENGTH)
-
+ 
 +        info.get_sff8472_compliance()
 +        reader.assert_called_with(
 +            ModuleEepromLowerMemoryInfo.SFF8472_COMPLIANCE_OFFSET + offset,
@@ -107,7 +116,7 @@ index ff629cb..adf917a 100644
          reader.assert_called_with(
              ModuleEepromLowerMemoryInfo.VENDOR_NAME_OFFSET + offset,
 diff --git a/tests/sonic_xcvr/test_xcvr_api_factory.py b/tests/sonic_xcvr/test_xcvr_api_factory.py
-index 3d737ff..27a9800 100644
+index 3d737ff..8879c62 100644
 --- a/tests/sonic_xcvr/test_xcvr_api_factory.py
 +++ b/tests/sonic_xcvr/test_xcvr_api_factory.py
 @@ -13,6 +13,7 @@ from sonic_platform_base.sonic_xcvr.fields import consts
@@ -115,13 +124,13 @@ index 3d737ff..27a9800 100644
  from sonic_platform_base.sonic_xcvr.api.public.sff8636 import Sff8636Api
  from sonic_platform_base.sonic_xcvr.api.public.sff8436 import Sff8436Api
 +from sonic_platform_base.sonic_xcvr.api.public.sff8472 import Sff8472Api
-
+ 
  def mock_reader_sff8636(start, length):
      return bytes([0x0d]) if start == 0 else bytes ([0x06])
-@@ -23,6 +24,18 @@ def mock_reader_sff8436(start, length):
+@@ -23,6 +24,21 @@ def mock_reader_sff8436(start, length):
  def mock_reader_cmis(start, length):
      return bytes([0x18])
-
+ 
 +def mock_reader_sfp(start, length):
 +    return bytes([0x03])
 +
@@ -131,16 +140,19 @@ index 3d737ff..27a9800 100644
 +def mock_reader_dwdm_sfp_no_8472(start, length):
 +    return bytes([0x0b]) if start == 0 else bytes([0x00])
 +
++def mock_reader_dwdm_sfp_empty_compliance(start, length):
++    return bytes([0x0b]) if start == 0 else b''
++
 +def mock_reader_unknown(start, length):
 +    return bytes([0x0c])
 +
  class TestXcvrApiFactory(object):
      @patch('sonic_platform_base.sonic_xcvr.eeprom_rw.ModuleEepromLowerMemoryInfo.get_vendor_name', MagicMock(return_value='Credo'))
      @patch('sonic_platform_base.sonic_xcvr.eeprom_rw.ModuleEepromLowerMemoryInfo.get_vendor_part_num', MagicMock(return_value='CAC81X321M2MC1MS'))
-@@ -50,6 +63,21 @@ class TestXcvrApiFactory(object):
+@@ -50,6 +66,44 @@ class TestXcvrApiFactory(object):
          api = XcvrApiFactory(reader, MagicMock()).create_xcvr_api()
          assert isinstance(api, expected_api)
-
+ 
 +    @pytest.mark.parametrize("reader", [mock_reader_sfp, mock_reader_dwdm_sfp])
 +    def test_create_xcvr_api_8472(self, reader):
 +        # 0x0B (DWDM-SFP/SFP+) modules use the SFP serial ID layout too, but
@@ -153,13 +165,36 @@ index 3d737ff..27a9800 100644
 +        api = XcvrApiFactory(mock_reader_dwdm_sfp_no_8472, MagicMock()).create_xcvr_api()
 +        assert api is None
 +
++    @pytest.mark.parametrize("compliance", [0x01, 0x0a])
++    def test_create_xcvr_api_dwdm_sfp_assigned_compliance(self, compliance):
++        # SFF-8472 Table 8-8 assigns 0x01-0x0A as evidence of compatibility.
++        def reader(start, length):
++            return bytes([0x0b]) if start == 0 else bytes([compliance])
++        api = XcvrApiFactory(reader, MagicMock()).create_xcvr_api()
++        assert isinstance(api, Sff8472Api)
++
++    @pytest.mark.parametrize("compliance", [0x0b, 0xff])
++    def test_create_xcvr_api_dwdm_sfp_reserved_compliance(self, compliance):
++        # Table 8-8 reserves 0x0B-0xFF; these are not compatibility evidence.
++        def reader(start, length):
++            return bytes([0x0b]) if start == 0 else bytes([compliance])
++        api = XcvrApiFactory(reader, MagicMock()).create_xcvr_api()
++        assert api is None
++
++    def test_create_xcvr_api_dwdm_sfp_empty_compliance(self):
++        # An empty compliance read must not raise before the factory's
++        # exception handling; it keeps the no-API path.
++        api = XcvrApiFactory(mock_reader_dwdm_sfp_empty_compliance,
++                             MagicMock()).create_xcvr_api()
++        assert api is None
++
 +    def test_create_xcvr_api_unknown_id(self):
 +        assert XcvrApiFactory(mock_reader_unknown, MagicMock()).create_xcvr_api() is None
 +
      @patch('sonic_platform_base.sonic_xcvr.xcvr_api_factory.XcvrApiFactory._create_api', MagicMock(side_effect=Exception('')))
      @patch('sonic_platform_base.sonic_xcvr.xcvr_api_factory.XcvrApiFactory._create_cmis_api', MagicMock(side_effect=Exception('')))
      def test_create_xcvr_api_with_exception(self):
-@@ -172,4 +200,82 @@ class TestAmphBackplaneImpl:
+@@ -172,4 +226,82 @@ class TestAmphBackplaneImpl:
          transceiver_info = amph_backplane.get_transceiver_info()
          
          # Verify the result is None

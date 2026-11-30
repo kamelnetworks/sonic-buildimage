@@ -49,14 +49,18 @@ PARSE = textwrap.dedent('''
     from sonic_platform_base.sonic_xcvr.xcvr_api_factory import XcvrApiFactory
     rows = json.loads(sys.argv[1])
     overrides = json.loads(sys.argv[2])
+    empty_reads = set(json.loads(sys.argv[3]))
     eeprom = bytearray(0x200)
     eeprom[0x180:0x1f8] = b'\\xff' * (0x1f8 - 0x180)
     for offset, row in rows.items():
         eeprom[int(offset):int(offset) + 16] = bytes.fromhex(row)
     for offset, value in overrides.items():
         eeprom[int(offset)] = value
-    api = XcvrApiFactory(lambda start, length: bytes(eeprom[start:start + length]),
-                         lambda *args: True).create_xcvr_api()
+    def reader(start, length):
+        if start in empty_reads:
+            return b''
+        return bytes(eeprom[start:start + length])
+    api = XcvrApiFactory(reader, lambda *args: True).create_xcvr_api()
     out = {'api': type(api).__name__ if api else None}
     if api:
         out['info'] = api.get_transceiver_info()
@@ -102,10 +106,11 @@ class SonicPlatformCommonPatchSeriesTest(unittest.TestCase):
                 cwd=temporary, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, f'{name}: {result.stderr}')
 
-    def parse(self, tree, overrides=None):
+    def parse(self, tree, overrides=None, empty_reads=None):
         env = dict(os.environ, PYTHONPATH=f'{tree}:{PY_COMMON}', PYTHONDONTWRITEBYTECODE='1')
         result = subprocess.run(
-            [sys.executable, '-c', PARSE, json.dumps(EEPROM_ROWS), json.dumps(overrides or {})],
+            [sys.executable, '-c', PARSE, json.dumps(EEPROM_ROWS), json.dumps(overrides or {}),
+             json.dumps(empty_reads or [])],
             env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout.strip().splitlines()[-1])
@@ -138,6 +143,23 @@ class SonicPlatformCommonPatchSeriesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='platform-common-quilt-') as temporary:
             self.patched_tree(temporary)
             out = self.parse(temporary, {0x5e: 0x00})
+        self.assertIsNone(out['api'])
+
+    def test_dwdm_sfp_with_reserved_8472_compliance_stays_unsupported(self):
+        # SFF-8472 Table 8-8 reserves 0x0B-0xFF; those values are not
+        # evidence of SFF-8472 compatibility.
+        with tempfile.TemporaryDirectory(prefix='platform-common-quilt-') as temporary:
+            self.patched_tree(temporary)
+            for code in (0x0B, 0xFF):
+                with self.subTest(code=code):
+                    self.assertIsNone(self.parse(temporary, {0x5e: code})['api'])
+
+    def test_dwdm_sfp_with_empty_8472_compliance_stays_unsupported(self):
+        # An empty compliance read must not raise before the factory's
+        # exception handling; it keeps the no-API path.
+        with tempfile.TemporaryDirectory(prefix='platform-common-quilt-') as temporary:
+            self.patched_tree(temporary)
+            out = self.parse(temporary, empty_reads=[0x5e])
         self.assertIsNone(out['api'])
 
     def test_dwdm_sfp_compliant_without_ddm_decodes_identity(self):
