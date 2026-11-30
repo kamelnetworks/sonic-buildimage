@@ -36,6 +36,11 @@ logger() {
 FAKE_CONFIG_DB="${FAKE_DIR}/configdb.json"
 echo '{}' > "$FAKE_CONFIG_DB"
 
+# Failure injection for the CONFIG_DB export: "nonzero" makes sonic-cfggen
+# return an error, "invalid" makes it print malformed JSON, and a namespace
+# name fails only that namespace.
+CONFIG_EXPORT_FAIL=""
+
 # "sonic-cfggen -n asicN -d --print-data" prints ${FAKE_DIR}/configdb_asicN.json.
 sonic-cfggen() {
     local namespace=""
@@ -43,6 +48,15 @@ sonic-cfggen() {
         [[ "$1" == "-n" ]] && namespace="$2"
         shift
     done
+    if [[ "${CONFIG_EXPORT_FAIL}" == "nonzero" ]] || \
+       [[ -n "${CONFIG_EXPORT_FAIL}" && "${CONFIG_EXPORT_FAIL}" == "$namespace" ]]; then
+        echo '{"PORT":' >&2
+        return 1
+    fi
+    if [[ "${CONFIG_EXPORT_FAIL}" == "invalid" ]]; then
+        echo '{"PORT":'
+        return 0
+    fi
     if [[ -n "$namespace" ]]; then
         cat "${FAKE_DIR}/configdb_${namespace}.json"
     else
@@ -141,8 +155,10 @@ assert_eq "invalid config, explicit file: calls" "reload /etc/sonic/config_db.js
 
 # Image-upgrade migration (do_config_migration) with a config_db.json from the
 # old image. CONFIG_DB_JSON points at a temporary file; /etc/sonic/old_config
-# doesn't exist here, so nothing is copied.
+# doesn't exist here, so nothing is copied. The pending-migration flag is a
+# file in FAKE_DIR so the tests can check whether a failure keeps it.
 CONFIG_DB_JSON="${FAKE_DIR}/config_db.json"
+PENDING_CONFIG_MIGRATION_FLAG="${FAKE_DIR}/pending_config_migration"
 WARM_BOOT=false
 NUM_ASIC=1
 
@@ -162,6 +178,12 @@ run_config_migration() {
     set -e
 }
 
+# Run do_config_migration with the pending flag set, as boot_config does.
+run_config_migration_with_pending_flag() {
+    touch "$PENDING_CONFIG_MIGRATION_FLAG"
+    run_config_migration
+}
+
 # #136 with the #96 fallback: the old file has valid_speeds, so it is loaded
 # with -f. "config reload" itself already migrates CONFIG_DB, so by the time
 # config-setup runs do_db_migration there is nothing left to change; the save
@@ -175,10 +197,10 @@ echo '{
     },
     "VERSIONS": {"DATABASE": {"VERSION": "version_202605_01"}}
 }' > "$CONFIG_DB_JSON"
-run_config_migration
+run_config_migration_with_pending_flag
 assert_eq "valid_speeds upgrade: exit status" 0 "$RC"
 assert_eq "valid_speeds upgrade: calls" \
-    $'reload -y -n\nreload -y -n -f\ndb_migrator.py -o migrate\ndb_migrator.py -o migrate\nsave -y' \
+    $'reload -y -n\nreload -y -n -f\ndb_migrator.py -o migrate\ndb_migrator.py -o migrate' \
     "$(cat "$CONFIG_CALL_LOG")"
 assert_eq "valid_speeds upgrade: field left in saved file" false \
     "$(jq '[.PORT[] | has("valid_speeds")] | any' "$CONFIG_DB_JSON")"
@@ -186,6 +208,8 @@ assert_eq "valid_speeds upgrade: other fields kept" '"up"' \
     "$(jq '.PORT.Ethernet0.admin_status' "$CONFIG_DB_JSON")"
 set +e; config reload -y > /dev/null; RC=$?; set -e
 assert_eq "valid_speeds upgrade: later config reload" 0 "$RC"
+assert_eq "valid_speeds upgrade: pending flag cleared" missing \
+    "$([ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] && echo present || echo missing)"
 
 # A config the migrator doesn't change is not saved, so the upgrade leaves
 # the operator's file as it was, even if its key order and formatting differ
@@ -205,7 +229,7 @@ assert_eq "clean upgrade: file unchanged" "" "$(cmp "$CONFIG_DB_JSON" "${FAKE_DI
 echo '{"PORT": {"Ethernet0": {"speed": "100000"}},
 "VERSIONS": {"DATABASE": {"VERSION": "version_202505_01"}}}' > "$CONFIG_DB_JSON"
 run_config_migration
-assert_eq "version upgrade: calls" $'reload -y -n\ndb_migrator.py -o migrate\ndb_migrator.py -o migrate\nsave -y' \
+assert_eq "version upgrade: calls" $'reload -y -n\ndb_migrator.py -o migrate\ndb_migrator.py -o migrate' \
     "$(cat "$CONFIG_CALL_LOG")"
 assert_eq "version upgrade: saved version" '"version_202605_01"' "$(jq '.VERSIONS.DATABASE.VERSION' "$CONFIG_DB_JSON")"
 
@@ -219,6 +243,50 @@ run_config_migration
 assert_eq "failed load: calls" $'reload -y -n\nreload -y -n -f\ndb_migrator.py -o migrate' "$(cat "$CONFIG_CALL_LOG")"
 assert_eq "failed load: file unchanged" "" "$(cmp "$CONFIG_DB_JSON" "${FAKE_DIR}/unloadable.json" 2>&1)"
 CONFIG_RELOAD_VALID=file
+
+# A failed export is not a config difference: the file is left alone, no
+# temporary file is left behind, and the pending flag makes the next boot
+# retry the save. Both a failing sonic-cfggen and output that jq can't parse
+# are covered.
+echo '{"PORT": {"Ethernet0": {"speed": "100000", "valid_speeds": "100000"}}}' > "$CONFIG_DB_JSON"
+cp "$CONFIG_DB_JSON" "${FAKE_DIR}/export-fail.json"
+for failure in nonzero invalid; do
+    CONFIG_EXPORT_FAIL=$failure
+    run_config_migration_with_pending_flag
+    assert_eq "failed export ($failure): exit status" 1 "$RC"
+    assert_eq "failed export ($failure): file unchanged" "" \
+        "$(cmp "$CONFIG_DB_JSON" "${FAKE_DIR}/export-fail.json" 2>&1)"
+    assert_eq "failed export ($failure): pending flag kept" present \
+        "$([ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] && echo present || echo missing)"
+    assert_eq "failed export ($failure): no temporary file left" "" \
+        "$(find "$FAKE_DIR" -maxdepth 1 -name '*.tmp.*' -print)"
+    set +e; config_db_matches_files; RC=$?; set -e
+    assert_eq "failed export ($failure): compare returns error, not a difference" 2 "$RC"
+    rm -f "$PENDING_CONFIG_MIGRATION_FLAG"
+done
+CONFIG_EXPORT_FAIL=""
+
+# A failed save (the atomic replace cannot be done) also leaves the original
+# file in place and keeps the pending flag for the next boot.
+echo '{"PORT": {"Ethernet0": {"speed": "100000", "valid_speeds": "100000"}}}' > "$CONFIG_DB_JSON"
+cp "$CONFIG_DB_JSON" "${FAKE_DIR}/save-fail.json"
+replace_config_db_file() {
+    return 1
+}
+run_config_migration_with_pending_flag
+assert_eq "failed save: exit status" 1 "$RC"
+assert_eq "failed save: file unchanged" "" "$(cmp "$CONFIG_DB_JSON" "${FAKE_DIR}/save-fail.json" 2>&1)"
+assert_eq "failed save: pending flag kept" present \
+    "$([ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] && echo present || echo missing)"
+assert_eq "failed save: no temporary file left" "" \
+    "$(find "$FAKE_DIR" -maxdepth 1 -name '*.tmp.*' -print)"
+rm -f "$PENDING_CONFIG_MIGRATION_FLAG"
+replace_config_db_file() {
+    local export_file="$1"
+    local file="$2"
+    chmod "$(stat -c '%a' "$file" 2>/dev/null || echo 644)" "$export_file" 2>/dev/null || true
+    mv -f "$export_file" "$file"
+}
 
 # Multi-ASIC: a difference in one ASIC namespace alone counts.
 NUM_ASIC=2
