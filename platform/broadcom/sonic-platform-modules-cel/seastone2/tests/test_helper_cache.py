@@ -12,6 +12,8 @@ hardware or SONiC packages.
 """
 
 import subprocess
+import threading
+import time
 from unittest.mock import patch
 
 import pytest
@@ -40,11 +42,20 @@ class Clock:
 def bmc():
     fake = FakeIpmitool()
     fake.clock = Clock()
-    helper.clear_cache()
+    reset_sensor_state()
     with patch.object(subprocess, 'getstatusoutput', fake), \
-            patch.object(helper.time, 'monotonic', fake.clock):
+            patch.object(subprocess, 'Popen', fake.popen), \
+            patch.object(helper.time, 'monotonic', fake.clock), \
+            patch.object(helper, '_sensor_executor', lambda worker: worker()):
         yield fake
+    reset_sensor_state()
+
+
+def reset_sensor_state():
+    """Forget every cache and snapshot field, including in-flight flags."""
     helper.clear_cache()
+    helper._sensor_scan_running = False
+    helper._sensor_next_scan = 0.0
 
 
 def api():
@@ -365,11 +376,115 @@ def test_presence_changes_visible_at_next_psud_poll(bmc):
 # #163 made duplicate reads cheap, but every distinct sensor read was still
 # its own ipmitool process (~0.17 s CPU each here). psud polls ten PSU sensors
 # per 3 s cycle and thermalctld reads every fan speed and temperature, so pmon
-# burned 0.5-1.5 cores. The helper now answers a burst of `raw 0x04 0x2d`
-# reads from one `ipmitool sdr elist` snapshot.
+# burned 0.5-1.5 cores. A background `ipmitool sdr elist` snapshot now serves
+# a burst of `raw 0x04 0x2d` reads, but only where the snapshot provably
+# returns the same analog byte as the raw command would have.
 
-SDR_CMD = 'ipmitool sdr elist'
+SDR_CMD = 'stdbuf -oL ipmitool sdr elist'
 PSU_RAW = 'ipmitool raw 0x04 0x2D {}'
+
+
+def raw_cmd(sensor_id):
+    return PSU_RAW.format('0x%02x' % sensor_id)
+
+
+def sdr_elist(rows):
+    return '\n'.join('{:<20} | {:02X}h | ok  |  7.1 | {}'.format(
+        name, sensor_id, reading) for name, sensor_id, reading in rows)
+
+
+# Paired captures: the reply `ipmitool raw 0x04 0x2d <id>` recorded on a
+# Seastone 2 and the matching `ipmitool sdr elist` reading.
+CAPTURES = [
+    (0x01, 'Base_Temp_U5',  ' 1e c0 00 00', '30 degrees C'),
+    (0x03, 'Switch_Temp_U1', ' 25 c0 00 00', '37 degrees C'),
+    (0x0d, 'PSUL_Temp1',    ' 1e c0 00 00', '30 degrees C'),
+    (0x0f, 'PSUL_VOut',     ' 78 c0 00 00', '12.00 Volts'),
+    (0x10, 'PSUL_COut',     ' 0a c0 00 00', '3.00 Amps'),
+    (0x11, 'PSUL_POut',     ' 0c c0 00 00', '60.00 Watts'),
+    (0x17, 'PSUR_Temp1',    ' 23 c0 00 00', '35 degrees C'),
+    (0x19, 'PSUR_VOut',     ' 79 c0 00 00', '12.10 Volts'),
+    (0x1a, 'PSUR_COut',     ' 14 c0 00 00', '6.00 Amps'),
+    (0x1b, 'PSUR_POut',     ' 0f c0 00 00', '75.00 Watts'),
+    (0x80, 'Fan1_Rear',     ' 3c c0 00 00', '9000 RPM'),
+    (0x81, 'Fan1_Front',    ' 46 c0 00 00', '10500 RPM'),
+    (0x8a, 'PSU1_Fan',      ' 5a c0 00 00', '9000 RPM'),
+]
+CAPTURE_RAW = {sid: raw for sid, _, raw, _ in CAPTURES}
+
+
+def configure(bmc, captures=CAPTURES):
+    rows = []
+    for entry in captures:
+        if len(entry) == 4:
+            sid, name, raw, reading = entry
+        else:
+            name, sid, reading = entry
+            raw = CAPTURE_RAW.get(sid)
+        rows.append((name, sid, reading))
+        if raw is not None:
+            bmc.responses[raw_cmd(sid)] = raw
+            bmc.responses[PSU_RAW.format(str(sid))] = raw
+            # fan.py spells the netfn/cmd in lower case.
+            bmc.responses['ipmitool raw 0x04 0x2d {}'.format(sid)] = raw
+    bmc.responses[SDR_CMD] = sdr_elist(rows)
+
+
+def raw_sensor_calls(bmc):
+    return [call for call in bmc.calls
+            if call.lower().startswith('ipmitool raw 0x04 0x2d')]
+
+
+def warm_raw(bmc, captures=CAPTURES):
+    for entry in captures:
+        sid, raw = entry[0], entry[2] if len(entry) == 4 else CAPTURE_RAW[entry[1]]
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x%02x' % sid) == (True, raw)
+    assert helper._sensor_scan_running is False
+
+
+def warm(bmc, captures=CAPTURES):
+    """One full raw pass: every sensor is read and its conversion verified."""
+    configure(bmc, captures)
+    warm_raw(bmc, captures)
+
+
+def forget_raw_cache():
+    """Drop cached raw replies but keep the verified snapshot."""
+    helper._cache.clear()
+
+
+def test_snapshot_replies_are_identical_to_recorded_raw_reads(bmc):
+    warm(bmc)
+    forget_raw_cache()
+    bmc.calls.clear()
+    for sid, _, raw, _ in CAPTURES:
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x%02x' % sid) == (True, raw)
+    # Not one subprocess: every answer came from the verified snapshot.
+    assert bmc.calls == []
+
+
+def test_thermal_and_fan_reads_share_one_snapshot(bmc):
+    configure(bmc, [
+        (0x01, 'Base_Temp_U5', ' 1e c0 00 00', '30 degrees C'),
+        (0x03, 'Switch_Temp_U1', ' 25 c0 00 00', '37 degrees C'),
+        (0x80, 'Fan1_Rear', ' 3c c0 00 00', '9000 RPM'),
+        (0x81, 'Fan1_Front', ' 46 c0 00 00', '10500 RPM'),
+    ])
+    # First pass: raw reads establish the conversion for each sensor.
+    assert thermal_module.Thermal(0).get_temperature() == 30.0    # starts burst
+    assert thermal_module.Thermal(2).get_temperature() == 37.0    # triggers scan
+    assert fan_module.Fan(0, 1).get_speed() == int((9000.0 / fan_module.MAX_RPM_REAR) * 100)
+    assert fan_module.Fan(0, 0).get_speed() == int((10500.0 / fan_module.MAX_RPM_FRONT) * 100)
+
+    forget_raw_cache()
+    bmc.calls.clear()
+    assert thermal_module.Thermal(0).get_temperature() == 30.0
+    assert thermal_module.Thermal(2).get_temperature() == 37.0
+    assert fan_module.Fan(0, 1).get_speed() == int((9000.0 / fan_module.MAX_RPM_REAR) * 100)
+    assert fan_module.Fan(0, 0).get_speed() == int((10500.0 / fan_module.MAX_RPM_FRONT) * 100)
+    assert bmc.calls == []
+
+
 PSU_READINGS = [
     ('PSUL_Temp1', 0x0d, '30 degrees C'),
     ('PSUL_VOut', 0x0f, '12.00 Volts'),
@@ -389,11 +504,6 @@ PSU_RAW_REPLIES = {
 PSU_CYCLE_VALUES = [12.0, 3.0, 60.0, 30.0, True, 12.1, 6.0, 75.0, 35.0, True]
 
 
-def sdr_elist(rows):
-    return '\n'.join('{:<20} | {:02X}h | ok  |  7.1 | {}'.format(name, sensor_id, reading)
-                     for name, sensor_id, reading in rows)
-
-
 def read_psu_cycle():
     """One psud pass: both PSUs, every attribute psud asks for."""
     readings = []
@@ -407,83 +517,183 @@ def read_psu_cycle():
     return readings
 
 
-def sensor_calls(bmc):
-    return [call for call in bmc.calls
-            if call.lower().startswith('ipmitool raw 0x04 0x2d')]
-
-
-def test_psu_cycle_spawn_count_drops_and_values_match(bmc):
-    bmc.responses[SDR_CMD] = sdr_elist(PSU_READINGS)
+def test_psu_cycle_values_match_and_steady_state_needs_no_raw_analog_reads(bmc):
+    configure(bmc, [
+        (sid, name, PSU_RAW_REPLIES['0x%02x' % sid], reading)
+        for name, sid, reading in PSU_READINGS])
     for key, reply in PSU_RAW_REPLIES.items():
         bmc.responses[PSU_RAW.format(key)] = reply
     bmc.responses[PSU_RAW.format('0x72')] = ' 00 c0 01 00'
     bmc.responses[PSU_RAW.format('0x73')] = ' 00 c0 01 00'
 
-    batched = read_psu_cycle()
-    batched_calls = list(bmc.calls)
-    helper.clear_cache()
-    bmc.calls.clear()
-    with patch.object(helper, 'ANALOG_SCALES', {}):
-        unbatched = read_psu_cycle()
-        unbatched_calls = list(bmc.calls)
-
-    assert batched == unbatched == PSU_CYCLE_VALUES
-    # Without the snapshot: ten per-attribute sensor processes per cycle.
-    assert len(unbatched_calls) == 10
-    assert SDR_CMD not in unbatched_calls
-    # With it: the first sensor and the two discrete status reads stay raw,
-    # and one `sdr elist` serves every other reading.
-    assert batched_calls.count(SDR_CMD) == 1
-    assert len([call for call in batched_calls
-                if call.lower().startswith('ipmitool raw 0x04 0x2d')]) == 3
-    assert len(batched_calls) == 4 < len(unbatched_calls)
-
-
-def test_thermal_and_fan_reads_share_one_snapshot(bmc):
-    bmc.responses[SDR_CMD] = sdr_elist([
-        ('Base_Temp_U5', 0x01, '30 degrees C'),
-        ('Switch_Temp_U1', 0x03, '37 degrees C'),
-        ('Fan1_Rear', 0x80, '9000 RPM'),
-        ('Fan1_Front', 0x81, '10500 RPM'),
-    ])
-    bmc.responses[SENSOR_READ_CMD.format('0x01')] = ' 1e c0 00 00'
-
-    assert thermal_module.Thermal(0).get_temperature() == 30.0   # first, raw
-    assert thermal_module.Thermal(2).get_temperature() == 37.0   # starts the bulk
-    front = fan_module.Fan(0, 0)
-    rear = fan_module.Fan(0, 1)
-    assert front.get_speed() == 45
-    assert rear.get_speed() == int((9000.0 / fan_module.MAX_RPM_REAR) * 100)
-
-    # One raw read plus one bulk read replaces 22 per-attribute processes.
+    assert read_psu_cycle() == PSU_CYCLE_VALUES   # first pass: raw + one scan
     assert bmc.calls.count(SDR_CMD) == 1
-    assert len(sensor_calls(bmc)) == 1
+    all_raw = raw_sensor_calls(bmc)
+    assert len(all_raw) == 10                     # 8 analog + 2 status
+
+    forget_raw_cache()
+    bmc.calls.clear()
+    assert read_psu_cycle() == PSU_CYCLE_VALUES
+    # Only the two discrete status sensors still need a raw event-byte read.
+    assert SDR_CMD not in bmc.calls
+    assert raw_sensor_calls(bmc) == [PSU_RAW.format('0x72'),
+                                     PSU_RAW.format('0x73')]
 
 
-def test_snapshot_is_keyed_by_sensor_number_not_name(bmc):
+def test_lone_sensor_read_stays_one_raw_call(bmc):
+    # A one-off `show platform ...` read must not pay for the bulk command.
+    bmc.responses[PSU_RAW.format('0x0f')] = ' 78 c0 00 00'
+    assert psu_module.Psu(0).get_voltage() == 12.0
+    assert bmc.calls == [PSU_RAW.format('0x0f')]
+
+
+def test_status_sensors_are_never_served_from_the_snapshot(bmc):
+    configure(bmc, [
+        (0x0f, 'PSUL_VOut', ' 78 c0 00 00', '12.00 Volts'),
+        (0x10, 'PSUL_COut', ' 0a c0 00 00', '3.00 Amps'),
+    ])
+    bmc.responses[SDR_CMD] = sdr_elist([
+        ('PSUL_Status', 0x72, 'Presence detected'),
+        ('PSUL_VOut', 0x0f, '12.00 Volts'),
+        ('PSUL_COut', 0x10, '3.00 Amps'),
+    ])
+    bmc.responses[PSU_RAW.format('0x72')] = ' 00 c0 01 00'
+    psu = psu_module.Psu(0)
+    assert psu.get_presence() is True       # raw event byte
+    assert psu.get_voltage() == 12.0
+    assert psu.get_current() == 3.0
+    forget_raw_cache()
+    bmc.calls.clear()
+    assert psu.get_presence() is True       # still the raw event read
+    assert raw_sensor_calls(bmc) == [PSU_RAW.format('0x72')]
+
+
+# ------------------------------------------------ identity and equivalence
+
+@pytest.mark.parametrize('reading', (
+    '150 RPM',      # byte 1 at scale 150 or byte 150 at scale 1
+    '22500 RPM',    # byte 150 at scale 150 only (not 150)
+))
+def test_ambiguous_or_verified_fan_scale_never_guesses(bmc, reading):
+    raw = ' 96 c0 00 00' if reading == '22500 RPM' else ' 01 c0 00 00'
+    captures = [(0x80, 'Fan1_Rear', raw, reading),
+                (0x0f, 'PSUL_VOut', ' 78 c0 00 00', '12.00 Volts')]
+    warm(bmc, captures)
+    readings, duplicate = helper._parse_sdr_elist([(sdr_elist(
+        [('Fan1_Rear', 0x80, reading)]), bmc.clock.now)])
+    byte = helper._sensor_byte(readings[0x80], helper.SENSOR_SPECS[0x80])
+    if reading == '150 RPM':
+        assert byte is None            # ambiguous: never pick a scale
+        assert not duplicate
+        forget_raw_cache()
+        bmc.calls.clear()
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x80') == (True, raw)
+        assert raw_sensor_calls(bmc) == [raw_cmd(0x80)]   # always raw
+    else:
+        assert byte == 0x96            # unambiguous conversion
+        forget_raw_cache()
+        bmc.calls.clear()
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x80') == (True, raw)
+        assert bmc.calls == []
+
+
+def test_psu_fan_100_rpm_is_ambiguous_too(bmc):
+    reading = '100 RPM'          # byte 1 at scale 100 or byte 100 at scale 1
+    assert helper._sensor_byte(
+        helper._SdrReading(100.0, 0, 'RPM', 'ok', 0.0),
+        helper.SENSOR_SPECS[0x8a]) is None
+
+
+@pytest.mark.parametrize('reading', (
+    'N/A',
+    'disabled',
+    '-5 degrees C',
+    '0x01',
+    '12.00 RPM',       # wrong unit for a voltage sensor
+    'Presence detected',
+))
+def test_unavailable_or_mismatched_readings_fall_back(bmc, reading):
+    captures = [(0x0f, 'PSUL_VOut', ' 78 c0 00 00', reading),
+                (0x10, 'PSUL_COut', ' 0a c0 00 00', '3.00 Amps')]
+    warm(bmc, captures)
+    assert 0x0f not in helper._sensor_verified
+    forget_raw_cache()
+    bmc.calls.clear()
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+    assert raw_sensor_calls(bmc) == [raw_cmd(0x0f)]
+
+
+def test_whole_byte_reading_is_not_trusted_without_a_paired_raw_reply(bmc):
+    # 12.00 V is byte 120 on this platform, but nothing has proven the BMC's
+    # SDR uses that conversion yet.
+    configure(bmc, [(0x0f, 'PSUL_VOut', ' 78 c0 00 00', '12.00 Volts'),
+                    (0x10, 'PSUL_COut', ' 0a c0 00 00', '3.00 Amps')])
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x10') == (True, ' 0a c0 00 00')
+    # Drop the observation/verification for 0x0f but keep the snapshot.
+    with helper._sensor_lock:
+        helper._sensor_verified.pop(0x0f, None)
+        helper._sensor_observations.pop(0x0f, None)
+    forget_raw_cache()
+    bmc.calls.clear()
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+    assert raw_sensor_calls(bmc) == [raw_cmd(0x0f)]   # unverified -> raw
+
+
+def test_sdr_coefficients_that_disagree_with_raw_are_never_used(bmc):
+    # A BMC whose SDR applies different coefficients prints 12.00 V for raw
+    # byte 0xf0 (240), not 0x78. The conversion must not be trusted.
+    warm(bmc, [(0x0f, 'PSUL_VOut', ' f0 c0 00 00', '12.00 Volts'),
+               (0x10, 'PSUL_COut', ' 0a c0 00 00', '3.00 Amps')])
+    assert 0x0f not in helper._sensor_verified
+    forget_raw_cache()
+    bmc.calls.clear()
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' f0 c0 00 00')
+    assert raw_sensor_calls(bmc) == [raw_cmd(0x0f)]
+
+
+def test_duplicate_sensor_numbers_are_never_served(bmc):
+    captures = [(0x0f, 'PSUL_VOut', ' 78 c0 00 00', '12.00 Volts'),
+                (0x10, 'PSUL_COut', ' 0a c0 00 00', '3.00 Amps')]
+    configure(bmc, captures)
     bmc.responses[SDR_CMD] = (
-        'No name the platform knows | 01h | ok  |  7.1 | 30 degrees C\n'
-        'Fan1_Front | 81h | ok  | 29.2 | 10500 RPM\n'
-        'torn line without columns\n'
-        'PSUL_Status | 72h | ok  | 10.2 | Presence detected\n')
-    assert helper._parse_sdr_elist(bmc.responses[SDR_CMD]) == {
-        0x01: 30.0, 0x81: 10500.0}
+        'PSUL_VOut | 0Fh | ok  |  7.1 | 12.00 Volts\n'
+        'PSUL_VOut_copy | 0Fh | ok  |  7.1 | 12.10 Volts\n'
+        'PSUL_COut | 10h | ok  |  7.1 | 3.00 Amps')
+    warm_raw(bmc, captures)
+    assert 0x0f not in helper._sensor_verified
+    forget_raw_cache()
+    bmc.calls.clear()
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+    assert raw_sensor_calls(bmc) == [raw_cmd(0x0f)]
+
+
+def test_snapshot_is_keyed_by_sensor_number_not_name():
+    records = [
+        ('No name the platform knows | 01h | ok  |  7.1 | 30 degrees C\n', 1.0),
+        ('Fan1_Front | 81h | ok  | 29.2 | 10500 RPM\n', 2.0),
+        ('torn line without columns\n', 3.0),
+        ('PSUL_Status | 72h | ok  | 10.2 | Presence detected\n', 4.0),
+        ('PSUL_VOut | 0Fh | ok  |  7.1 | 12.00 Volts\n', 5.0),
+    ]
+    readings, duplicate = helper._parse_sdr_elist(records)
+    assert set(readings) == {0x01, 0x81, 0x0f}
+    assert readings[0x01].value == 30.0 and readings[0x01].stamp == 1.0
+    assert readings[0x81].value == 10500.0
+    assert readings[0x0f].value == 12.0 and readings[0x0f].decimals == 2
+    assert duplicate == set()
 
 
 def test_unscalable_snapshot_reading_falls_back_to_raw(bmc):
     # 12.09 Volts cannot be a whole analog byte on the VOUT scale (0.1 V);
     # the read must use the old raw command and keep the old value.
-    bmc.responses[SDR_CMD] = sdr_elist([
-        ('PSUL_COut', 0x10, '3.00 Amps'),
-        ('PSUL_VOut', 0x0f, '12.09 Volts'),
-    ])
-    bmc.responses[PSU_RAW.format('0x10')] = ' 0a c0 00 00'
-    bmc.responses[PSU_RAW.format('0x0f')] = ' 78 c0 00 00'
+    configure(bmc, [(0x0f, 'PSUL_VOut', ' 78 c0 00 00', '12.09 Volts'),
+                    (0x10, 'PSUL_COut', ' 0a c0 00 00', '3.00 Amps')])
     psu = psu_module.Psu(0)
     assert psu.get_current() == 3.0     # first sensor, raw
     assert psu.get_voltage() == 12.0    # bulk triggered, entry unusable -> raw
     assert bmc.calls.count(SDR_CMD) == 1
-    assert sensor_calls(bmc) == [PSU_RAW.format('0x10'), PSU_RAW.format('0x0f')]
+    assert raw_sensor_calls(bmc) == [PSU_RAW.format('0x10'), PSU_RAW.format('0x0f')]
 
 
 def test_snapshot_failure_keeps_na_behaviour(bmc):
@@ -497,53 +707,131 @@ def test_snapshot_failure_keeps_na_behaviour(bmc):
     assert psu.get_presence() is False
     assert psu.get_status() is False
     assert psu.get_status_led() == 'N/A'
+    # One failed bulk read, and raw fallbacks stay immediate afterwards.
     assert bmc.calls.count(SDR_CMD) == 1
 
 
-def test_snapshot_expiry_starts_a_new_bulk_read(bmc):
-    bmc.responses[SDR_CMD] = sdr_elist(PSU_READINGS)
-    bmc.responses[PSU_RAW.format('0x0f')] = ' 78 c0 00 00'
-    psu = psu_module.Psu(0)
-    assert psu.get_voltage() == 12.0
-    assert psu.get_current() == 3.0
-    bmc.clock.advance(helper.SENSOR_SNAPSHOT_TTL + 1)
-    assert psu.get_voltage() == 12.0    # first sensor of the new window
-    assert psu.get_power() == 60.0      # second distinct sensor re-reads bulk
-    assert bmc.calls.count(SDR_CMD) == 2
-
-
-def test_clear_cache_drops_the_snapshot(bmc):
-    bmc.responses[SDR_CMD] = sdr_elist(PSU_READINGS)
-    bmc.responses[PSU_RAW.format('0x0f')] = ' 78 c0 00 00'
-    psu = psu_module.Psu(0)
-    assert psu.get_voltage() == 12.0
-    assert psu.get_current() == 3.0
+def test_clear_cache_drops_the_snapshot_and_verification(bmc):
+    warm(bmc)
+    forget_raw_cache()
+    bmc.calls.clear()
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+    assert bmc.calls == []
     helper.clear_cache()
-    assert psu.get_voltage() == 12.0
-    assert psu.get_power() == 60.0
-    assert bmc.calls.count(SDR_CMD) == 2
+    assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+    assert bmc.calls == [raw_cmd(0x0f)]
 
 
-def test_lone_sensor_read_stays_one_raw_call(bmc):
-    # A one-off `show platform ...` read must not pay for the bulk command.
-    bmc.responses[PSU_RAW.format('0x0f')] = ' 78 c0 00 00'
-    assert psu_module.Psu(0).get_voltage() == 12.0
-    assert bmc.calls == [PSU_RAW.format('0x0f')]
+# ------------------------------------------------ freshness and latency
+
+def run_queued_scan(bmc, workers):
+    assert len(workers) == 1
+    workers.pop(0)()
+    assert helper._sensor_scan_running is False
 
 
-def test_status_sensors_are_never_served_from_the_snapshot(bmc):
-    bmc.responses[SDR_CMD] = sdr_elist([
-        ('PSUL_Status', 0x72, 'Presence detected'),
-        ('PSUL_VOut', 0x0f, '12.00 Volts'),
-        ('PSUL_COut', 0x10, '3.00 Amps'),
+def test_each_reading_is_timestamped_when_it_is_read_not_when_scan_ends(bmc):
+    # Four lines, 1.2 s apart: the first is 3.6 s old when the scan ends and
+    # must not be served; the last one is brand new.
+    warm(bmc, [
+        (0x01, 'Base_Temp_U5', ' 1e c0 00 00', '30 degrees C'),
+        (0x0d, 'PSUL_Temp1', ' 1e c0 00 00', '30 degrees C'),
+        (0x0f, 'PSUL_VOut', ' 78 c0 00 00', '12.00 Volts'),
+        (0x10, 'PSUL_COut', ' 0a c0 00 00', '3.00 Amps'),
     ])
-    bmc.responses[PSU_RAW.format('0x0f')] = ' 78 c0 00 00'
-    bmc.responses[PSU_RAW.format('0x10')] = ' 0a c0 00 00'
-    bmc.responses[PSU_RAW.format('0x72')] = ' 00 c0 01 00'
-    psu = psu_module.Psu(0)
-    assert psu.get_presence() is True       # raw event byte
-    assert psu.get_voltage() == 12.0
-    assert psu.get_current() == 3.0         # bulk, which also lists 72h
-    bmc.clock.advance(helper.CACHE_TTL_READ + 1)
-    assert psu.get_presence() is True       # still the raw event read
-    assert bmc.calls[-1] == PSU_RAW.format('0x72')
+    bmc.clock.advance(helper.SENSOR_SNAPSHOT_TTL + 0.1)   # first snapshot stale
+    bmc.scan_line_delay = 1.2
+    workers = []
+    with patch.object(helper, '_sensor_executor', workers.append):
+        # The stale snapshot forces raw reads; the second distinct sensor
+        # queues the slow bulk scan.
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x01') == (True, ' 1e c0 00 00')
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+        run_queued_scan(bmc, workers)
+        assert bmc.clock.now == pytest.approx(1000.0 + 3.1 + 4.8)
+
+        forget_raw_cache()
+        bmc.calls.clear()
+        # First line (stamp now - 3.6 s) is expired: raw fallback.
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x01') == (True, ' 1e c0 00 00')
+        assert raw_sensor_calls(bmc) == [raw_cmd(0x01)]
+        # Last line (stamp now) is fresh: served from the snapshot.
+        bmc.calls.clear()
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x10') == (True, ' 0a c0 00 00')
+        assert bmc.calls == []
+
+
+def test_expiry_starts_at_the_line_timestamp(bmc):
+    configure(bmc, [
+        (0x01, 'Base_Temp_U5', ' 1e c0 00 00', '30 degrees C'),
+        (0x0f, 'PSUL_VOut', ' 78 c0 00 00', '12.00 Volts'),
+    ])
+    workers = []
+    with patch.object(helper, '_sensor_executor', workers.append):
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x01') == (True, ' 1e c0 00 00')
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+        run_queued_scan(bmc, workers)
+        forget_raw_cache()
+        bmc.clock.advance(helper.SENSOR_SNAPSHOT_TTL - 0.1)
+        bmc.calls.clear()
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+        assert bmc.calls == []
+        bmc.clock.advance(0.2)          # now 3.1 s after the line was read
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+        assert raw_sensor_calls(bmc) == [raw_cmd(0x0f)]
+
+
+def test_raw_fallback_is_not_delayed_by_a_running_scan(bmc):
+    configure(bmc)
+    workers = []
+    with patch.object(helper, '_sensor_executor', workers.append):
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x01') == (True, ' 1e c0 00 00')
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+        assert len(workers) == 1        # scan exists but has not run
+        started = bmc.clock.now
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x10') == (True, ' 0a c0 00 00')
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x11') == (True, ' 0c c0 00 00')
+        # Neither call waited for the scan's clock to move.
+        assert bmc.clock.now == started
+        assert raw_sensor_calls(bmc) == [raw_cmd(0x01), raw_cmd(0x0f),
+                                         raw_cmd(0x10), raw_cmd(0x11)]
+
+
+def test_raw_fallback_does_not_block_on_a_threaded_scan(bmc):
+    configure(bmc)
+    bmc.scan_gate = threading.Event()
+    executor = lambda worker: threading.Thread(target=worker, daemon=True).start()
+    with patch.object(helper, '_sensor_executor', executor):
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x01') == (True, ' 1e c0 00 00')
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (True, ' 78 c0 00 00')
+        assert helper._sensor_scan_running is True
+        started = time.monotonic()
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x10') == (True, ' 0a c0 00 00')
+        assert time.monotonic() - started < 0.5
+        bmc.scan_gate.set()
+        for _ in range(200):
+            if not helper._sensor_scan_running:
+                break
+            time.sleep(0.01)
+
+
+def test_failed_scan_is_retried_after_the_window_not_every_read(bmc):
+    # No `sdr elist` reply: the scan fails. Raw fallbacks stay immediate and
+    # the bulk read is not restarted on every following sensor read.
+    workers = []
+    with patch.object(helper, '_sensor_executor', workers.append):
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x0f') == (False, '')
+        assert helper.APIHelper().ipmi_raw('0x04', '0x2D 0x10') == (False, '')
+        run_queued_scan(bmc, workers)
+        assert bmc.calls.count(SDR_CMD) == 1
+        started = bmc.clock.now
+        for sid in range(0x01, 0x08):
+            helper.APIHelper().ipmi_raw('0x04', '0x2D 0x%02x' % sid)
+        assert len(workers) == 0        # no retry inside the backoff window
+        assert bmc.calls.count(SDR_CMD) == 1
+        assert bmc.clock.now == started
+    bmc.clock.advance(helper.SENSOR_SNAPSHOT_TTL + 1)
+    with patch.object(helper, '_sensor_executor', workers.append):
+        helper.APIHelper().ipmi_raw('0x04', '0x2D 0x01')
+        helper.APIHelper().ipmi_raw('0x04', '0x2D 0x02')
+        assert len(workers) == 1        # retried once the window passed

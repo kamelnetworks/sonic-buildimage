@@ -4,7 +4,9 @@ import os
 import re
 import struct
 import subprocess
+import threading
 import time
+from collections import namedtuple
 from mmap import *
 from sonic_py_common.device_info import get_platform_and_hwsku
 
@@ -51,43 +53,83 @@ CACHE_TTLS = (
 #
 # `ipmitool sdr elist` returns every sensor (number, status and converted
 # reading) from one process, so a burst of `raw 0x04 0x2d <id>` reads is served
-# from one snapshot. The snapshot reports physical values, while psu.py,
-# thermal.py and fan.py read the raw analog byte; both are related by the
-# conversion this platform already applies (analog byte * scale), so the byte
-# is recovered by inverting that conversion. A converted reading only replaces
-# a raw read when it inverts to a whole byte in range; otherwise the read falls
-# back to the original raw command, so values and N/A-on-failure behaviour stay
-# exactly as before when the BMC scales a sensor differently.
+# from one snapshot. The snapshot reports physical values while psu.py,
+# thermal.py and fan.py read the raw analog byte, exactly as the original raw
+# command returned it.
+#
+# A converted SDR reading is only trusted after this process has seen an actual
+# `raw 0x04 0x2d` reply for that sensor number and the two agree byte for byte.
+# ipmitool applies the SDR's own M/B coefficients, offsets and signed format
+# before printing, so a whole-byte inversion alone proves nothing; without
+# such a paired observation (or with a reading that is ambiguous between two
+# known scales, e.g. a fan at 150 which is byte 1 at scale 150 and byte 150 at
+# scale 1) the read falls back to the original raw command. Duplicate sensor
+# numbers, non-ok status, unavailable readings and unit mismatches also fall
+# back, so neither identity nor value can be silently replaced.
+#
+# The bulk read runs in a background thread and timestamps every line when it
+# arrives, not when the scan ends. `stdbuf -oL` keeps ipmitool from block
+# buffering its output through a pipe (plain ipmitool is used if stdbuf is
+# missing), so a line is stamped when the BMC read it, not seconds later.
+# Each reading therefore expires three seconds after it was read; a scan
+# slower than that simply serves only its recent readings. A raw fallback
+# never waits for a running or failed scan.
 #
 # Discrete status sensors carry event bits rather than an analog value and are
 # not part of an SDR reading, so they keep their raw read.
-SENSOR_SNAPSHOT_CMD = "ipmitool sdr elist"
+SENSOR_SNAPSHOT_CMD = "stdbuf -oL ipmitool sdr elist"
+SENSOR_SNAPSHOT_FALLBACK_CMD = "ipmitool sdr elist"
 SENSOR_SNAPSHOT_TTL = CACHE_TTL_READ
+SENSOR_SCAN_TRIGGER_TTL = CACHE_TTL_READ
 _SENSOR_READ = re.compile(
     r'^ipmitool raw 0x04 0x2d (?:0x([0-9a-f]{1,2})|([0-9]{1,3}))$')
 _SENSOR_NUMBER = re.compile(r'^\s*(?:0x([0-9a-f]+)|([0-9a-f]+)h|([0-9]+))\s*$')
-_FIRST_NUMBER = re.compile(r'[-+]?[0-9]+(?:\.[0-9]+)?')
-# sensor number -> physical value of one analog byte (psu.py / thermal.py /
-# fan.py formulas). Several candidates cover a BMC that already applies the
-# scaling in its SDR; the first one that yields a whole byte wins.
-ANALOG_SCALES = {
-    0x0d: (1.0,), 0x0e: (1.0,), 0x17: (1.0,), 0x18: (1.0,),  # PSU temps, C
-    0x0f: (0.1,), 0x19: (0.1,),                              # VOUT, V
-    0x10: (0.3,), 0x1a: (0.3,),                              # COUT, A
-    0x11: (5.0,), 0x1b: (5.0,),                              # POUT, W
-}
-ANALOG_SCALES.update({sid: (1.0,) for sid in
-                      (0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-                       0x4c, 0x56)})                          # board/ASIC temps
-ANALOG_SCALES.update({sid: (150.0, 1.0) for sid in range(0x80, 0x88)})
-ANALOG_SCALES.update({sid: (100.0, 1.0) for sid in (0x8a, 0x8b)})  # PSU fans
-# A byte recovered from a two-decimal converted reading must be whole.
-_RAW_TOLERANCE = 0.02
+_SDR_READING = re.compile(
+    r'^\s*([-+]?[0-9]+)(?:\.([0-9]+))?\s+(\S.*?)\s*$')
+
+
+def _sensor_spec(scale, unit, *alternatives):
+    """Physical value of one analog byte, plus any other plausible scale."""
+    return (scale, unit, (scale,) + alternatives)
+
+
+# sensor number -> (scale, unit, alternative scales). The alternatives are the
+# conversions this platform has ever assumed for that sensor; a reading that
+# inverts to a whole byte under more than one of them is ambiguous.
+SENSOR_SPECS = {}
+for _sid in (0x0d, 0x0e, 0x17, 0x18):                  # PSU temps, C
+    SENSOR_SPECS[_sid] = _sensor_spec(1.0, 'degrees C')
+for _sid in (0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+             0x4c, 0x56):                               # board/ASIC temps
+    SENSOR_SPECS[_sid] = _sensor_spec(1.0, 'degrees C')
+for _sid in (0x0f, 0x19):                               # VOUT, V
+    SENSOR_SPECS[_sid] = _sensor_spec(0.1, 'Volts')
+for _sid in (0x10, 0x1a):                               # COUT, A
+    SENSOR_SPECS[_sid] = _sensor_spec(0.3, 'Amps')
+for _sid in (0x11, 0x1b):                               # POUT, W
+    SENSOR_SPECS[_sid] = _sensor_spec(5.0, 'Watts')
+for _sid in range(0x80, 0x88):                          # front/rear fans
+    SENSOR_SPECS[_sid] = _sensor_spec(150.0, 'RPM', 1.0)
+for _sid in (0x8a, 0x8b):                               # PSU fans
+    SENSOR_SPECS[_sid] = _sensor_spec(100.0, 'RPM', 1.0)
+del _sid
+
+_SdrReading = namedtuple('_SdrReading', 'value decimals unit status stamp')
+_Snapshot = namedtuple('_Snapshot', 'readings duplicate started finished')
 
 _cache = {}
 _presence_replies = {}
+_sensor_lock = threading.Lock()
 _sensor_snapshot = None
 _sensor_pending = None
+_sensor_scan_running = False
+_sensor_next_scan = 0.0
+_sensor_generation = 0
+_sensor_verified = {}       # sensor number -> (scale, status-byte suffix)
+_sensor_observations = {}   # sensor number -> (byte, suffix, stamp)
+# Tests replace this with a synchronous or queued runner; None starts a
+# background thread, so callers never wait for the scan.
+_sensor_executor = None
 _FRU_FIELD_COMMAND = re.compile(
     r"^(ipmitool fru (?:list|print) [0-9]+) \| grep "
     r"'(Board Part Number|Board Serial|Product Name|Product Serial)'\s*$")
@@ -104,9 +146,14 @@ def clear_cache():
 
 
 def _drop_sensor_snapshot():
-    global _sensor_snapshot, _sensor_pending
-    _sensor_snapshot = None
-    _sensor_pending = None
+    global _sensor_snapshot, _sensor_pending, _sensor_generation
+    with _sensor_lock:
+        _sensor_snapshot = None
+        _sensor_pending = None
+        _sensor_verified.clear()
+        _sensor_observations.clear()
+        # A bulk read that started before this point describes the old state.
+        _sensor_generation += 1
 
 
 def _sensor_read_id(key):
@@ -130,68 +177,266 @@ def _sensor_number(text):
     return int(dec_id)
 
 
-def _parse_sdr_elist(output):
-    """Maps sensor number -> converted reading from `ipmitool sdr elist`."""
+def _tolerance(decimals):
+    """Half a unit in the last printed decimal place."""
+    return 0.5 * 10 ** -decimals + 1e-9
+
+
+def _unit_matches(unit, expected):
+    unit = unit.strip().lower()
+    expected = expected.lower()
+    return unit.startswith(expected) or (expected == 'degrees c' and unit == 'c')
+
+
+def _sensor_byte(reading, spec):
+    """
+    Recovers the analog byte a converted SDR reading must have come from.
+
+    Returns None unless the reading is an ok, non-negative value with the
+    unit and precision this platform's formula produces and exactly one of
+    the known scales maps it onto a whole byte in range. Ambiguity is never
+    resolved by preferring a scale: the caller falls back to the raw read.
+    """
+    if reading is None or reading.status != 'ok':
+        return None
+    scale, expected_unit, alternatives = spec
+    if not _unit_matches(reading.unit, expected_unit):
+        return None
+    if reading.value < 0:
+        # The platform formula consumes an unsigned byte; a signed or
+        # offset SDR value cannot be proven equivalent by inversion.
+        return None
+    tolerance = _tolerance(reading.decimals)
+    candidates = set()
+    for alternative in alternatives:
+        raw = reading.value / alternative
+        rounded = int(round(raw))
+        if 0 <= rounded <= 0xFF and abs(raw - rounded) * alternative <= tolerance:
+            candidates.add(rounded)
+    return candidates.pop() if len(candidates) == 1 else None
+
+
+def _format_sensor_reply(byte, suffix):
+    reply = " {:02x}".format(byte)
+    return reply + (' ' + suffix if suffix else '')
+
+
+def _parse_sdr_elist(records):
+    """
+    Parses `ipmitool sdr elist` records, timestamped as each line is read.
+
+    `records` is an iterable of (line, stamp). Returns (readings, duplicate)
+    where readings maps a sensor number to _SdrReading and duplicate holds
+    sensor numbers that appeared more than once (their identity is unsafe).
+    """
     readings = {}
-    for line in output.splitlines():
+    duplicate = set()
+    seen = set()
+    for line, stamp in records:
         fields = line.split('|')
         if len(fields) < 5:
             continue
         sensor_id = _sensor_number(fields[1])
         if sensor_id is None:
             continue
-        value = _FIRST_NUMBER.search(fields[4])
-        if value is not None:
-            readings[sensor_id] = float(value.group())
-    return readings
+        if sensor_id in seen:
+            duplicate.add(sensor_id)
+            readings.pop(sensor_id, None)
+            continue
+        seen.add(sensor_id)
+        match = _SDR_READING.match(fields[4])
+        if match is None:
+            # N/A, disabled, 0x.. or a discrete string: not an analog value.
+            continue
+        whole, fraction, unit = match.groups()
+        value = float(whole + ('.' + fraction if fraction else ''))
+        readings[sensor_id] = _SdrReading(
+            value, len(fraction or ''), unit, fields[2].strip().lower(), stamp)
+    return readings, duplicate
 
 
-def _analog_byte(reading, scales):
-    """Recovers the analog byte from a converted SDR reading, or None."""
-    if reading is None:
-        return None
-    for scale in scales:
-        raw = reading / scale
-        rounded = int(round(raw))
-        if 0 <= rounded <= 0xFF and abs(raw - rounded) <= _RAW_TOLERANCE:
-            return rounded
-    return None
+def _read_sdr_elist(cmd):
+    """Runs the bulk read, stamping each line when it arrives."""
+    records = []
+    try:
+        proc = subprocess.Popen(cmd, shell=True,
+                                stdout=subprocess.PIPE,
+                                universal_newlines=True, bufsize=1)
+    except Exception:
+        return 1, records
+    try:
+        for line in proc.stdout:
+            records.append((line, time.monotonic()))
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return 1, records
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+    try:
+        return proc.wait(), records
+    except Exception:
+        return 1, records
+
+
+def _verify_reading(snapshot, sensor_id, reading, byte, suffix):
+    """Trusts one sensor's SDR conversion only if a raw reply agrees."""
+    spec = SENSOR_SPECS.get(sensor_id)
+    if spec is None or sensor_id in snapshot.duplicate or reading is None:
+        return
+    expected = _sensor_byte(reading, spec)
+    if expected is None or expected != byte:
+        return
+    with _sensor_lock:
+        # A clear/write may have dropped the snapshot meanwhile.
+        if _sensor_snapshot is not snapshot:
+            return
+        _sensor_verified[sensor_id] = (spec[0], suffix)
+
+
+def _verify_snapshot(snapshot):
+    """Pairs the new snapshot with recent raw replies for the same sensors."""
+    with _sensor_lock:
+        observations = dict(_sensor_observations)
+    for sensor_id, (byte, suffix, stamp) in observations.items():
+        if abs(snapshot.finished - stamp) > SENSOR_SNAPSHOT_TTL:
+            continue
+        reading = snapshot.readings.get(sensor_id)
+        if reading is None or abs(reading.stamp - stamp) > SENSOR_SNAPSHOT_TTL:
+            continue
+        _verify_reading(snapshot, sensor_id, reading, byte, suffix)
+
+
+def _remember_sensor_raw(sensor_id, output):
+    """Records a real raw reply so SDR conversions can be verified against it."""
+    parts = output.split()
+    if not parts:
+        return
+    try:
+        byte = int(parts[0], 16)
+    except ValueError:
+        return
+    if not 0 <= byte <= 0xFF:
+        return
+    byte, suffix = byte, ' '.join(parts[1:])
+    stamp = time.monotonic()
+    with _sensor_lock:
+        _sensor_observations[sensor_id] = (byte, suffix, stamp)
+        snapshot = _sensor_snapshot
+    # A snapshot read may already have finished for this raw reply.
+    if snapshot is not None:
+        reading = snapshot.readings.get(sensor_id)
+        if reading is not None and abs(reading.stamp - stamp) <= SENSOR_SNAPSHOT_TTL:
+            _verify_reading(snapshot, sensor_id, reading, byte, suffix)
+
+
+def _scan_once():
+    global _sensor_snapshot, _sensor_scan_running, _sensor_next_scan
+    global _sensor_pending
+    with _sensor_lock:
+        generation = _sensor_generation
+    ret, records = _read_sdr_elist(SENSOR_SNAPSHOT_CMD)
+    if ret == 127:
+        # No stdbuf in this container; plain ipmitool still streams or not.
+        ret, records = _read_sdr_elist(SENSOR_SNAPSHOT_FALLBACK_CMD)
+    finished = time.monotonic()
+    readings, duplicate = _parse_sdr_elist(records)
+    snapshot = None
+    if ret == 0:
+        snapshot = _Snapshot(readings, duplicate, records[0][1] if records
+                             else finished, finished)
+    with _sensor_lock:
+        published = generation == _sensor_generation
+        if published:
+            _sensor_snapshot = snapshot
+            # A failed bulk read is retried after the freshness window, not
+            # on every following sensor read; raw fallbacks are unaffected.
+            _sensor_next_scan = finished + SENSOR_SNAPSHOT_TTL if ret else 0.0
+            if snapshot is not None:
+                for sensor_id in list(_sensor_observations):
+                    if finished - _sensor_observations[sensor_id][2] > 2 * SENSOR_SNAPSHOT_TTL:
+                        del _sensor_observations[sensor_id]
+        _sensor_scan_running = False
+        _sensor_pending = None
+    if snapshot is not None and published:
+        _verify_snapshot(snapshot)
+
+
+def _run_sensor_scan():
+    """Background entry point; an unexpected failure must not wedge scans."""
+    global _sensor_scan_running, _sensor_next_scan, _sensor_pending
+    try:
+        _scan_once()
+    except Exception:
+        with _sensor_lock:
+            _sensor_scan_running = False
+            _sensor_pending = None
+            _sensor_next_scan = time.monotonic() + SENSOR_SNAPSHOT_TTL
+
+
+def _maybe_start_sensor_scan(sensor_id, now):
+    """Starts the bulk read in the background; never runs it in the caller."""
+    global _sensor_pending, _sensor_scan_running, _sensor_next_scan
+    with _sensor_lock:
+        if _sensor_scan_running or now < _sensor_next_scan:
+            return
+        pending = _sensor_pending
+        if pending is not None and pending[0] > now:
+            if pending[1] == sensor_id:
+                return
+        else:
+            # A lone sensor read stays one raw call; only a burst pays for
+            # the bulk read, which is what the daemon cycles do.
+            _sensor_pending = (now + SENSOR_SCAN_TRIGGER_TTL, sensor_id)
+            return
+        _sensor_pending = None
+        _sensor_scan_running = True
+        _sensor_next_scan = now + SENSOR_SNAPSHOT_TTL
+        executor = _sensor_executor
+    if executor is None:
+        threading.Thread(target=_run_sensor_scan, daemon=True,
+                         name='seastone2-sdr-snapshot').start()
+    else:
+        executor(_run_sensor_scan)
 
 
 def _snapshot_reply(sensor_id, now):
     """
-    Answers one analog sensor read from the bulk snapshot when possible.
+    Answers one analog sensor read from the verified bulk snapshot.
 
-    Returns (exit status, output) in the shape of a `raw 0x04 0x2d` reply,
-    or None to let the caller issue the original raw command.
+    Returns (exit status, output) shaped exactly like a `raw 0x04 0x2d`
+    reply, or None to let the caller run the original raw command. Serving
+    never waits for a scan: the bulk read is only ever started in the
+    background.
     """
-    global _sensor_snapshot, _sensor_pending
-    scales = ANALOG_SCALES.get(sensor_id)
-    if scales is None:
+    spec = SENSOR_SPECS.get(sensor_id)
+    if spec is None:
         return None
-    snapshot = _sensor_snapshot
-    if snapshot is not None and snapshot[0] > now:
-        raw = _analog_byte(snapshot[1].get(sensor_id), scales)
-        return None if raw is None else (0, " {:02x} c0 00 00".format(raw))
-    # No usable snapshot. A single sensor read stays one raw call; the bulk
-    # read is only paid for once a second distinct sensor is asked for in
-    # this window, which is what the daemon cycles do and a one-off CLI read
-    # does not.
-    if _sensor_pending is not None and _sensor_pending[0] > now:
-        if _sensor_pending[1] == sensor_id:
+    with _sensor_lock:
+        snapshot = _sensor_snapshot
+        verified = _sensor_verified.get(sensor_id)
+    if snapshot is not None:
+        reading = snapshot.readings.get(sensor_id)
+        fresh = (reading is not None and
+                 reading.stamp <= now < reading.stamp + SENSOR_SNAPSHOT_TTL)
+        if fresh and verified is not None:
+            byte = _sensor_byte(reading, spec)
+            scale, suffix = verified
+            if byte is not None and scale == spec[0]:
+                return 0, _format_sensor_reply(byte, suffix)
+        if fresh or (reading is not None and sensor_id in snapshot.duplicate):
+            # The snapshot already describes this sensor. It is unusable or
+            # not yet proven; another bulk read would not change that, so
+            # the fallback raw reply (which also proves the conversion)
+            # runs immediately instead of starting a scan.
             return None
-    else:
-        _sensor_pending = (now + SENSOR_SNAPSHOT_TTL, sensor_id)
-        return None
-    ret, data = subprocess.getstatusoutput(SENSOR_SNAPSHOT_CMD)
-    # Expire from completion: the readings describe the BMC state as it was
-    # when the slow bulk command answered.
-    finished = time.monotonic()
-    readings = _parse_sdr_elist(data) if ret == 0 else {}
-    _sensor_snapshot = (finished + SENSOR_SNAPSHOT_TTL, readings)
-    _sensor_pending = None
-    raw = _analog_byte(readings.get(sensor_id), scales)
-    return None if raw is None else (0, " {:02x} c0 00 00".format(raw))
+    _maybe_start_sensor_scan(sensor_id, now)
+    return None
 
 
 def _observe_presence(key, result):
@@ -266,6 +511,9 @@ def run_ipmitool(cmd):
         return entry[1]
 
     ret, data = subprocess.getstatusoutput(cmd)
+    if sensor_id is not None and ret == 0:
+        # An actual raw reply is the only proof of a sensor's conversion.
+        _remember_sensor_raw(sensor_id, data)
     _observe_presence(key, (ret, data.strip()))
     if ret != 0:
         ttl = min(ttl, CACHE_TTL_READ)

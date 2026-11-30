@@ -143,6 +143,50 @@ class FakeIpmitool:
                 return 0, '\n'.join(fields)
         return 1, 'Unable to send RAW command (channel=0x0 netfn=0x3a lun=0x0 cmd=0x3 rsp=0xcc): Invalid data field in request'
 
+    def popen(self, cmd, **kwargs):
+        """Stand-in for subprocess.Popen used by the bulk SDR snapshot."""
+        self.calls.append(cmd)
+        return _FakePopen(self, cmd)
+
+
+class _FakeStdout:
+    """Iterates a canned reply, optionally advancing a fake clock per line."""
+
+    def __init__(self, owner, lines):
+        self._owner = owner
+        self._lines = iter(lines)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        gate = getattr(self._owner, 'scan_gate', None)
+        if gate is not None:
+            gate.wait(5)
+        line = next(self._lines)
+        clock = getattr(self._owner, 'clock', None)
+        delay = getattr(self._owner, 'scan_line_delay', 0.0)
+        if clock is not None and delay:
+            clock.advance(delay)
+        return line
+
+    def close(self):
+        pass
+
+
+class _FakePopen:
+    def __init__(self, owner, cmd):
+        self._owner = owner
+        data = owner.responses.get(cmd)
+        self.returncode = 0 if data is not None else 1
+        self.stdout = _FakeStdout(owner, data.splitlines(True) if data else [])
+
+    def wait(self):
+        return self.returncode
+
+    def kill(self):
+        pass
+
 
 @pytest.fixture
 def ipmi():
@@ -151,6 +195,7 @@ def ipmi():
     fake = FakeIpmitool()
     helper.clear_cache()
     with patch.object(subprocess, 'getstatusoutput', fake), \
+            patch.object(subprocess, 'Popen', fake.popen), \
             patch.object(helper, 'CACHE_TTLS', ()):
         yield fake
 
