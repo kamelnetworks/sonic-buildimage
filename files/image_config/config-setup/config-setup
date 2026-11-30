@@ -40,6 +40,8 @@ CONFIG_SETUP_PRE_MIGRATION_FLAG=${CONFIG_SETUP_VAR_DIR}/pending_pre_migration
 CONFIG_SETUP_POST_MIGRATION_FLAG=${CONFIG_SETUP_VAR_DIR}/pending_post_migration
 CONFIG_SETUP_INITIALIZATION_FLAG=${CONFIG_SETUP_VAR_DIR}/pending_initialization
 CONFIG_SETUP_CONF=/etc/config-setup/config-setup.conf
+PENDING_CONFIG_MIGRATION_FLAG=/etc/sonic/pending_config_migration
+PENDING_CONFIG_SAVE_FLAG=/etc/sonic/pending_config_save
 
 TACACS_JSON_BACKUP=tacacs.json
 
@@ -461,47 +463,273 @@ do_db_migration()
     fi
 }
 
-# Succeed if CONFIG_DB matches the config_db file on disk in every namespace,
-# independent of key order and formatting
-config_db_matches_files()
+cleanup_config_db_exports()
 {
-    local asic_num=0
+    local export_file
 
-    cmp -s <(jq -S . ${CONFIG_DB_JSON} 2>/dev/null) \
-           <(sonic-cfggen -d --print-data 2>/dev/null | jq -S . 2>/dev/null) || return 1
+    for export_file in "${CONFIG_DB_EXPORTS[@]}"; do
+        rm -f "$export_file"
+    done
+    CONFIG_DB_EXPORTS=()
+    CONFIG_DB_EXPORT_FILES=()
+}
+
+# Export CONFIG_DB of every namespace to a temporary file next to the config_db
+# file it may replace. Fills CONFIG_DB_EXPORTS and CONFIG_DB_EXPORT_FILES (host
+# first, then asic0..N). Fails if an export fails or does not produce exactly
+# one JSON object, so a failed or ambiguous export is never mistaken for a
+# config difference.
+export_config_dbs()
+{
+    local -a namespaces=("")
+    local asic_num=0
+    local namespace target tmp
+
+    CONFIG_DB_EXPORTS=()
+    CONFIG_DB_EXPORT_FILES=()
+
     while [[ ($asic_num -lt $NUM_ASIC) && ($NUM_ASIC -gt 1) ]]; do
-        cmp -s <(jq -S . ${CONFIG_DB_PATH}${CONFIG_DB_PREFIX}$asic_num${CONFIG_DB_SUFFIX} 2>/dev/null) \
-               <(sonic-cfggen -n "asic$asic_num" -d --print-data 2>/dev/null | jq -S . 2>/dev/null) || return 1
+        namespaces+=("asic$asic_num")
         ((asic_num = asic_num + 1))
+    done
+
+    for namespace in "${namespaces[@]}"; do
+        if [[ -z "$namespace" ]]; then
+            target="$CONFIG_DB_JSON"
+        else
+            target="${CONFIG_DB_PATH}${CONFIG_DB_PREFIX}${namespace#asic}${CONFIG_DB_SUFFIX}"
+        fi
+        # Same directory as the target, so replacing it is an atomic rename.
+        if ! tmp="$(mktemp "${target}.tmp.XXXXXX")"; then
+            cleanup_config_db_exports
+            return 1
+        fi
+        CONFIG_DB_EXPORTS+=("$tmp")
+        CONFIG_DB_EXPORT_FILES+=("$target")
+        if [[ -n "$namespace" ]]; then
+            sonic-cfggen -n "$namespace" -d --print-data > "$tmp" 2>/dev/null
+        else
+            sonic-cfggen -d --print-data > "$tmp" 2>/dev/null
+        fi || {
+            cleanup_config_db_exports
+            return 1
+        }
+        if ! jq -s -e 'length == 1 and (.[0] | type == "object")' "$tmp" > /dev/null 2>&1; then
+            cleanup_config_db_exports
+            return 1
+        fi
     done
 }
 
-# Save CONFIG_DB if loading and migrating the old image's config_db.json
+# Compare one exported CONFIG_DB with its file on disk, independent of key
+# order and formatting. 0: equal, 1: different, 2: either side could not be
+# read or parsed.
+config_db_file_matches_export()
+{
+    local export_file="$1"
+    local file="$2"
+    local file_canon db_canon rc=0
+
+    file_canon="$(mktemp)" || return 2
+    db_canon="$(mktemp)" || { rm -f "$file_canon"; return 2; }
+    if ! jq -S . "$file" > "$file_canon" 2>/dev/null; then
+        rc=2
+    elif ! jq -S . "$export_file" > "$db_canon" 2>/dev/null; then
+        rc=2
+    elif cmp -s "$file_canon" "$db_canon"; then
+        rc=0
+    else
+        rc=$?
+        # cmp returns 1 for different and 2 for an error.
+        [[ $rc -eq 1 ]] || rc=2
+    fi
+    rm -f "$file_canon" "$db_canon"
+    return $rc
+}
+
+# Compare all exports made by export_config_dbs with their files. Sets
+# CONFIG_DB_EXPORTS_DIFFER per index. 0: all equal, 1: some differ, 2: the
+# comparison itself failed.
+config_db_exports_match_files()
+{
+    local i rc differs=0
+
+    CONFIG_DB_EXPORTS_DIFFER=()
+    for i in "${!CONFIG_DB_EXPORTS[@]}"; do
+        config_db_file_matches_export "${CONFIG_DB_EXPORTS[$i]}" "${CONFIG_DB_EXPORT_FILES[$i]}"
+        rc=$?
+        case $rc in
+            0) CONFIG_DB_EXPORTS_DIFFER[$i]=0 ;;
+            1) CONFIG_DB_EXPORTS_DIFFER[$i]=1; differs=1 ;;
+            *) return 2 ;;
+        esac
+    done
+    [[ $differs -eq 1 ]] && return 1
+    return 0
+}
+
+# Succeed if CONFIG_DB matches the config_db file on disk in every namespace,
+# independent of key order and formatting. Return 2 if an export or parse
+# failed, so callers don't mistake that for a difference.
+config_db_matches_files()
+{
+    local rc
+
+    export_config_dbs || return 2
+    config_db_exports_match_files
+    rc=$?
+    cleanup_config_db_exports
+    return $rc
+}
+
+# Replace a config_db file with an already validated export in the same
+# directory. A function so the tests can simulate a failed save.
+replace_config_db_file()
+{
+    local export_file="$1"
+    local file="$2"
+
+    chmod "$(stat -c '%a' "$file" 2>/dev/null || echo 644)" "$export_file" 2>/dev/null || true
+    mv -f "$export_file" "$file"
+}
+
+# Save CONFIG_DB if the load and migration of the old image's config_db.json
 # changed it. config reload validates the file against the YANG models before
 # it loads anything, and db_migrator only changes CONFIG_DB, so without the
-# save a config the old image wrote keeps failing every later "config reload".
-# Examples are a VLAN mtu above the Bridge's 9100
-# (kamelnetworks/sonic-buildimage#174) and PORT valid_speeds (#136). config
-# reload already runs db_migrator after loading, so CONFIG_DB is compared with
-# the file, not with itself before do_db_migration. This only runs on the
-# first boot into a new image; the database container runs db_migrator again
-# at every cold boot without saving.
+# save a config the old image wrote keeps failing every later "config reload"
+# (kamelnetworks/sonic-buildimage#136). config reload already runs db_migrator
+# after loading, so CONFIG_DB is compared with the file, not with itself
+# before do_db_migration. This only runs on the first boot into a new image;
+# the database container runs db_migrator again at every cold boot without
+# saving.
+# The export goes to a temporary file, is validated, and only then replaces
+# the original with an atomic rename: "config save" redirects straight into
+# the live file and ignores a failed export, which can leave it empty or
+# partial. A failure here returns nonzero so the pending-migration flag stays
+# set and the next boot retries.
 save_migrated_config()
 {
-    if config_db_matches_files; then
+    local i rc
+    local failed=0
+
+    if ! export_config_dbs; then
+        echo "Failed to export CONFIG_DB; not saving the migrated config."
+        logger -t config-setup -p user.warning "Failed to export CONFIG_DB; the migrated config was not saved and will be retried on the next boot."
+        return 1
+    fi
+
+    config_db_exports_match_files
+    rc=$?
+    if [[ $rc -eq 2 ]]; then
+        echo "Failed to compare CONFIG_DB with config_db.json; not saving the migrated config."
+        logger -t config-setup -p user.warning "Failed to compare CONFIG_DB with config_db.json; the migrated config was not saved and will be retried on the next boot."
+        cleanup_config_db_exports
+        return 1
+    fi
+    if [[ $rc -eq 0 ]]; then
+        cleanup_config_db_exports
         return 0
     fi
 
     echo "Migrated CONFIG_DB differs from config_db.json, saving it..."
-    if ! config save -y; then
-        logger -t config-setup -p user.warning "Failed to save the migrated config; run 'config save -y' by hand."
+    for i in "${!CONFIG_DB_EXPORTS[@]}"; do
+        [[ "${CONFIG_DB_EXPORTS_DIFFER[$i]}" == 1 ]] || continue
+        if ! replace_config_db_file "${CONFIG_DB_EXPORTS[$i]}" "${CONFIG_DB_EXPORT_FILES[$i]}"; then
+            logger -t config-setup -p user.warning "Failed to save the migrated config; it was not replaced and will be retried on the next boot."
+            failed=1
+            break
+        fi
+    done
+    cleanup_config_db_exports
+    return $failed
+}
+
+# Retry a save that failed after do_config_migration had already copied and
+# loaded the old image's config. Never copy /etc/sonic/old_config again: a
+# config the operator saved after the failed save is newer than that copy.
+# Load the current saved config instead, migrate it, and save only if needed.
+retry_migrated_config_save()
+{
+    if [[ "$WARM_BOOT" == "true" ]]; then
+        # CONFIG_DB came from the redis dump and can hold unsaved runtime
+        # changes, so don't persist it over the saved config. Retry on the
+        # next cold boot.
+        echo "Warm boot detected; keeping the pending config save for the next cold boot."
+        return 1
     fi
+
+    echo "Retrying the config save from the current config_db.json..."
+    if ! reload_configdb; then
+        echo "Failed to load the current config_db.json; keeping the pending config save."
+        logger -t config-setup -p user.warning "Failed to load the current config_db.json while retrying the save; it will be retried on the next boot."
+        return 1
+    fi
+
+    do_db_migration
+    if ! save_migrated_config; then
+        echo "Retrying the config save failed; keeping the pending config save."
+        return 1
+    fi
+
+    rm -f "$PENDING_CONFIG_SAVE_FLAG" "$PENDING_CONFIG_MIGRATION_FLAG"
+}
+
+# Persist the transition to a save-only retry. On the next boot the save flag
+# takes precedence over the migration flag, so a failed save cannot replay
+# old_config over a config the operator saved after the failure. A full
+# filesystem can refuse to create the save marker; renaming the existing
+# migration marker also persists the transition. If neither works, remove the
+# migration marker rather than leave the old-image copy path armed.
+persist_config_save_retry()
+{
+    if touch "$PENDING_CONFIG_SAVE_FLAG"; then
+        return 0
+    fi
+
+    if [[ -e "$PENDING_CONFIG_MIGRATION_FLAG" ]] && \
+       mv -f "$PENDING_CONFIG_MIGRATION_FLAG" "$PENDING_CONFIG_SAVE_FLAG"; then
+        echo "Created ${PENDING_CONFIG_SAVE_FLAG} by renaming the migration marker."
+        return 0
+    fi
+
+    echo "Failed to create ${PENDING_CONFIG_SAVE_FLAG}; not saving the migrated config."
+    logger -t config-setup -p user.warning "Failed to create ${PENDING_CONFIG_SAVE_FLAG}; the migrated config was not saved and the old-image copy path was disarmed."
+    rm -f "$PENDING_CONFIG_MIGRATION_FLAG"
+    return 1
+}
+
+# Succeed if a saved config_db file still has a VLAN mtu above the Bridge's
+# 9100. A warm upgrade does not save CONFIG_DB, so this saved value would keep
+# failing YANG validation. The value is migrated on the next cold boot.
+saved_config_has_legacy_vlan_mtu()
+{
+    local file
+
+    for file in $(get_config_db_file_list); do
+        file="${CONFIG_DB_PATH}${file}"
+        [[ -r "$file" ]] || continue
+        if jq -e '[.VLAN[]? | select((((.mtu // "0") | tonumber?) // 0) > 9100)] | length > 0' \
+            "$file" > /dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 # Perform configuration migration from backup copy.
 #  - This step is performed when a new image is installed and SONiC switch boots into it
 do_config_migration()
 {
+    local save_failed=0
+
+    # Once the old config has been loaded, a failed save is retried from the
+    # current config_db.json only. Copying old_config again here would put the
+    # pre-upgrade file over a config saved after the failure.
+    if [ -e "$PENDING_CONFIG_SAVE_FLAG" ]; then
+        retry_migrated_config_save
+        return $?
+    fi
+
     # Identify list of files to migrate
     copy_list="minigraph.xml snmp.yml acl.json port_config.json frr telemetry credentials golden_config_db.json"
 
@@ -521,14 +749,24 @@ do_config_migration()
         echo "Warm reboot detected..."
         load_cold_booted_namespaces
         do_db_migration
-        rm -f /etc/sonic/pending_config_migration
+        if saved_config_has_legacy_vlan_mtu; then
+            echo "The saved config has a VLAN mtu above 9100; a cold boot is required to save the clamped value."
+            logger -t config-setup -p user.warning "The saved config has a VLAN mtu above 9100; a cold boot is required to save the clamped value."
+            persist_config_save_retry || true
+        else
+            rm -f "$PENDING_CONFIG_SAVE_FLAG"
+        fi
+        rm -f "$PENDING_CONFIG_MIGRATION_FLAG"
         exit 0
     elif check_all_config_db_present; then
         echo "Use config_db.json from old system..."
         # Don't save over the file if it could not be loaded at all
         if reload_configdb; then
+            # Persist the transition to a save-only retry before attempting
+            # the write. If this fails, the old copy path is disarmed.
+            persist_config_save_retry || return 1
             do_db_migration
-            save_migrated_config
+            save_migrated_config || save_failed=1
         else
             do_db_migration
         fi
@@ -540,7 +778,12 @@ do_config_migration()
         echo "Didn't found neither config_db.json nor minigraph.xml ..."
     fi
 
-    rm -f /etc/sonic/pending_config_migration
+    if [[ $save_failed -ne 0 ]]; then
+        echo "Keeping ${PENDING_CONFIG_MIGRATION_FLAG} and ${PENDING_CONFIG_SAVE_FLAG}; the next boot retries the save from the current config."
+        return 1
+    fi
+
+    rm -f "$PENDING_CONFIG_SAVE_FLAG" "$PENDING_CONFIG_MIGRATION_FLAG"
 }
 
 # Take a backup of current SONiC configuration
@@ -564,7 +807,7 @@ do_config_backup()
 boot_config()
 {
     check_system_warm_boot
-    if [ -e /etc/sonic/pending_config_migration ] || [ -e  ${CONFIG_SETUP_POST_MIGRATION_FLAG} ]; then
+    if [ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] || [ -e "$PENDING_CONFIG_SAVE_FLAG" ] || [ -e  ${CONFIG_SETUP_POST_MIGRATION_FLAG} ]; then
         do_config_migration
     fi
 
