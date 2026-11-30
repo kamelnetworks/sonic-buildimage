@@ -12,17 +12,21 @@ override the environment variables for a site:
   SONIC_BUILD_NAMESPACE       namespace to create/use (sonic-build)
   SONIC_BUILD_PVC             persistent workspace claim (sonic-work)
   SONIC_BUILD_STORAGE_CLASS   StorageClass (unset: cluster default)
-  SONIC_BUILD_NODE            hostname for nodeSelector (unset: no nodeSelector)
-  SONIC_BUILD_WORKSPACE_GIB   PVC/emptyDir size and in-pod budget (150)
+  SONIC_BUILD_NODE            optional hostname nodeSelector entry (unset: none)
+  SONIC_BUILD_WORKSPACE_GIB   PVC/emptyDir size and in-pod budget
+                              (builder.yaml defaults to 300; ephemeral and
+                              preflight default to 150)
 
 Provision:
   tools/kubernetes/render.sh tools/kubernetes/builder.yaml | kubectl apply -f -
   kubectl wait -n "${SONIC_BUILD_NAMESPACE:-sonic-build}" --for=condition=Ready pod/sonic-builder --timeout=300s
 
 The manifest requests 4 CPUs / 32 GiB RAM and limits 8 CPUs / 48 GiB RAM.
-It uses a ReadWriteOnce PVC sized by SONIC_BUILD_WORKSPACE_GIB. Leave
-SONIC_BUILD_STORAGE_CLASS unset to use the cluster default StorageClass. Each
-manifest writes its mode and the same workspace budget to
+It uses a ReadWriteOnce PVC sized by SONIC_BUILD_WORKSPACE_GIB. The persistent
+builder defaults to 300 GiB so a staged checkout and Docker layers leave
+headroom above the 150 GiB minimum that full-image builds require to remain.
+Leave SONIC_BUILD_STORAGE_CLASS unset to use the cluster default StorageClass.
+Each manifest writes its mode and the same workspace budget to
 /etc/sonic-build-workspace.conf, which survives sudo environment filtering.
 Recreate existing pods to install this metadata before image builds. Worktree,
 artifacts and Docker layers persist across pod replacement. Delete only the pod
@@ -54,7 +58,9 @@ for each simultaneous platform build. Do not share writable target directories o
 Docker daemons across parallel jobs.
 
 Full-image targets (including explicit TARGETS=target/sonic-*.bin and debug
-images) require mode=persistent and at least 150 GiB remaining. The guard runs
+images) require mode=persistent and at least 150 GiB remaining. The persistent
+builder defaults to a 300 GiB budget so the checkout and Docker layers do not
+consume the required 150 GiB remainder. The guard runs
 before init/configure and checks that the checkout, /work and /var/lib/docker
 share a filesystem. Remaining capacity is the smaller of filesystem available
 space and the configured budget minus filesystem used space. This intentionally
@@ -114,13 +120,14 @@ loaded image only while the Dockerfile and pinned inputs match. A cold build is 
 of an incremental build speedup; measure both after the first successful image.
 
 preflight.yaml provides a separate temporary workspace sized by
-SONIC_BUILD_WORKSPACE_GIB to diagnose runtime and component compilation while
-persistent storage is unavailable. It is not an image-build workspace. Deleting
-that pod deletes its source, logs and build cache.
+SONIC_BUILD_WORKSPACE_GIB (default 150 GiB) to diagnose runtime and component
+compilation while persistent storage is unavailable. It is not an image-build
+workspace. Deleting that pod deletes its source, logs and build cache.
 
 ephemeral-builder.yaml provides a local emptyDir workspace on the node selected by
-SONIC_BUILD_NODE (or any eligible node when unset). It uses the same workspace
-budget and 750m CPU / 24 GiB memory requests with 8 CPU / 48 GiB memory limits.
+SONIC_BUILD_NODE (or any Linux/amd64 node when unset). It uses the same
+workspace budget (default 150 GiB) and 750m CPU / 24 GiB memory requests with
+8 CPU / 48 GiB memory limits.
 This is a fallback for component builds when the PVC cannot mount. Like the
 preflight pod, it is rejected for full-image targets because its workspace is not
 persistent. Check node filesystem space and existing requests before using it.

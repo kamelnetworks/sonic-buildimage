@@ -2,18 +2,18 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: sonic-preflight
-  namespace: ${SONIC_BUILD_NAMESPACE}
+  namespace: "${SONIC_BUILD_NAMESPACE}"
   labels:
     app: sonic-preflight
 spec:
   automountServiceAccountToken: false
   restartPolicy: Never
-  # BEGIN NODE SELECTOR
   nodeSelector:
     kubernetes.io/os: linux
     kubernetes.io/arch: amd64
-    kubernetes.io/hostname: ${SONIC_BUILD_NODE}
-  # END NODE SELECTOR
+    # BEGIN NODE HOSTNAME
+    kubernetes.io/hostname: "${SONIC_BUILD_NODE}"
+    # END NODE HOSTNAME
   containers:
     - name: builder
       image: ubuntu:22.04

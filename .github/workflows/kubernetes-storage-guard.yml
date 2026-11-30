@@ -27,5 +27,7 @@ jobs:
             tools/kubernetes/render.sh "tools/kubernetes/${manifest}.yaml" "rendered/${manifest}.yaml"
             ! grep -q '\${SONIC_BUILD_' "rendered/${manifest}.yaml"
           done
-      - name: Storage guard regression checks (mocked, no builds)
+      - name: Install manifest test dependency
+        run: python3 -m pip install --disable-pip-version-check PyYAML
+      - name: Render and storage guard regression checks (mocked, no builds)
         run: python3 -m unittest discover -s tools/kubernetes/tests -v

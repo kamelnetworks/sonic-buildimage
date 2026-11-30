@@ -1,19 +1,19 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: ${SONIC_BUILD_NAMESPACE}
+  name: "${SONIC_BUILD_NAMESPACE}"
   labels:
     pod-security.kubernetes.io/enforce: privileged
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: ${SONIC_BUILD_PVC}
-  namespace: ${SONIC_BUILD_NAMESPACE}
+  name: "${SONIC_BUILD_PVC}"
+  namespace: "${SONIC_BUILD_NAMESPACE}"
 spec:
   accessModes: [ReadWriteOnce]
   # BEGIN STORAGE CLASS
-  storageClassName: ${SONIC_BUILD_STORAGE_CLASS}
+  storageClassName: "${SONIC_BUILD_STORAGE_CLASS}"
   # END STORAGE CLASS
   resources:
     requests:
@@ -23,18 +23,18 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: sonic-builder
-  namespace: ${SONIC_BUILD_NAMESPACE}
+  namespace: "${SONIC_BUILD_NAMESPACE}"
   labels:
     app: sonic-builder
 spec:
   automountServiceAccountToken: false
   restartPolicy: Never
-  # BEGIN NODE SELECTOR
   nodeSelector:
     kubernetes.io/os: linux
     kubernetes.io/arch: amd64
-    kubernetes.io/hostname: ${SONIC_BUILD_NODE}
-  # END NODE SELECTOR
+    # BEGIN NODE HOSTNAME
+    kubernetes.io/hostname: "${SONIC_BUILD_NODE}"
+    # END NODE HOSTNAME
   containers:
     - name: builder
       image: ubuntu:22.04
@@ -91,7 +91,7 @@ spec:
   volumes:
     - name: work
       persistentVolumeClaim:
-        claimName: ${SONIC_BUILD_PVC}
+        claimName: "${SONIC_BUILD_PVC}"
     - name: shm
       emptyDir:
         medium: Memory
