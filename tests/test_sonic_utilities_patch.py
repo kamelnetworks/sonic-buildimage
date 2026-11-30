@@ -10,8 +10,9 @@ checks the behaviour the patches add:
     validator, utilities_common.cli.is_hostname(), is exercised here without
     importing sonic-utilities (that needs swsscommon).
   - 0005: 'config interface breakout' gives the new ports the mtu and fec of
-    the ports they replace (#197). ConfigMgmtDPB._inheritPortAttrs() is run
-    here against a stub data tree.
+    the ports they replace (#197), except that a target mode generating rs
+    (PAM4) keeps rs. ConfigMgmtDPB._inheritPortAttrs() is run here against a
+    stub data tree.
 
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
@@ -145,6 +146,16 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         pam4 = {f'Ethernet{i}': {'lanes': f'{i + 1},{i + 2}', 'speed': '100000', 'fec': 'rs'} for i in range(0, 8, 2)}
         out = run({'Ethernet0': {'lanes': '1,2,3,4,5,6,7,8', 'fec': 'none', 'mtu': '9100'}}, pam4)
         self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9100', 'rs')})
+        # PAM4 target with an old fc keeps the generated rs, not fc
+        out = run({'Ethernet0': {'lanes': '1,2,3,4,5,6,7,8', 'fec': 'fc', 'mtu': '9216'}}, pam4)
+        self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9216', 'rs')})
+        # non-PAM4 target with an old rs inherits rs
+        out = run({'Ethernet8': {'lanes': '73,74,75,76', 'fec': 'rs', 'mtu': '9000'}},
+                  {f'Ethernet{i}': {'lanes': str(i), 'speed': '25000'} for i in range(8, 12)})
+        self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9000', 'rs')})
+        # no active old fec keeps the generated value
+        out = run({'Ethernet0': {'lanes': '1,2,3,4,5,6,7,8', 'fec': 'none'}}, pam4)
+        self.assertEqual({e['fec'] for e in out.values()}, {'rs'})
 
     def test_ntp_add_uses_hostname_validation(self):
         main = self.patched('config/main.py')

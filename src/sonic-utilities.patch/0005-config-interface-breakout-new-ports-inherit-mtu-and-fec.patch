@@ -5,19 +5,21 @@ Subject: [PATCH] config interface breakout: new ports inherit mtu and fec
 
 The ports that 'config interface breakout' adds get the highest mtu of the
 ports it deletes, and the fec of the first deleted port (in lane order)
-whose fec is set and not 'none'. Without an active fec on any deleted port,
-a new port keeps the fec from platform.json (rs for 50G+ per lane) or gets
-'none'. Without an mtu on any deleted port, the new ports get no mtu.
+whose fec is set and not 'none'. A target mode that generates rs (PAM4)
+keeps rs instead of inheriting an old fec. Without an active fec on any
+deleted port, a new port keeps the fec from platform.json (rs for 50G+ per
+lane) or gets 'none'. Without an mtu on any deleted port, the new ports get
+no mtu.
 
 kamelnetworks/sonic-buildimage#197
 ---
- config/config_mgmt.py            |  53 ++++++++
- tests/config_dpb_inherit_test.py | 200 +++++++++++++++++++++++++++++++
- 2 files changed, 253 insertions(+)
+ config/config_mgmt.py            |  59 ++++++++++
+ tests/config_dpb_inherit_test.py | 239 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 298 insertions(+)
  create mode 100644 tests/config_dpb_inherit_test.py
 
 diff --git a/config/config_mgmt.py b/config/config_mgmt.py
-index b16ffd89..383b1960 100644
+index b16ffd8..b3b17c7 100644
 --- a/config/config_mgmt.py
 +++ b/config/config_mgmt.py
 @@ -428,6 +428,10 @@ class ConfigMgmtDPB(ConfigMgmt):
@@ -31,7 +33,7 @@ index b16ffd89..383b1960 100644
              # delete Port and get the Config diff, deps and True/False
              delConfigToLoad, deps, ret = self._deletePorts(ports=delPorts, \
                  force=force)
-@@ -465,6 +469,55 @@ class ConfigMgmtDPB(ConfigMgmt):
+@@ -465,6 +469,61 @@ class ConfigMgmtDPB(ConfigMgmt):
  
          return None, True
  
@@ -40,9 +42,11 @@ index b16ffd89..383b1960 100644
 +        Copy mtu and fec of the ports being deleted to the ports being added.
 +        The new ports get the highest mtu of the old ports, and the fec of the
 +        first old port (in lane order) whose fec is active, i.e. set and not
-+        'none'. If no old port had an active fec, a new port keeps the fec
-+        that platform.json gives it (rs for 50G+ per lane), else gets 'none'.
-+        Without an mtu on any old port, the new ports get no mtu (default).
++        'none'. A target mode that generates rs (PAM4) keeps rs instead of
++        inheriting, since those lanes do not accept a legacy fec such as 'fc'.
++        If no old port had an active fec, a new port keeps the fec that
++        platform.json gives it, else gets 'none'. Without an mtu on any old
++        port, the new ports get no mtu (default).
 +
 +        Parameters:
 +            delPorts (list): ports to be deleted.
@@ -74,10 +78,14 @@ index b16ffd89..383b1960 100644
 +            entry = dict(entry)
 +            if mtu is not None:
 +                entry['mtu'] = mtu
-+            if fec is not None:
-+                entry['fec'] = fec
-+            elif not entry.get('fec'):
-+                entry['fec'] = 'none'
++            # platform.json generates rs for PAM4. Keep that generated fec
++            # whatever the old ports used; a legacy fec such as 'fc' is not
++            # accepted by those lanes.
++            if entry.get('fec') != 'rs':
++                if fec is not None:
++                    entry['fec'] = fec
++                elif not entry.get('fec'):
++                    entry['fec'] = 'none'
 +            newJson['PORT'][port] = entry
 +        self.sysLog(doPrint=True, msg='Ports {} inherit mtu {} fec {} from {}'.\
 +            format(list(newJson['PORT'].keys()), mtu, fec, delPorts))
@@ -89,16 +97,17 @@ index b16ffd89..383b1960 100644
          Delete ports and dependencies from data tree, validate and return resultant
 diff --git a/tests/config_dpb_inherit_test.py b/tests/config_dpb_inherit_test.py
 new file mode 100644
-index 00000000..3c93d4d2
+index 0000000..34c05dc
 --- /dev/null
 +++ b/tests/config_dpb_inherit_test.py
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,239 @@
 +'''
 +Dynamic Port Breakout: the ports that breakOutPort() adds inherit mtu and fec
 +from the ports it deletes. The highest mtu of the old ports wins, and the fec
-+of the first old port (in lane order) whose fec is set and not 'none'. Without
-+an active fec on any old port, a new port keeps the fec from platform.json
-+(rs for 50G+ per lane) or gets 'none'.
++of the first old port (in lane order) whose fec is set and not 'none'. A
++target mode that generates rs (PAM4) keeps rs instead of inheriting an old
++fec. Without an active fec on any old port, a new port keeps the fec from
++platform.json (rs for 50G+ per lane) or gets 'none'.
 +'''
 +import json
 +import os
@@ -266,6 +275,44 @@ index 00000000..3c93d4d2
 +        assert ret is True
 +        entry = added_ports(cmdpb)['Ethernet0']
 +        assert (entry['mtu'], entry['fec'], entry['speed']) == ('9216', 'rs', '400000')
++
++    def test_pam4_target_keeps_generated_rs_over_old_fc(self):
++        # Silverstone-X 400G -> 4x100G: platform.json gives the PAM4 children
++        # rs. The old 400G's fc must not replace it.
++        lanes = list(range(1, 9))
++        cmdpb = dpb(base_config({
++            'Ethernet0': port('Eth1', '1,2,3,4,5,6,7,8', '400000', mtu='9216', fec='fc'),
++        }))
++        deps, ret = break_out(cmdpb, ['Ethernet0'], child_ports(0, lanes, '100000', 2, fec='rs'))
++
++        assert ret is True
++        added = added_ports(cmdpb)
++        assert sorted(added) == ['Ethernet0', 'Ethernet2', 'Ethernet4', 'Ethernet6']
++        for name, entry in added.items():
++            assert (entry['mtu'], entry['fec']) == ('9216', 'rs'), name
++
++    def test_non_pam4_target_inherits_old_rs(self):
++        # The target gives its children no fec, so the old active rs is used.
++        cmdpb = dpb(base_config({
++            'Ethernet8': port('Eth3', '73,74,75,76', '100000', mtu='9000', fec='rs'),
++        }))
++        deps, ret = break_out(cmdpb, ['Ethernet8'], child_ports(8, [73, 74, 75, 76], '25000', 1))
++
++        assert ret is True
++        for name, entry in added_ports(cmdpb).items():
++            assert (entry['mtu'], entry['fec']) == ('9000', 'rs'), name
++
++    def test_no_active_old_fec_keeps_generated_rs(self):
++        # 'none' on the old 400G is not active, so the PAM4 children keep rs.
++        lanes = list(range(1, 9))
++        cmdpb = dpb(base_config({
++            'Ethernet0': port('Eth1', '1,2,3,4,5,6,7,8', '400000', mtu='9216', fec='none'),
++        }))
++        deps, ret = break_out(cmdpb, ['Ethernet0'], child_ports(0, lanes, '100000', 2, fec='rs'))
++
++        assert ret is True
++        for name, entry in added_ports(cmdpb).items():
++            assert (entry['mtu'], entry['fec']) == ('9216', 'rs'), name
 +
 +    def test_force_and_default_config(self):
 +        # -f deletes the ACL binding, -l merges the default config for the
