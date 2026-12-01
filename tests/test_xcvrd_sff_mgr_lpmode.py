@@ -46,6 +46,7 @@ except ImportError:
     sys.modules[_stub.__name__] = _stub
 
 from sonic_platform_base.sonic_xcvr.api.public.cmis import CmisApi  # noqa: E402
+from sonic_platform_base.sonic_xcvr.api.public.sff8436 import Sff8436Api  # noqa: E402
 from sonic_platform_base.sonic_xcvr.api.public.sff8636 import Sff8636Api  # noqa: E402
 from xcvrd.sff_mgr import SffManagerTask  # noqa: E402
 from xcvrd.xcvrd_utilities.port_event_helper import PortChangeEvent  # noqa: E402
@@ -268,6 +269,24 @@ class SffMgrPlatformTest(unittest.TestCase):
         sfp._xcvr_api.set_lpmode.assert_not_called()
         sfp._xcvr_api.tx_disable_channel.assert_not_called()
 
+    def check_sff8436_lpmode_override(self, sfp):
+        api = MagicMock(spec=Sff8436Api)
+        sfp._xcvr_api = api
+        # Without power override, get_lpmode() falls back to the hardware pin (asserted).
+        api.get_power_override.return_value = False
+        api.get_power_set.return_value = False
+        self.assertTrue(sfp.get_lpmode())
+        # With power override enabled and power_set=False (high power), EEPROM wins over the pin.
+        api.get_power_override.return_value = True
+        api.get_power_set.return_value = False
+        self.assertFalse(sfp.get_lpmode())
+        # With power override enabled and power_set=True (low power), returns True.
+        api.get_power_set.return_value = True
+        self.assertTrue(sfp.get_lpmode())
+        # If reading power_set fails (None), falls back to the hardware pin.
+        api.get_power_set.return_value = None
+        self.assertTrue(sfp.get_lpmode())
+
 
 class PmonDaemonControlTest(unittest.TestCase):
     """enable_xcvrd_sff_mgr is set and reaches the xcvrd command line."""
@@ -348,6 +367,11 @@ class SilverstoneXLpmodeTest(SffMgrPlatformTest):
         sfp = self.silverstone_sfp(0)
         self.check_cmis_skipped(sfp, 0)
 
+    def test_sff8436_lpmode_override(self):
+        self.eeprom_file(qsfp28_eeprom())
+        sfp = self.silverstone_sfp(0, lpmode_pin='1')
+        self.check_sff8436_lpmode_override(sfp)
+
 class S5232FLpmodeTest(SffMgrPlatformTest):
     def test_qsfp_lpmode_pin(self):
         self.eeprom_file(qsfp28_eeprom())
@@ -380,6 +404,11 @@ class S5232FLpmodeTest(SffMgrPlatformTest):
         self.eeprom_file(qsfp28_eeprom())
         sfp = self.s5232f_sfp(1)
         self.check_cmis_skipped(sfp, 1)
+
+    def test_sff8436_lpmode_override(self):
+        self.eeprom_file(qsfp28_eeprom())
+        sfp = self.s5232f_sfp(1, lpmode_pin=True)
+        self.check_sff8436_lpmode_override(sfp)
 
 
 class Seastone2LpmodeTest(SffMgrPlatformTest):
@@ -417,6 +446,11 @@ class Seastone2LpmodeTest(SffMgrPlatformTest):
         self.eeprom_file(qsfp28_eeprom())
         sfp = self.seastone2_sfp(0)
         self.check_cmis_skipped(sfp, 1)
+
+    def test_sff8436_lpmode_override(self):
+        self.eeprom_file(qsfp28_eeprom())
+        sfp = self.seastone2_sfp(0, lpmode_pin='1')
+        self.check_sff8436_lpmode_override(sfp)
 
 
 class PowerClassTest(SffMgrPlatformTest):
