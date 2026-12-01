@@ -1,0 +1,877 @@
+From 22033351cd07c7fc9baee50d1b8fdc7587ab6bd9 Mon Sep 17 00:00:00 2001
+From: Wu Miao <wu.miao@nokia.com>
+Date: Tue, 24 Nov 2026 10:06:37 -0500
+Subject: [PATCH] [gnoi] implement System.Ping
+
+Ping returned Unimplemented. It now runs the host's ping through nsenter
+and streams the parsed output:
+
+- one response per reply, then the summary statistics
+- a count of 0 sends 5 pings, -1 pings until the RPC is cancelled, and
+  an interval of -1 is a flood ping, which needs a count; intervals
+  below 10ms are refused
+- network_instance other than default runs ping with ip vrf exec, which
+  needs the host's cgroup namespace
+- destination, source and VRF names are validated so they cannot be
+  read as ping options; ping errors such as an unknown host return
+  InvalidArgument with ping's message
+
+The request validation, VRF and error helpers are in netdiag.go so that
+Traceroute can share them.
+
+pkg/exec gains RunHostCommandStream, which passes each output line to a
+callback and kills the command when the RPC goes away.
+
+Signed-off-by: Wu Miao <wu.miao@nokia.com>
+Upstream: https://github.com/sonic-net/sonic-gnmi/pull/902 (head 22033351cd07)
+---
+ gnmi_server/gnoi_system.go      |   4 +-
+ gnmi_server/server_test.go      |   2 +-
+ pkg/exec/command.go             |  80 +++++++++
+ pkg/exec/command_test.go        |  76 +++++++++
+ pkg/gnoi/system/netdiag.go      | 106 ++++++++++++
+ pkg/gnoi/system/netdiag_test.go | 292 ++++++++++++++++++++++++++++++++
+ pkg/gnoi/system/ping.go         | 189 +++++++++++++++++++++
+ 7 files changed, 746 insertions(+), 3 deletions(-)
+ create mode 100644 pkg/gnoi/system/netdiag.go
+ create mode 100644 pkg/gnoi/system/netdiag_test.go
+ create mode 100644 pkg/gnoi/system/ping.go
+
+diff --git a/gnmi_server/gnoi_system.go b/gnmi_server/gnoi_system.go
+index 9d0a6ab..e781bde 100644
+--- a/gnmi_server/gnoi_system.go
++++ b/gnmi_server/gnoi_system.go
+@@ -298,7 +298,7 @@ func (srv *Server) CancelReboot(ctx context.Context, req *syspb.CancelRebootRequ
+ 	return resp.(*syspb.CancelRebootResponse), nil
+ }
+ 
+-// Ping is unimplemented.
++// Ping runs ping on the host and streams the replies and summary.
+ func (srv *Server) Ping(req *syspb.PingRequest, stream syspb.System_PingServer) error {
+ 	ctx := stream.Context()
+ 	_, err := authenticate(srv.config, ctx, "gnoi", true)
+@@ -306,7 +306,7 @@ func (srv *Server) Ping(req *syspb.PingRequest, stream syspb.System_PingServer)
+ 		return err
+ 	}
+ 	log.V(1).Info("gNOI: Ping")
+-	return status.Errorf(codes.Unimplemented, "Method system.Ping is unimplemented.")
++	return system.HandlePing(req, stream)
+ }
+ 
+ // Traceroute is unimplemented.
+diff --git a/gnmi_server/server_test.go b/gnmi_server/server_test.go
+index 218dd8b..d9df818 100644
+--- a/gnmi_server/server_test.go
++++ b/gnmi_server/server_test.go
+@@ -7324,7 +7324,7 @@ func TestGnoiAuthorization(t *testing.T) {
+ 
+ 	err := s.Ping(new(gnoi_system_pb.PingRequest), new(MockPingServer))
+ 	if err == nil {
+-		t.Errorf("Ping should failed, because not implement.")
++		t.Errorf("Ping should fail without a destination.")
+ 	}
+ 
+ 	s.Traceroute(new(gnoi_system_pb.TracerouteRequest), new(MockTracerouteServer))
+diff --git a/pkg/exec/command.go b/pkg/exec/command.go
+index 35ac5b0..0a7c6b7 100644
+--- a/pkg/exec/command.go
++++ b/pkg/exec/command.go
+@@ -1,9 +1,12 @@
+ package exec
+ 
+ import (
++	"bufio"
+ 	"bytes"
+ 	"context"
++	"errors"
+ 	"fmt"
++	"os"
+ 	"os/exec"
+ 	"strings"
+ 	"time"
+@@ -118,6 +121,83 @@ func RunHostCommand(ctx context.Context, command string, args []string, opts *Ru
+ 	return result, nil
+ }
+ 
++// RunHostCommandStream runs a command on the host like RunHostCommand, but
++// passes each line of its combined stdout and stderr to onLine as soon as it
++// is printed. The command runs until it exits or ctx is done; opts.Timeout is
++// ignored. If onLine returns an error, the command is killed and that error is
++// returned. Otherwise the command's exit code is returned.
++//
++// If opts.Namespaces is empty, the pid namespace is not entered: without it
++// nsenter execs the command instead of forking it, so cancelling ctx kills the
++// command itself and closes the output pipe.
++func RunHostCommandStream(ctx context.Context, command string, args []string, opts *RunHostCommandOptions, onLine func(string) error) (int, error) {
++	if command == "" {
++		return -1, fmt.Errorf("command cannot be empty")
++	}
++	streamOpts := RunHostCommandOptions{}
++	if opts != nil {
++		streamOpts = *opts
++	}
++	if len(streamOpts.Namespaces) == 0 {
++		streamOpts.Namespaces = []string{"mount", "uts", "ipc", "net"}
++	}
++	opts = &streamOpts
++
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++
++	cmd := execCommandContext(ctx, "nsenter", buildNsenterArgs(opts, command, args)...)
++	if opts.WorkingDir != "" {
++		cmd.Dir = opts.WorkingDir
++	}
++	if len(opts.Environment) > 0 {
++		cmd.Env = append(cmd.Env, opts.Environment...)
++	}
++
++	r, w, err := os.Pipe()
++	if err != nil {
++		return -1, err
++	}
++	cmd.Stdout = w
++	cmd.Stderr = w
++	if err := cmd.Start(); err != nil {
++		r.Close()
++		w.Close()
++		return -1, err
++	}
++	w.Close()
++
++	var lineErr error
++	scanner := bufio.NewScanner(r)
++	// Some lines grow long, such as the progress line of a flood ping.
++	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
++	for scanner.Scan() {
++		if lineErr != nil {
++			continue
++		}
++		if lineErr = onLine(scanner.Text()); lineErr != nil {
++			cancel()
++		}
++	}
++	r.Close()
++	waitErr := cmd.Wait()
++
++	if lineErr != nil {
++		return -1, lineErr
++	}
++	if err := ctx.Err(); err != nil {
++		return -1, err
++	}
++	var exitErr *exec.ExitError
++	if errors.As(waitErr, &exitErr) {
++		return exitErr.ExitCode(), nil
++	}
++	if waitErr != nil {
++		return -1, waitErr
++	}
++	return 0, nil
++}
++
+ // RunHostCommandSimple is a simplified version of RunHostCommand that returns only stdout
+ // It's useful for quick command execution where only the output is needed
+ func RunHostCommandSimple(command string, args ...string) (string, error) {
+diff --git a/pkg/exec/command_test.go b/pkg/exec/command_test.go
+index dc4dcba..255b407 100644
+--- a/pkg/exec/command_test.go
++++ b/pkg/exec/command_test.go
+@@ -41,6 +41,16 @@ func TestCommandHelperProcess(t *testing.T) {
+ 	case "sleep":
+ 		time.Sleep(10 * time.Second)
+ 		os.Exit(0)
++	case "lines":
++		fmt.Fprintln(os.Stdout, "line one")
++		fmt.Fprintln(os.Stderr, "line two")
++		fmt.Fprintln(os.Stdout, "line three")
++		os.Exit(1)
++	case "endless":
++		for {
++			fmt.Fprintln(os.Stdout, "tick")
++			time.Sleep(10 * time.Millisecond)
++		}
+ 	default:
+ 		os.Exit(2)
+ 	}
+@@ -158,6 +168,72 @@ func TestRunHostCommandTimeout(t *testing.T) {
+ 	}
+ }
+ 
++func TestRunHostCommandStream(t *testing.T) {
++	invocation := useCommandHelper(t, "lines")
++
++	var lines []string
++	exitCode, err := RunHostCommandStream(context.Background(), "ping", []string{"-c", "1", "10.0.0.1"}, nil, func(line string) error {
++		lines = append(lines, line)
++		return nil
++	})
++	if err != nil {
++		t.Fatalf("RunHostCommandStream() error = %v", err)
++	}
++	if exitCode != 1 {
++		t.Errorf("RunHostCommandStream() exit code = %d, want 1", exitCode)
++	}
++	if want := []string{"line one", "line two", "line three"}; !reflect.DeepEqual(lines, want) {
++		t.Errorf("RunHostCommandStream() lines = %q, want %q", lines, want)
++	}
++	wantArgs := []string{
++		"--target", "1",
++		"--mount", "--uts", "--ipc", "--net",
++		"--",
++		"ping", "-c", "1", "10.0.0.1",
++	}
++	if !reflect.DeepEqual(invocation.args, wantArgs) {
++		t.Errorf("RunHostCommandStream() args = %q, want %q", invocation.args, wantArgs)
++	}
++}
++
++func TestRunHostCommandStreamLineError(t *testing.T) {
++	useCommandHelper(t, "endless")
++
++	stop := fmt.Errorf("client gone")
++	count := 0
++	start := time.Now()
++	_, err := RunHostCommandStream(context.Background(), "ping", nil, nil, func(string) error {
++		count++
++		if count == 3 {
++			return stop
++		}
++		return nil
++	})
++	if err != stop {
++		t.Fatalf("RunHostCommandStream() error = %v, want %v", err, stop)
++	}
++	if elapsed := time.Since(start); elapsed >= 5*time.Second {
++		t.Errorf("RunHostCommandStream() elapsed = %v, want the command killed", elapsed)
++	}
++}
++
++func TestRunHostCommandStreamCancel(t *testing.T) {
++	useCommandHelper(t, "endless")
++
++	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
++	defer cancel()
++	_, err := RunHostCommandStream(ctx, "ping", nil, nil, func(string) error { return nil })
++	if err != context.DeadlineExceeded {
++		t.Fatalf("RunHostCommandStream() error = %v, want %v", err, context.DeadlineExceeded)
++	}
++}
++
++func TestRunHostCommandStreamRejectsEmptyCommand(t *testing.T) {
++	if _, err := RunHostCommandStream(context.Background(), "", nil, nil, func(string) error { return nil }); err == nil {
++		t.Fatal("RunHostCommandStream() error = nil, want non-nil")
++	}
++}
++
+ func TestRunHostCommandRejectsEmptyCommand(t *testing.T) {
+ 	result, err := RunHostCommand(context.Background(), "", nil, nil)
+ 	if err == nil {
+diff --git a/pkg/gnoi/system/netdiag.go b/pkg/gnoi/system/netdiag.go
+new file mode 100644
+index 0000000..9e12824
+--- /dev/null
++++ b/pkg/gnoi/system/netdiag.go
+@@ -0,0 +1,106 @@
++package system
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"math"
++	"regexp"
++	"strconv"
++	"strings"
++
++	"github.com/sonic-net/sonic-gnmi/pkg/exec"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++// runHostCommandStream is replaced in tests.
++var runHostCommandStream = exec.RunHostCommandStream
++
++// hostCommandOpts enters the host's cgroup namespace because "ip vrf exec"
++// joins a VRF cgroup, which fails from the container's own cgroup namespace.
++// The pid namespace is left out so that nsenter execs the command and
++// cancelling the RPC kills it.
++var hostCommandOpts = &exec.RunHostCommandOptions{
++	Namespaces: []string{"mount", "uts", "ipc", "net", "cgroup"},
++}
++
++var (
++	// Host names, IPv4 and IPv6 addresses (with an optional %zone).
++	hostArgRe = regexp.MustCompile(`^[A-Za-z0-9_.:%-]+$`)
++	// Linux interface names, which VRF devices are, are at most 15 bytes.
++	vrfNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
++)
++
++// validateHostArg rejects anything that is not a plain host name or address,
++// so that the value cannot be read as an option by ping or traceroute.
++func validateHostArg(field, value string) error {
++	if len(value) > 255 || !hostArgRe.MatchString(value) || strings.HasPrefix(value, "-") {
++		return fmt.Errorf("invalid %s %q", field, value)
++	}
++	return nil
++}
++
++// hostVrf returns the Linux VRF for a gNOI network instance, or "" for the
++// default instance.
++func hostVrf(networkInstance string) (string, error) {
++	switch networkInstance {
++	case "", "default", "DEFAULT":
++		return "", nil
++	}
++	if !vrfNameRe.MatchString(networkInstance) || strings.HasPrefix(networkInstance, "-") {
++		return "", fmt.Errorf("invalid network_instance %q", networkInstance)
++	}
++	return networkInstance, nil
++}
++
++// inVrf returns the host command that runs name with args in vrf. Outside
++// batch mode "ip vrf exec" execs the tool rather than forking it, so
++// cancelling the RPC still kills the tool.
++func inVrf(vrf, name string, args []string) (string, []string) {
++	if vrf == "" {
++		return name, args
++	}
++	return "ip", append([]string{"vrf", "exec", vrf, name}, args...)
++}
++
++// nsToSeconds formats a duration in nanoseconds as the seconds value that ping
++// and traceroute take.
++func nsToSeconds(ns int64) string {
++	return strconv.FormatFloat(float64(ns)/1e9, 'f', -1, 64)
++}
++
++// msToNs converts a millisecond value printed by ping or traceroute.
++func msToNs(ms string) (int64, bool) {
++	v, err := strconv.ParseFloat(ms, 64)
++	if err != nil {
++		return 0, false
++	}
++	return int64(math.Round(v * 1e6)), true
++}
++
++// runError turns an error from running ping or traceroute (the client went
++// away, a failed Send, or the command did not start) into a gRPC error.
++func runError(tool string, err error) error {
++	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
++		return status.FromContextError(err).Err()
++	}
++	if _, ok := status.FromError(err); ok {
++		return err
++	}
++	return status.Errorf(codes.Internal, "%s: %v", tool, err)
++}
++
++// commandError turns a failed ping or traceroute run into a gRPC error that
++// carries the tool's own message.
++func commandError(tool string, exitCode int, output []string) error {
++	msg := strings.Join(output, "; ")
++	if msg == "" {
++		msg = fmt.Sprintf("exit code %d", exitCode)
++	}
++	// Both tools exit with 2 for bad arguments and unresolvable hosts.
++	if exitCode == 2 {
++		return status.Errorf(codes.InvalidArgument, "%s: %s", tool, msg)
++	}
++	return status.Errorf(codes.Internal, "%s: %s", tool, msg)
++}
+diff --git a/pkg/gnoi/system/netdiag_test.go b/pkg/gnoi/system/netdiag_test.go
+new file mode 100644
+index 0000000..e6038e9
+--- /dev/null
++++ b/pkg/gnoi/system/netdiag_test.go
+@@ -0,0 +1,292 @@
++package system
++
++import (
++	"context"
++	"errors"
++	"reflect"
++	"strings"
++	"testing"
++
++	syspb "github.com/openconfig/gnoi/system"
++	"github.com/openconfig/gnoi/types"
++	"github.com/sonic-net/sonic-gnmi/pkg/exec"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/proto"
++)
++
++// fakeHostRun replaces runHostCommandStream with one that prints lines and
++// exits with exitCode, and records the command it was given.
++type fakeHostRun struct {
++	name     string
++	args     []string
++	lines    []string
++	exitCode int
++	err      error
++}
++
++func useFakeHostRun(t *testing.T, f *fakeHostRun) {
++	t.Helper()
++	orig := runHostCommandStream
++	runHostCommandStream = func(ctx context.Context, name string, args []string, _ *exec.RunHostCommandOptions, onLine func(string) error) (int, error) {
++		f.name, f.args = name, args
++		for _, l := range f.lines {
++			if err := onLine(l); err != nil {
++				return -1, err
++			}
++		}
++		return f.exitCode, f.err
++	}
++	t.Cleanup(func() { runHostCommandStream = orig })
++}
++
++type fakePingStream struct {
++	grpc.ServerStream
++	ctx     context.Context
++	sent    []*syspb.PingResponse
++	sendErr error
++}
++
++func (s *fakePingStream) Context() context.Context { return s.ctx }
++func (s *fakePingStream) Send(r *syspb.PingResponse) error {
++	if s.sendErr != nil {
++		return s.sendErr
++	}
++	s.sent = append(s.sent, r)
++	return nil
++}
++
++func wantCode(t *testing.T, err error, code codes.Code) {
++	t.Helper()
++	if status.Code(err) != code {
++		t.Fatalf("error = %v, want code %v", err, code)
++	}
++}
++
++func TestValidateHostArg(t *testing.T) {
++	for _, ok := range []string{"10.0.0.1", "fe80::1%eth0", "2001:db8::1", "host-1.example.com", "Ethernet0"} {
++		if err := validateHostArg("destination", ok); err != nil {
++			t.Errorf("validateHostArg(%q) = %v, want nil", ok, err)
++		}
++	}
++	for _, bad := range []string{"-f", "--help", "1.1.1.1 -c 9", "a;b", "a/b", strings.Repeat("a", 256)} {
++		if err := validateHostArg("destination", bad); err == nil {
++			t.Errorf("validateHostArg(%q) = nil, want error", bad)
++		}
++	}
++}
++
++func TestHostVrf(t *testing.T) {
++	for in, want := range map[string]string{"": "", "default": "", "DEFAULT": "", "mgmt": "mgmt", "Vrf_red": "Vrf_red"} {
++		got, err := hostVrf(in)
++		if err != nil || got != want {
++			t.Errorf("hostVrf(%q) = %q, %v; want %q", in, got, err, want)
++		}
++	}
++	for _, bad := range []string{"-x", "Vrf red", "a-very-long-vrf-name"} {
++		if _, err := hostVrf(bad); err == nil {
++			t.Errorf("hostVrf(%q) = nil error, want error", bad)
++		}
++	}
++}
++
++func TestPingCommand(t *testing.T) {
++	tests := []struct {
++		name     string
++		req      *syspb.PingRequest
++		wantName string
++		wantArgs []string
++	}{
++		{
++			name:     "defaults",
++			req:      &syspb.PingRequest{Destination: "10.0.0.1"},
++			wantName: "ping",
++			wantArgs: []string{"-n", "-c", "5", "10.0.0.1"},
++		},
++		{
++			name: "all options in a VRF",
++			req: &syspb.PingRequest{
++				Destination:     "2001:db8::1",
++				Source:          "2001:db8::2",
++				Count:           3,
++				Interval:        500_000_000,
++				Wait:            2_000_000_000,
++				Size:            1400,
++				DoNotFragment:   true,
++				L3Protocol:      types.L3Protocol_IPV6,
++				NetworkInstance: "mgmt",
++			},
++			wantName: "ip",
++			wantArgs: []string{"vrf", "exec", "mgmt", "ping", "-n", "-6", "-c", "3", "-i", "0.5", "-W", "2", "-s", "1400", "-M", "do", "-I", "2001:db8::2", "2001:db8::1"},
++		},
++		{
++			name:     "flood ping",
++			req:      &syspb.PingRequest{Destination: "10.0.0.1", Count: 100, Interval: -1},
++			wantName: "ping",
++			wantArgs: []string{"-n", "-c", "100", "-f", "10.0.0.1"},
++		},
++		{
++			name:     "count -1 pings until cancelled",
++			req:      &syspb.PingRequest{Destination: "10.0.0.1", Count: -1, L3Protocol: types.L3Protocol_IPV4},
++			wantName: "ping",
++			wantArgs: []string{"-n", "-4", "10.0.0.1"},
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			name, args, err := pingCommand(tt.req)
++			if err != nil {
++				t.Fatalf("pingCommand() error = %v", err)
++			}
++			if name != tt.wantName || !reflect.DeepEqual(args, tt.wantArgs) {
++				t.Errorf("pingCommand() = %q %q, want %q %q", name, args, tt.wantName, tt.wantArgs)
++			}
++		})
++	}
++}
++
++func TestPingCommandRejects(t *testing.T) {
++	for name, req := range map[string]*syspb.PingRequest{
++		"no destination":     {},
++		"option injection":   {Destination: "-f"},
++		"bad source":         {Destination: "10.0.0.1", Source: "-I"},
++		"negative count":     {Destination: "10.0.0.1", Count: -2},
++		"short interval":     {Destination: "10.0.0.1", Interval: 1_000_000},
++		"endless flood":      {Destination: "10.0.0.1", Interval: -1, Count: -1},
++		"negative interval":  {Destination: "10.0.0.1", Interval: -2},
++		"negative wait":      {Destination: "10.0.0.1", Wait: -1},
++		"oversized packet":   {Destination: "10.0.0.1", Size: 70000},
++		"bad network inst":   {Destination: "10.0.0.1", NetworkInstance: "a b"},
++		"unknown l3protocol": {Destination: "10.0.0.1", L3Protocol: types.L3Protocol(9)},
++	} {
++		if _, _, err := pingCommand(req); err == nil {
++			t.Errorf("%s: pingCommand() error = nil, want error", name)
++		}
++	}
++}
++
++// Output of iputils ping 20240905 on the H5.
++var pingOutput = []string{
++	"PING 198.51.100.1 (198.51.100.1) 56(84) bytes of data.",
++	"64 bytes from 198.51.100.1: icmp_seq=1 ttl=64 time=0.269 ms",
++	"64 bytes from 198.51.100.1: icmp_seq=2 ttl=64 time=0.270 ms",
++	"64 bytes from 198.51.100.1: icmp_seq=3 ttl=64 time=0.295 ms",
++	"",
++	"--- 198.51.100.1 ping statistics ---",
++	"3 packets transmitted, 3 received, 0% packet loss, time 411ms",
++	"rtt min/avg/max/mdev = 0.269/0.278/0.295/0.012 ms",
++}
++
++func TestHandlePing(t *testing.T) {
++	f := &fakeHostRun{lines: pingOutput}
++	useFakeHostRun(t, f)
++	stream := &fakePingStream{ctx: context.Background()}
++
++	if err := HandlePing(&syspb.PingRequest{Destination: "198.51.100.1", Count: 3}, stream); err != nil {
++		t.Fatalf("HandlePing() error = %v", err)
++	}
++	if f.name != "ping" {
++		t.Errorf("command = %q, want ping", f.name)
++	}
++	want := []*syspb.PingResponse{
++		{Source: "198.51.100.1", Bytes: 64, Sequence: 1, Ttl: 64, Time: 269000},
++		{Source: "198.51.100.1", Bytes: 64, Sequence: 2, Ttl: 64, Time: 270000},
++		{Source: "198.51.100.1", Bytes: 64, Sequence: 3, Ttl: 64, Time: 295000},
++		{Sent: 3, Received: 3, Time: 411000000, MinTime: 269000, AvgTime: 278000, MaxTime: 295000, StdDev: 12000},
++	}
++	if len(stream.sent) != len(want) {
++		t.Fatalf("sent %d responses, want %d: %v", len(stream.sent), len(want), stream.sent)
++	}
++	for i := range want {
++		if !proto.Equal(stream.sent[i], want[i]) {
++			t.Errorf("response %d = %v, want %v", i, stream.sent[i], want[i])
++		}
++	}
++}
++
++func TestHandlePingIPv6(t *testing.T) {
++	useFakeHostRun(t, &fakeHostRun{lines: []string{
++		"PING ::1 (::1) 56 data bytes",
++		"64 bytes from ::1: icmp_seq=1 ttl=64 time=0.031 ms",
++		"--- ::1 ping statistics ---",
++		"1 packets transmitted, 1 received, 0% packet loss, time 0ms",
++		"rtt min/avg/max/mdev = 0.031/0.031/0.031/0.000 ms",
++	}})
++	stream := &fakePingStream{ctx: context.Background()}
++	if err := HandlePing(&syspb.PingRequest{Destination: "::1"}, stream); err != nil {
++		t.Fatalf("HandlePing() error = %v", err)
++	}
++	if len(stream.sent) != 2 || stream.sent[0].Source != "::1" || stream.sent[0].Sequence != 1 {
++		t.Errorf("responses = %v, want a reply from ::1 and a summary", stream.sent)
++	}
++}
++
++func TestHandlePingNoReplies(t *testing.T) {
++	useFakeHostRun(t, &fakeHostRun{exitCode: 1, lines: []string{
++		"PING 192.0.2.1 (192.0.2.1) 56(84) bytes of data.",
++		"",
++		"--- 192.0.2.1 ping statistics ---",
++		"2 packets transmitted, 0 received, 100% packet loss, time 201ms",
++	}})
++	stream := &fakePingStream{ctx: context.Background()}
++	if err := HandlePing(&syspb.PingRequest{Destination: "192.0.2.1"}, stream); err != nil {
++		t.Fatalf("HandlePing() error = %v", err)
++	}
++	if len(stream.sent) != 1 || stream.sent[0].Sent != 2 || stream.sent[0].Received != 0 {
++		t.Errorf("responses = %v, want one summary with sent=2 received=0", stream.sent)
++	}
++}
++
++func TestHandlePingFlood(t *testing.T) {
++	useFakeHostRun(t, &fakeHostRun{lines: []string{
++		"PING 198.51.100.1 (198.51.100.1) 56(84) bytes of data.",
++		".\b \b.\b \b.\b \b",
++		"--- 198.51.100.1 ping statistics ---",
++		"3 packets transmitted, 3 received, 0% packet loss, time 5ms",
++		"rtt min/avg/max/mdev = 0.227/0.245/0.290/0.014 ms, ipg/ewma 0.266/0.244 ms",
++	}})
++	stream := &fakePingStream{ctx: context.Background()}
++	if err := HandlePing(&syspb.PingRequest{Destination: "198.51.100.1", Count: 3, Interval: -1}, stream); err != nil {
++		t.Fatalf("HandlePing() error = %v", err)
++	}
++	want := &syspb.PingResponse{Sent: 3, Received: 3, Time: 5000000, MinTime: 227000, AvgTime: 245000, MaxTime: 290000, StdDev: 14000}
++	if len(stream.sent) != 1 || !proto.Equal(stream.sent[0], want) {
++		t.Errorf("responses = %v, want only the summary %v", stream.sent, want)
++	}
++}
++
++func TestHandlePingUnknownHost(t *testing.T) {
++	useFakeHostRun(t, &fakeHostRun{exitCode: 2, lines: []string{
++		"ping: no.such.host.invalid: Name or service not known",
++	}})
++	err := HandlePing(&syspb.PingRequest{Destination: "no.such.host.invalid"}, &fakePingStream{ctx: context.Background()})
++	wantCode(t, err, codes.InvalidArgument)
++	if !strings.Contains(err.Error(), "Name or service not known") {
++		t.Errorf("error = %v, want the ping message", err)
++	}
++}
++
++func TestHandlePingInvalidRequest(t *testing.T) {
++	err := HandlePing(&syspb.PingRequest{}, &fakePingStream{ctx: context.Background()})
++	wantCode(t, err, codes.InvalidArgument)
++}
++
++func TestHandlePingSendError(t *testing.T) {
++	useFakeHostRun(t, &fakeHostRun{lines: pingOutput})
++	sendErr := status.Error(codes.Unavailable, "client gone")
++	err := HandlePing(&syspb.PingRequest{Destination: "198.51.100.1"}, &fakePingStream{ctx: context.Background(), sendErr: sendErr})
++	wantCode(t, err, codes.Unavailable)
++}
++
++func TestHandlePingCancelled(t *testing.T) {
++	useFakeHostRun(t, &fakeHostRun{err: context.Canceled})
++	err := HandlePing(&syspb.PingRequest{Destination: "10.0.0.1", Count: -1}, &fakePingStream{ctx: context.Background()})
++	wantCode(t, err, codes.Canceled)
++}
++
++func TestHandlePingStartFailure(t *testing.T) {
++	useFakeHostRun(t, &fakeHostRun{err: errors.New("nsenter: not found")})
++	err := HandlePing(&syspb.PingRequest{Destination: "10.0.0.1"}, &fakePingStream{ctx: context.Background()})
++	wantCode(t, err, codes.Internal)
++}
+diff --git a/pkg/gnoi/system/ping.go b/pkg/gnoi/system/ping.go
+new file mode 100644
+index 0000000..dc9f750
+--- /dev/null
++++ b/pkg/gnoi/system/ping.go
+@@ -0,0 +1,189 @@
++package system
++
++import (
++	"fmt"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++
++	log "github.com/golang/glog"
++	syspb "github.com/openconfig/gnoi/system"
++	"github.com/openconfig/gnoi/types"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++const (
++	defaultPingCount = 5
++	// Smallest interval accepted, to keep a client from flooding the network.
++	minPingInterval = int64(10 * time.Millisecond)
++	maxPingSize     = 65507
++)
++
++var (
++	pingReplyRe = regexp.MustCompile(`^(\d+) bytes from (\S+): icmp_seq=(\d+)(?: ttl=(\d+))?(?: time=([\d.]+) ms)?`)
++	pingSentRe  = regexp.MustCompile(`^(\d+) packets transmitted, (\d+) received`)
++	pingTimeRe  = regexp.MustCompile(`, time (\d+)ms`)
++	pingRttRe   = regexp.MustCompile(`^(?:rtt|round-trip) min/avg/max/(?:mdev|stddev) = ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms`)
++)
++
++// pingCommand returns the host command for a Ping request.
++func pingCommand(req *syspb.PingRequest) (string, []string, error) {
++	if req.GetDestination() == "" {
++		return "", nil, fmt.Errorf("destination is required")
++	}
++	if err := validateHostArg("destination", req.GetDestination()); err != nil {
++		return "", nil, err
++	}
++	vrf, err := hostVrf(req.GetNetworkInstance())
++	if err != nil {
++		return "", nil, err
++	}
++
++	// Replies are always reported by address: PingResponse has no name field.
++	args := []string{"-n"}
++	switch req.GetL3Protocol() {
++	case types.L3Protocol_UNSPECIFIED:
++	case types.L3Protocol_IPV4:
++		args = append(args, "-4")
++	case types.L3Protocol_IPV6:
++		args = append(args, "-6")
++	default:
++		return "", nil, fmt.Errorf("unsupported l3protocol %v", req.GetL3Protocol())
++	}
++
++	switch count := req.GetCount(); {
++	case count == 0:
++		args = append(args, "-c", strconv.Itoa(defaultPingCount))
++	case count == -1:
++		// Ping until the client cancels the RPC.
++	case count < 0:
++		return "", nil, fmt.Errorf("invalid count %d", count)
++	default:
++		args = append(args, "-c", strconv.Itoa(int(count)))
++	}
++
++	switch interval := req.GetInterval(); {
++	case interval == 0:
++	case interval == -1:
++		// A flood ping prints no per-reply lines, so only the summary is sent.
++		// An endless flood is refused.
++		if req.GetCount() == -1 {
++			return "", nil, fmt.Errorf("a flood ping (interval -1) needs a count")
++		}
++		args = append(args, "-f")
++	default:
++		if interval < minPingInterval {
++			return "", nil, fmt.Errorf("interval %dns is below the minimum of %dns", interval, minPingInterval)
++		}
++		args = append(args, "-i", nsToSeconds(interval))
++	}
++	if wait := req.GetWait(); wait != 0 {
++		if wait < 0 {
++			return "", nil, fmt.Errorf("invalid wait %d", wait)
++		}
++		args = append(args, "-W", nsToSeconds(wait))
++	}
++	if size := req.GetSize(); size != 0 {
++		if size < 0 || size > maxPingSize {
++			return "", nil, fmt.Errorf("size %d is out of range 0-%d", size, maxPingSize)
++		}
++		args = append(args, "-s", strconv.Itoa(int(size)))
++	}
++	if req.GetDoNotFragment() {
++		args = append(args, "-M", "do")
++	}
++	if src := req.GetSource(); src != "" {
++		if err := validateHostArg("source", src); err != nil {
++			return "", nil, err
++		}
++		args = append(args, "-I", src)
++	}
++	args = append(args, req.GetDestination())
++
++	name, args := inVrf(vrf, "ping", args)
++	return name, args, nil
++}
++
++// pingParser turns ping output into PingResponses.
++type pingParser struct {
++	summary *syspb.PingResponse
++	// Lines that are neither replies nor statistics, such as errors.
++	other []string
++}
++
++// parse returns the reply on line, or nil if line is not a reply.
++func (p *pingParser) parse(line string) *syspb.PingResponse {
++	if m := pingReplyRe.FindStringSubmatch(line); m != nil {
++		resp := &syspb.PingResponse{Source: m[2]}
++		if v, err := strconv.Atoi(m[1]); err == nil {
++			resp.Bytes = int32(v)
++		}
++		if v, err := strconv.Atoi(m[3]); err == nil {
++			resp.Sequence = int32(v)
++		}
++		if v, err := strconv.Atoi(m[4]); err == nil {
++			resp.Ttl = int32(v)
++		}
++		if ns, ok := msToNs(m[5]); ok {
++			resp.Time = ns
++		}
++		return resp
++	}
++	if m := pingSentRe.FindStringSubmatch(line); m != nil {
++		p.summary = &syspb.PingResponse{}
++		if v, err := strconv.Atoi(m[1]); err == nil {
++			p.summary.Sent = int32(v)
++		}
++		if v, err := strconv.Atoi(m[2]); err == nil {
++			p.summary.Received = int32(v)
++		}
++		if t := pingTimeRe.FindStringSubmatch(line); t != nil {
++			if ns, ok := msToNs(t[1]); ok {
++				p.summary.Time = ns
++			}
++		}
++		return nil
++	}
++	if m := pingRttRe.FindStringSubmatch(line); m != nil {
++		if p.summary != nil {
++			p.summary.MinTime, _ = msToNs(m[1])
++			p.summary.AvgTime, _ = msToNs(m[2])
++			p.summary.MaxTime, _ = msToNs(m[3])
++			p.summary.StdDev, _ = msToNs(m[4])
++		}
++		return nil
++	}
++	if line = strings.TrimSpace(line); line != "" &&
++		!strings.HasPrefix(line, "PING ") && !strings.HasPrefix(line, "--- ") {
++		p.other = append(p.other, line)
++	}
++	return nil
++}
++
++// HandlePing implements System.Ping. It runs ping on the host and streams one
++// response per reply, then the summary statistics.
++func HandlePing(req *syspb.PingRequest, stream syspb.System_PingServer) error {
++	name, args, err := pingCommand(req)
++	if err != nil {
++		return status.Error(codes.InvalidArgument, err.Error())
++	}
++	log.V(1).Infof("gNOI: Ping running %s %v", name, args)
++
++	var p pingParser
++	exitCode, err := runHostCommandStream(stream.Context(), name, args, hostCommandOpts, func(line string) error {
++		if resp := p.parse(line); resp != nil {
++			return stream.Send(resp)
++		}
++		return nil
++	})
++	if err != nil {
++		return runError("ping", err)
++	}
++	// ping exits with 1 when nothing answered, which is still a valid result.
++	if p.summary == nil {
++		return commandError("ping", exitCode, p.other)
++	}
++	return stream.Send(p.summary)
++}
+-- 
+2.47.3
+
