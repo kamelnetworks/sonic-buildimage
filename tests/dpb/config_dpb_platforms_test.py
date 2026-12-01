@@ -25,6 +25,13 @@ import os
 from unittest import mock
 
 import pytest
+
+# This file runs only from inside a sonic-utilities checkout (see above).
+# The fork's sonic-tests job collects tests/ recursively in a container
+# without sonic-utilities, so skip the module there instead of failing
+# collection.
+pytest.importorskip('utilities_common')
+
 from click.testing import CliRunner
 from utilities_common.db import Db
 from utilities_common.general import load_module_from_source
