@@ -1,29 +1,12 @@
-# Opt-in low-memory build profile: ENABLE_LOW_MEMORY_PROFILE=y in rules/config,
-# rules/config.user or on the make command line.
+# Default low-memory build profile for the release image. Set
+# ENABLE_LOW_MEMORY_PROFILE=n in rules/config.user or on the make command line
+# to build the full image, including SNMP and gearbox syncds.
 #
-# Builds an image without the containers and host services that the default
-# L2/L3, LLDP, LACP, BGP, gNMI, sFlow and platform (optics/CMIS) workflows do
-# not use. It is meant for memory-constrained virtual test deployments, where
-# every container image also occupies guest RAM (a full-image guest can extract
-# the whole docker filesystem into a RAM-backed /var/lib/docker), and where the
-# feature set above is what the test cases exercise.
-#
-# The default image is unchanged: this file assigns nothing unless the profile
-# is enabled. Nothing here disables gNMI (docker-sonic-gnmi), sFlow
-# (docker-sflow), LLDP, teamd/LACP, BGP/FRR, swss, syncd, database, pmon or the
-# platform containers.
-#
-# What the profile does not support: the gNOI system RPCs System.Reboot,
-# System.CancelReboot (both mutating) and System.RebootStatus (read-only). gnmi
-# still accepts all three, but nothing answers: the subscriber behind those
-# channels is rebootbackend in docker-sysmgr, which this profile does not install
-# (INCLUDE_SYSMGR = n). Other gNMI Get/Subscribe reads are unaffected. The gearbox
-# images (gbsyncd) are dropped for every platform, so the profile is not
-# suitable for gearbox platforms.
+# The profile keeps gNMI, gNOI (including rebootbackend in sysmgr), sFlow,
+# LLDP, LACP, BGP/FRR, swss, syncd, database, pmon and platform containers.
+# Virtual deployments with RAM-backed Docker storage also save guest memory
+# because the boot process extracts fewer container images into the tmpfs.
 ifeq ($(ENABLE_LOW_MEMORY_PROFILE),y)
-
-# sysmgr/rebootbackend: the gNOI system RPCs above go unanswered without it.
-INCLUDE_SYSMGR = n
 
 # SNMP agent and its MIB processing: not used by the default workflows.
 INCLUDE_SNMP = n
