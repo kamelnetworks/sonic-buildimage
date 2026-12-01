@@ -13,13 +13,16 @@ frame. Every bound violation returns InvalidArgument.
 
 Report a too-big packet clearly instead of as a generic failure or a silent
 zero-reply summary. The error is FailedPrecondition and carries the MTU from
-either ping's local "message too long, mtu=N" or the remote ICMP IPv4
-"Frag needed" / IPv6 "Packet too big" line.
+either ping's local "message too long, mtu=N" / "message too long, mtu: N"
+or the remote ICMP IPv4 "Frag needed" / IPv6 "Packet too big" line.
 
-Keep do_not_fragment and size for both IPv4 and IPv6. Both use ping -M do
-with -s, so IPv6 sets IPV6_DONTFRAG as well. Add unit tests for the bounds,
-read-only authentication, v4/v6 DF and size argument building, and both
-too-big outputs.
+Keep do_not_fragment and size for both IPv4 and IPv6. Both use ping -M do with
+-s; iputils maps that to IP_MTU_DISCOVER=IP_PMTUDISC_DO for IPv4 and
+IPV6_MTU_DISCOVER=IPV6_PMTUDISC_DO for IPv6, so neither family fragments
+locally. Interval has no separate upper bound; the 3-minute host command
+deadline added on top bounds it. Add unit tests for the bounds, read-only
+authentication, v4/v6 DF and size argument building, and the four too-big
+forms (v4/v6 local and remote).
 
 Co-Authored-By: DeepSeek v4.1 Flash <noreply@deepseek.com>
 ---
@@ -91,7 +94,7 @@ index 0000000..22beafd
 +	}
 +}
 diff --git a/pkg/gnoi/system/netdiag_test.go b/pkg/gnoi/system/netdiag_test.go
-index e6038e9..18937d7 100644
+index e6038e9..3019c58 100644
 --- a/pkg/gnoi/system/netdiag_test.go
 +++ b/pkg/gnoi/system/netdiag_test.go
 @@ -121,16 +121,22 @@ func TestPingCommand(t *testing.T) {
@@ -185,7 +188,7 @@ index e6038e9..18937d7 100644
  	}
  }
  
-@@ -281,10 +283,72 @@ func TestHandlePingSendError(t *testing.T) {
+@@ -281,10 +283,84 @@ func TestHandlePingSendError(t *testing.T) {
  
  func TestHandlePingCancelled(t *testing.T) {
  	useFakeHostRun(t, &fakeHostRun{err: context.Canceled})
@@ -202,7 +205,7 @@ index e6038e9..18937d7 100644
 +		wantMtu string
 +	}{
 +		{
-+			name: "local message too long",
++			name: "local message too long IPv4",
 +			req:  &syspb.PingRequest{Destination: "192.0.2.1", L3Protocol: types.L3Protocol_IPV4, Size: 9100, DoNotFragment: true},
 +			lines: []string{
 +				"PING 192.0.2.1 (192.0.2.1) 9100(9128) bytes of data.",
@@ -214,11 +217,23 @@ index e6038e9..18937d7 100644
 +			wantMtu: "9216",
 +		},
 +		{
++			name: "local message too long IPv6",
++			req:  &syspb.PingRequest{Destination: "2001:db8::1", L3Protocol: types.L3Protocol_IPV6, Size: 9100, DoNotFragment: true},
++			lines: []string{
++				"PING 2001:db8::1 (2001:db8::1) 9100 data bytes",
++				"ping: local error: message too long, mtu: 9100",
++				"",
++				"--- 2001:db8::1 ping statistics ---",
++				"1 packets transmitted, 0 received, 100% packet loss, time 0ms",
++			},
++			wantMtu: "9100",
++		},
++		{
 +			name: "remote IPv4 fragmentation needed",
 +			req:  &syspb.PingRequest{Destination: "192.0.2.1", L3Protocol: types.L3Protocol_IPV4, Size: 9100, DoNotFragment: true},
 +			lines: []string{
 +				"PING 192.0.2.1 (192.0.2.1) 9100(9128) bytes of data.",
-+				"From 192.0.2.1 icmp_seq=1 Destination unreachable: Frag needed and DF set (mtu = 1500)",
++				"From 192.0.2.1 icmp_seq=1 Frag needed and DF set (mtu = 1500)",
 +				"",
 +				"--- 192.0.2.1 ping statistics ---",
 +				"1 packets transmitted, 0 received, 100% packet loss, time 0ms",
@@ -230,7 +245,7 @@ index e6038e9..18937d7 100644
 +			req:  &syspb.PingRequest{Destination: "2001:db8::1", L3Protocol: types.L3Protocol_IPV6, Size: 9100, DoNotFragment: true},
 +			lines: []string{
 +				"PING 2001:db8::1 (2001:db8::1) 9100 data bytes",
-+				"From 2001:db8::1 icmp_seq=1 Destination unreachable: Packet too big (mtu = 1280)",
++				"From 2001:db8::1 icmp_seq=1 Packet too big: mtu=1280",
 +				"",
 +				"--- 2001:db8::1 ping statistics ---",
 +				"1 packets transmitted, 0 received, 100% packet loss, time 0ms",
@@ -260,7 +275,7 @@ index e6038e9..18937d7 100644
  	useFakeHostRun(t, &fakeHostRun{err: errors.New("nsenter: not found")})
  	err := HandlePing(&syspb.PingRequest{Destination: "10.0.0.1"}, &fakePingStream{ctx: context.Background()})
 diff --git a/pkg/gnoi/system/ping.go b/pkg/gnoi/system/ping.go
-index dc9f750..3d76348 100644
+index dc9f750..ab82f49 100644
 --- a/pkg/gnoi/system/ping.go
 +++ b/pkg/gnoi/system/ping.go
 @@ -16,9 +16,15 @@ import (
@@ -288,7 +303,7 @@ index dc9f750..3d76348 100644
 +	// pingTooBigRe matches both the local "message too long" error and the
 +	// remote ICMP "fragmentation needed" (IPv4) or "packet too big" (IPv6).
 +	pingTooBigRe = regexp.MustCompile(`(?i)message too long|frag(?:mentation)? needed|packet too big`)
-+	pingMtuRe    = regexp.MustCompile(`(?i)mtu\s*=?\s*(\d+)`)
++	pingMtuRe    = regexp.MustCompile(`(?i)mtu\s*[=:]\s*(\d+)`)
  )
  
  // pingCommand returns the host command for a Ping request.
@@ -306,7 +321,7 @@ index dc9f750..3d76348 100644
  	default:
  		args = append(args, "-c", strconv.Itoa(int(count)))
  	}
-@@ -67,31 +77,30 @@ func pingCommand(req *syspb.PingRequest) (string, []string, error) {
+@@ -67,31 +77,31 @@ func pingCommand(req *syspb.PingRequest) (string, []string, error) {
  	switch interval := req.GetInterval(); {
  	case interval == 0:
  	case interval == -1:
@@ -342,12 +357,13 @@ index dc9f750..3d76348 100644
  		args = append(args, "-s", strconv.Itoa(int(size)))
  	}
  	if req.GetDoNotFragment() {
-+		// iputils ping sets IP_DF for IPv4 and IPV6_DONTFRAG for IPv6 when
-+		// -M do is given, so the same arguments prove the MTU for both.
++		// iputils maps -M do to IP_MTU_DISCOVER=IP_PMTUDISC_DO for IPv4 and
++		// IPV6_MTU_DISCOVER=IPV6_PMTUDISC_DO for IPv6, so the same arguments
++		// prove the MTU for both.
  		args = append(args, "-M", "do")
  	}
  	if src := req.GetSource(); src != "" {
-@@ -109,6 +118,9 @@ func pingCommand(req *syspb.PingRequest) (string, []string, error) {
+@@ -109,6 +119,9 @@ func pingCommand(req *syspb.PingRequest) (string, []string, error) {
  // pingParser turns ping output into PingResponses.
  type pingParser struct {
  	summary *syspb.PingResponse
@@ -357,7 +373,7 @@ index dc9f750..3d76348 100644
  	// Lines that are neither replies nor statistics, such as errors.
  	other []string
  }
-@@ -155,8 +167,15 @@ func (p *pingParser) parse(line string) *syspb.PingResponse {
+@@ -155,8 +168,15 @@ func (p *pingParser) parse(line string) *syspb.PingResponse {
  		}
  		return nil
  	}
@@ -375,7 +391,7 @@ index dc9f750..3d76348 100644
  		p.other = append(p.other, line)
  	}
  	return nil
-@@ -178,6 +197,9 @@ func HandlePing(req *syspb.PingRequest, stream syspb.System_PingServer) error {
+@@ -178,6 +198,9 @@ func HandlePing(req *syspb.PingRequest, stream syspb.System_PingServer) error {
  		}
  		return nil
  	})
@@ -385,7 +401,7 @@ index dc9f750..3d76348 100644
  	if err != nil {
  		return runError("ping", err)
  	}
-@@ -187,3 +209,12 @@ func HandlePing(req *syspb.PingRequest, stream syspb.System_PingServer) error {
+@@ -187,3 +210,12 @@ func HandlePing(req *syspb.PingRequest, stream syspb.System_PingServer) error {
  	}
  	return stream.Send(p.summary)
  }

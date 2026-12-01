@@ -1,9 +1,10 @@
 Subject: [PATCH] Bound the gNOI Ping host command by a server deadline
 
 diff --git a/pkg/gnoi/system/netdiag_test.go b/pkg/gnoi/system/netdiag_test.go
+index 3019c58..2c3cd62 100644
 --- a/pkg/gnoi/system/netdiag_test.go
 +++ b/pkg/gnoi/system/netdiag_test.go
-@@ -6,6 +6,7 @@
+@@ -6,6 +6,7 @@ import (
  	"reflect"
  	"strings"
  	"testing"
@@ -11,7 +12,7 @@ diff --git a/pkg/gnoi/system/netdiag_test.go b/pkg/gnoi/system/netdiag_test.go
  
  	syspb "github.com/openconfig/gnoi/system"
  	"github.com/openconfig/gnoi/types"
-@@ -287,6 +288,20 @@
+@@ -287,6 +288,20 @@ func TestHandlePingCancelled(t *testing.T) {
  	wantCode(t, err, codes.Canceled)
  }
  
@@ -33,6 +34,7 @@ diff --git a/pkg/gnoi/system/netdiag_test.go b/pkg/gnoi/system/netdiag_test.go
  	tests := []struct {
  		name    string
 diff --git a/pkg/gnoi/system/ping.go b/pkg/gnoi/system/ping.go
+index ab82f49..414db0b 100644
 --- a/pkg/gnoi/system/ping.go
 +++ b/pkg/gnoi/system/ping.go
 @@ -1,6 +1,7 @@
@@ -43,18 +45,19 @@ diff --git a/pkg/gnoi/system/ping.go b/pkg/gnoi/system/ping.go
  	"fmt"
  	"regexp"
  	"strconv"
-@@ -21,6 +22,10 @@
+@@ -21,6 +22,11 @@ const (
  	minPingInterval = int64(100 * time.Millisecond)
  	// Longest per-reply wait accepted.
  	maxPingWait = int64(60 * time.Second)
 +	// Bound the host command even when the caller provides no deadline.
 +	// This allows 100 packets at the default one-second interval plus the
 +	// maximum reply wait and time for namespace setup and name resolution.
++	// It also bounds interval: there is no separate upper bound on it.
 +	maxPingDuration = 3 * time.Minute
  	// Largest ICMP payload accepted. IPv6 adds a 40 byte header and ICMP adds
  	// 8, so this is the largest payload that fits in a 9216 byte frame. It is
  	// enough to test a 9100 byte MTU without exceeding a jumbo frame.
-@@ -190,8 +195,11 @@
+@@ -191,8 +197,11 @@ func HandlePing(req *syspb.PingRequest, stream syspb.System_PingServer) error {
  	}
  	log.V(1).Infof("gNOI: Ping running %s %v", name, args)
  
