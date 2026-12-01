@@ -53,31 +53,27 @@ CACHE_TTLS = (
 # 3-second cycle and thermalctld reads every fan speed and temperature once a
 # minute, so pmon burned 0.5-1.5 cores on process churn alone.
 #
-# `ipmitool sdr elist` returns every sensor (number, status and converted
-# reading) from one process, so a burst of `raw 0x04 0x2d <id>` reads is served
-# from one snapshot. The snapshot reports physical values while psu.py,
-# thermal.py and fan.py read the raw analog byte, exactly as the original raw
+# A burst of `raw 0x04 0x2d <id>` reads is served from one snapshot. The
+# normal path gets actual raw bytes and status words from one `ipmitool exec`
+# process; `ipmitool sdr elist` remains only as a fallback. psu.py, thermal.py
+# and fan.py keep reading the raw analog byte exactly as the original raw
 # command returned it.
 #
-# A converted SDR reading is only trusted for the snapshot in which a real
-# `raw 0x04 0x2d` reply for the same sensor was observed. ipmitool applies the
-# SDR's own M/B coefficients, offsets and signed format before printing, so a
-# whole-byte inversion alone proves nothing; after one agreeing sample the
-# old code approved the sensor forever and copied the old status bytes into
-# later snapshots (a 2x-10 conversion agrees with identity at byte 10 but
-# prints 12 for byte 11). Approvals are therefore never carried across
-# snapshots. Within a snapshot the fresh batch raw sample below is the
-# authoritative value and status; the SDR conversion is only used when that
-# sample agrees with it. Ambiguous scales (a fan at 150 is byte 1 at scale
-# 150 or byte 150 at scale 1), duplicate numbers, non-ok/unavailable
-# readings and unit mismatches always fall back to the original raw command.
+# The normal scan is one `ipmitool exec` process that runs the known analog
+# sensors' `raw 0x04 0x2d` commands. Its replies are actual sensor bytes and
+# status words, so they are served directly and need no SDR conversion,
+# scale or duplicate-number proof. Every line is stamped when it is read:
+# a full 29-sensor batch at the measured ~39 ms per transaction takes about
+# 1.2 s, which stays inside the three-second window.
 #
-# The scan also runs the known analog sensors through one `ipmitool exec`
-# process. Those raw replies are actual sensor bytes and status words, so
-# they are both the fresh comparison for the SDR snapshot and an efficient
-# way to verify every sensor in a cycle. If `ipmitool exec` is unavailable
-# the old per-sensor raw observation path still verifies the current
-# snapshot only.
+# An SDR snapshot is only a fallback for hosts where `ipmitool exec` is
+# unavailable. SDR conversions are then trusted only for the snapshot in
+# which an actual raw reply for the same sensor was observed. Approvals and
+# status words are never carried across snapshots (a 2x-10 conversion
+# agrees with identity at byte 10 but prints 12 for byte 11). Ambiguous
+# scales (a fan at 150 is byte 1 at scale 150 or byte 150 at scale 1),
+# duplicate numbers, non-ok/unavailable readings and unit mismatches fall
+# back to the original raw command in that fallback path.
 #
 # The bulk read runs in a background thread and timestamps every line when it
 # arrives, not when the scan ends. `stdbuf -oL` keeps ipmitool from block
@@ -438,28 +434,39 @@ def _scan_once():
     with _sensor_lock:
         generation = _sensor_generation
     scan_started = time.monotonic()
-    ret, records = _read_sdr_elist(SENSOR_SNAPSHOT_CMD)
-    if ret == 127:
-        # No stdbuf in this container: apply the scan-start age bound.
-        ret, records = _read_sdr_elist(
-            SENSOR_SNAPSHOT_FALLBACK_CMD, fixed_stamp=scan_started)
+    # The normal path is one exec process. Its per-line raw bytes and status
+    # words are authoritative, and at ~39 ms/transaction a 29-sensor batch
+    # finishes well inside the freshness window.
+    raw_ret, raw_readings = _read_sensor_batch(scan_started)
+    readings = {}
+    duplicate = set()
+    records = []
+    ret = raw_ret
+    if not raw_readings:
+        # No exec support: use the SDR fallback, which still needs a fresh
+        # raw observation for every served value.
+        ret, records = _read_sdr_elist(SENSOR_SNAPSHOT_CMD)
+        if ret == 127:
+            # No stdbuf in this container: apply the scan-start age bound.
+            ret, records = _read_sdr_elist(
+                SENSOR_SNAPSHOT_FALLBACK_CMD, fixed_stamp=scan_started)
+        readings, duplicate = _parse_sdr_elist(records)
     finished = time.monotonic()
-    readings, duplicate = _parse_sdr_elist(records)
-    raw_readings = {}
-    if ret == 0:
-        # A single exec process supplies actual raw bytes and status words
-        # for every analog sensor; this is the only cross-snapshot proof.
-        _, raw_readings = _read_sensor_batch(scan_started)
     snapshot = None
-    if ret == 0:
+    if raw_readings:
+        snapshot = _Snapshot(
+            {}, set(), min(raw.stamp for raw in raw_readings.values()),
+            finished, raw_readings)
+        ret = 0
+    elif ret == 0:
         snapshot = _Snapshot(readings, duplicate, records[0][1] if records
-                             else finished, finished, raw_readings)
+                             else finished, finished, {})
     with _sensor_lock:
         published = generation == _sensor_generation
         if published:
             _sensor_snapshot = snapshot
-            # Approvals and status words belong to one snapshot only. The
-            # next snapshot must be proven by its own fresh raw samples.
+            # Approvals and status words belong to one fallback snapshot
+            # only. The next snapshot must be proven by its own raw samples.
             _sensor_verified.clear()
             # A failed bulk read is retried after the freshness window, not
             # on every following sensor read; raw fallbacks are unaffected.
@@ -528,21 +535,16 @@ def _snapshot_reply(sensor_id, now):
         snapshot = _sensor_snapshot
         verified = _sensor_verified.get(sensor_id)
     if snapshot is not None:
-        reading = snapshot.readings.get(sensor_id)
         raw = (snapshot.raw_readings or {}).get(sensor_id)
+        if (raw is not None and
+                raw.stamp <= now < raw.stamp + SENSOR_SNAPSHOT_TTL):
+            # Actual raw bytes and status from the exec batch are complete;
+            # no SDR conversion or old status suffix is involved.
+            return 0, _format_sensor_reply(raw.byte, raw.suffix)
+        reading = snapshot.readings.get(sensor_id)
         fresh = (reading is not None and
                  reading.stamp <= now < reading.stamp + SENSOR_SNAPSHOT_TTL)
-        raw_fresh = (raw is not None and
-                     raw.stamp <= now < raw.stamp + SENSOR_SNAPSHOT_TTL)
         if sensor_id in snapshot.duplicate:
-            return None
-        if fresh and raw_fresh:
-            expected = _sensor_byte(reading, spec)
-            if expected is not None and expected == raw.byte:
-                # Fresh actual raw bytes are authoritative for both value
-                # and status; no old status suffix is reused.
-                return 0, _format_sensor_reply(raw.byte, raw.suffix)
-            # The SDR conversion disagrees with the actual raw sample.
             return None
         if fresh and verified is not None:
             byte = _sensor_byte(reading, spec)
@@ -550,8 +552,8 @@ def _snapshot_reply(sensor_id, now):
             if byte is not None and scale == spec[0]:
                 return 0, _format_sensor_reply(byte, suffix)
         if fresh:
-            # The current snapshot is unusable or not yet proven; another
-            # bulk read would not change it, so prove it with the raw read.
+            # The current fallback snapshot is unusable or not yet proven;
+            # another bulk read would not change it, so use the raw read.
             return None
     _maybe_start_sensor_scan(sensor_id, now)
     return None

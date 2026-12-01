@@ -146,13 +146,18 @@ class FakeIpmitool:
     def popen(self, cmd, **kwargs):
         """Stand-in for subprocess.Popen used by the bulk reads."""
         self.calls.append(cmd)
-        forced = getattr(self, 'popen_returncodes', {}).get(cmd)
+        forced = None
+        for prefix, code in getattr(self, 'popen_returncodes', {}).items():
+            if cmd == prefix or cmd.startswith(prefix):
+                forced = code
+                break
         data = None if forced is not None else self.responses.get(cmd)
-        if data is None and ' ipmitool exec ' in cmd:
+        is_exec = ' ipmitool exec ' in cmd
+        if data is None and is_exec:
             # Emulate one ipmitool process running a generated exec script.
             data = self._exec_reply(cmd)
         return _FakePopen(self, cmd, data=data, forced=forced,
-                          line_delay=' ipmitool exec ' not in cmd)
+                          line_delay=not is_exec, exec_delay=is_exec)
 
     def _exec_reply(self, cmd):
         try:
@@ -179,10 +184,11 @@ class FakeIpmitool:
 class _FakeStdout:
     """Iterates a canned reply, optionally advancing a fake clock per line."""
 
-    def __init__(self, owner, lines, line_delay=True):
+    def __init__(self, owner, lines, line_delay=True, exec_delay=False):
         self._owner = owner
         self._lines = iter(lines)
         self._line_delay = line_delay
+        self._exec_delay = exec_delay
 
     def __iter__(self):
         return self
@@ -196,6 +202,12 @@ class _FakeStdout:
         delay = getattr(self._owner, 'scan_line_delay', 0.0)
         if clock is not None and delay and self._line_delay:
             clock.advance(delay)
+        transaction = getattr(self._owner, 'scan_transaction_delay', None)
+        if transaction is None:
+            transaction = getattr(self._owner, 'scan_line_delay', 0.0)
+        if (clock is not None and transaction and self._exec_delay and
+                not line.startswith('seastone2-sensor-')):
+            clock.advance(transaction)
         return line
 
     def close(self):
@@ -203,12 +215,13 @@ class _FakeStdout:
 
 
 class _FakePopen:
-    def __init__(self, owner, cmd, data=None, forced=None, line_delay=True):
+    def __init__(self, owner, cmd, data=None, forced=None, line_delay=True,
+                 exec_delay=False):
         self._owner = owner
         self.returncode = forced if forced is not None else (
             0 if data is not None else 1)
         self.stdout = _FakeStdout(owner, data.splitlines(True) if data else [],
-                                  line_delay=line_delay)
+                                  line_delay=line_delay, exec_delay=exec_delay)
 
     def wait(self):
         return self.returncode
