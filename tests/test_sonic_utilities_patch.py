@@ -220,9 +220,11 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
                     'scripts/reboot-hooks.d/10-lacp'):
             self.assertNotIn('kamel', self.patched(rel).lower(), f'fork-specific reference in {rel}')
 
-        # Run the full hook runner + fast-reboot + 10-lacp unit test suite.
+        # Run the full hook runner + fast-reboot + 10-lacp unit test suite by
+        # absolute path in isolated mode (-I) so inherited PYTHONPATH entries
+        # (e.g. src/sonic-py-common/tests/__init__.py) cannot shadow self.tmp/tests.
         proc = subprocess.run(
-            [sys.executable, '-m', 'unittest', '-v', 'tests/reboot_hooks_test.py'],
+            [sys.executable, '-I', str(self.tmp / 'tests' / 'reboot_hooks_test.py'), '-v'],
             cwd=self.tmp,
             text=True,
             capture_output=True,
