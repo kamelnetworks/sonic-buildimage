@@ -269,30 +269,59 @@ def test_psu_status_is_one_round_trip(bmc):
     assert bmc.calls == [PSU_STATUS_CMD.format('0x72')]
 
 
-def test_drawer_fru_refreshes_each_poll(bmc):
+def test_drawer_fru_is_cached_across_polls_until_presence_changes(bmc):
     fan = fan_module.Fan(1, 0)
+    presence = PRESENCE_CMD.format(fan._fan_status_offset)
+    bmc.responses[presence] = ' 00'
     bmc.responses[FRU_PART_CMD.format(fan._fan_fru_offset)] = ' Board Part Number     : R1241-F0001-01'
     bmc.responses[FRU_SERIAL_CMD.format(fan._fan_fru_offset)] = ' Board Serial          : R1241F0001012A0021'
-    for _ in range(3):      # three thermalctld cycles
+    assert fan.get_presence() is True
+    for _ in range(3):      # three thermalctld cycles with unchanged presence
         assert fan.get_model() == 'R1241-F0001-01'
         assert fan.get_serial() == 'R1241F0001012A0021'
         bmc.clock.advance(60)
-    assert len(bmc.calls) == 3
+    fru_calls = [c for c in bmc.calls if c.startswith('ipmitool fru ')]
+    assert len(fru_calls) == 1
+    # Removing and replacing the drawer invalidates its FRU immediately.
+    bmc.responses[presence] = ' 01'
+    assert fan.get_presence() is False
+    bmc.clock.advance(3)
+    bmc.responses[presence] = ' 00'
+    bmc.responses[FRU_PART_CMD.format(fan._fan_fru_offset)] = ' Board Part Number     : R1241-F0001-02'
+    bmc.responses[FRU_SERIAL_CMD.format(fan._fan_fru_offset)] = ' Board Serial          : R1241F0001012A0099'
+    assert fan.get_presence() is True
+    assert fan.get_model() == 'R1241-F0001-02'
+    assert fan.get_serial() == 'R1241F0001012A0099'
+    fru_calls = [c for c in bmc.calls if c.startswith('ipmitool fru ')]
+    assert len(fru_calls) == 2
 
 
-def test_psu_replacement_between_polls_refreshes_direction(bmc):
+def test_psu_replacement_refreshes_direction_on_presence_change_or_static_ttl(bmc):
     fan = fan_module.Fan(0, 0, is_psu_fan=True, psu_index=0)
+    psu = psu_module.Psu(0)
+    status_cmd = PSU_STATUS_CMD.format('0x72')
     cmd = fan_module.IPMI_GET_PSU_MODEL.format(fan_module.PSU_FRU_BASE)
+    bmc.responses[status_cmd] = ' 00 c0 01 00'
     bmc.responses[cmd] = ' Product Name : PSU B'
+    assert psu.get_presence() is True
     assert fan.get_direction() == 'intake'
+    # Unchanged presence across polls keeps FRU cached.
+    bmc.clock.advance(3)
+    assert psu.get_presence() is True
+    assert fan.get_direction() == 'intake'
+    assert [c for c in bmc.calls if c.startswith('ipmitool fru ')] == ['ipmitool fru list 3']
+    # Presence drop + re-insertion invalidates PSU 1's FRU immediately.
+    bmc.clock.advance(3)
+    bmc.responses[status_cmd] = ' 00 c0 00 00'
+    assert psu.get_presence() is False
+    bmc.clock.advance(3)
+    bmc.responses[status_cmd] = ' 00 c0 01 00'
     bmc.responses[cmd] = ' Product Name : PSU F'
-    bmc.clock.advance(3)  # Existing psud poll interval; no sampled removal.
+    assert psu.get_presence() is True
     assert fan.get_direction() == 'exhaust'
-    del bmc.responses[cmd]
-    bmc.clock.advance(3)
-    assert fan.get_direction() == fan_module.NOT_AVAILABLE
+    # Even without a sampled presence drop, FRU still expires after CACHE_TTL_STATIC.
     bmc.responses[cmd] = ' Product Name : PSU B'
-    bmc.clock.advance(3)
+    bmc.clock.advance(helper.CACHE_TTL_STATIC)
     assert fan.get_direction() == 'intake'
 
 
@@ -317,7 +346,7 @@ def test_fru_fields_share_one_record_without_extending_freshness(bmc):
                              ' Board Serial : SERIAL-A')
     fan = fan_module.Fan(0, 0)
     assert fan.get_model() == 'MODEL-A'
-    bmc.clock.advance(2)
+    bmc.clock.advance(helper.CACHE_TTL_STATIC - 1)
     assert fan.get_serial() == 'SERIAL-A'
     assert bmc.calls == [record]
     bmc.responses[record] = (' Board Part Number : MODEL-B\n'
@@ -345,7 +374,7 @@ def test_fru_record_expiry_starts_before_slow_bmc_read(bmc):
         return result
     with patch.object(subprocess, 'getstatusoutput', slow_read):
         assert fan_module.Fan(0, 0).get_serial() == 'SERIAL-A'
-        bmc.clock.advance(1)
+        bmc.clock.advance(helper.CACHE_TTL_STATIC - 2)
         bmc.responses[record] = ' Board Serial : SERIAL-B'
         assert fan_module.Fan(0, 0).get_serial() == 'SERIAL-B'
     assert bmc.calls == [record, record]
@@ -974,3 +1003,196 @@ def test_failed_scan_is_retried_after_the_window_not_every_read(bmc):
         helper.APIHelper().ipmi_raw('0x04', '0x2D 0x01')
         helper.APIHelper().ipmi_raw('0x04', '0x2D 0x02')
         assert len(workers) == 1        # retried once the window passed
+
+
+# ------------------------------------ multi-cycle psud & FRU fork budgets
+
+def _configure_full_psud(bmc):
+    captures = []
+    for sid in sorted(helper.SENSOR_SPECS):
+        key = '0x%02x' % sid
+        raw = PSU_RAW_REPLIES.get(key, ' 1e c0 00 00')
+        captures.append((sid, 'Sensor_%02x' % sid, raw, '30 degrees C'))
+    configure(bmc, captures)
+    bmc.responses[PSU_RAW.format('0x72')] = ' 00 c0 01 00'
+    bmc.responses[PSU_RAW.format('0x73')] = ' 00 c0 01 00'
+    bmc.responses['ipmitool fru print 3'] = (
+        ' Product Name          : DPS-550AB-39 B\n'
+        ' Product Serial        : PSU1-SER-001')
+    bmc.responses['ipmitool fru print 4'] = (
+        ' Product Name          : DPS-550AB-39 B\n'
+        ' Product Serial        : PSU2-SER-002')
+
+
+def _read_full_psud_cycle():
+    """One full psud poll in psud's real order: presence, FRU, temp/V/I/P per PSU."""
+    results = []
+    for index in range(2):
+        psu = psu_module.Psu(index)
+        results.append((
+            psu.get_presence(),
+            psu.get_status(),
+            psu.get_model(),
+            psu.get_serial(),
+            psu.get_temperature(),
+            psu.get_voltage(),
+            psu.get_current(),
+            psu.get_power(),
+        ))
+    return results
+
+
+def test_steady_state_psud_cycles_batch_both_psus_and_cache_fru(bmc):
+    """Across consecutive 3-second psud poll cycles with the production
+    threaded executor (None) and measured 39 ms/sensor exec timing:
+    - Both PSU 1 (0x0d/0f/10/11) and PSU 2 (0x17/19/1a/1b) analog reads are
+      served from one `ipmitool exec` per cycle (0 raw analog forks).
+    - FRU records (`fru print 3` and `fru print 4`) are read once on startup
+      and never forked again during steady-state polls.
+    - Total forks per steady-state cycle are exactly 3 (1 exec + 2 status),
+      well within the ~1 ipmitool/s target.
+    """
+    _configure_full_psud(bmc)
+    bmc.scan_transaction_delay = 0.039
+
+    expected = [
+        (True, True, 'DPS-550AB-39 B', 'PSU1-SER-001', 30.0, 12.0, 3.0, 60.0),
+        (True, True, 'DPS-550AB-39 B', 'PSU2-SER-002', 35.0, 12.1, 6.0, 75.0),
+    ]
+
+    # Use the real production path (_sensor_executor = None).
+    with patch.object(helper, '_sensor_executor', None):
+        # Cycle 1 (cold start): seeds FRU and launches the first exec batch.
+        assert _read_full_psud_cycle() == expected
+        for _ in range(200):
+            if not helper._sensor_scan_running:
+                break
+            time.sleep(0.005)
+        assert not helper._sensor_scan_running
+        assert [c for c in bmc.calls if c.startswith('ipmitool fru ')] == [
+            'ipmitool fru print 3', 'ipmitool fru print 4']
+
+        # Steady-state cycles (15 cycles over ~60 s, 3 s sleep between polls):
+        # every cycle must take exactly 3 ipmitool forks (1 exec + 2 status),
+        # with 0 PSU1/PSU2 analog raw calls and 0 FRU calls.
+        window_start = bmc.clock.now
+        total_forks = 0
+        cycles = 15
+        for _ in range(cycles):
+            bmc.clock.advance(3.0)
+            bmc.calls.clear()
+            assert _read_full_psud_cycle() == expected
+
+            exec_calls = [c for c in bmc.calls if ' ipmitool exec ' in c]
+            fru_calls = [c for c in bmc.calls if c.startswith('ipmitool fru ')]
+            status_calls = [c for c in raw_sensor_calls(bmc)
+                            if c.lower().endswith(('0x72', '0x73'))]
+            analog_raw_calls = [c for c in raw_sensor_calls(bmc)
+                                if not c.lower().endswith(('0x72', '0x73'))]
+
+            assert len(exec_calls) == 1
+            assert analog_raw_calls == []
+            assert fru_calls == []
+            assert status_calls == [PSU_RAW.format('0x72'), PSU_RAW.format('0x73')]
+            assert len(bmc.calls) == 3
+            total_forks += len(bmc.calls)
+
+        elapsed = bmc.clock.now - window_start
+        # 15 cycles * 3 forks = 45 forks over ~62 s (~0.73 starts/s, < 1.0/s).
+        assert total_forks == cycles * 3
+        assert total_forks / elapsed < 1.0
+
+
+def test_psu_presence_change_refreshes_only_changed_psu_fru(bmc):
+    """FRU is read once per PSU presence change; replacing PSU 1 refreshes
+    FRU 3 on re-insertion without re-reading PSU 2's FRU 4."""
+    _configure_full_psud(bmc)
+
+    # Initial poll reads both FRUs once.
+    _read_full_psud_cycle()
+    assert [c for c in bmc.calls if c.startswith('ipmitool fru ')] == [
+        'ipmitool fru print 3', 'ipmitool fru print 4']
+
+    # Steady-state poll: 0 FRU reads.
+    bmc.clock.advance(3.5)
+    bmc.calls.clear()
+    _read_full_psud_cycle()
+    assert [c for c in bmc.calls if c.startswith('ipmitool fru ')] == []
+
+    # PSU 1 is removed: its FRU cache is invalidated; PSU 2's FRU stays cached.
+    bmc.clock.advance(3.5)
+    bmc.calls.clear()
+    bmc.responses[PSU_RAW.format('0x72')] = ' 00 c0 00 00'
+    psu1 = psu_module.Psu(0)
+    psu2 = psu_module.Psu(1)
+    assert psu1.get_presence() is False
+    assert psu1.get_model() == 'N/A'
+    assert psu2.get_presence() is True
+    assert psu2.get_model() == 'DPS-550AB-39 B'
+    assert [c for c in bmc.calls if c.startswith('ipmitool fru ')] == []
+
+    # Replacement PSU 1 is inserted: FRU 3 is read once; FRU 4 still 0 reads.
+    bmc.clock.advance(3.5)
+    bmc.calls.clear()
+    bmc.responses[PSU_RAW.format('0x72')] = ' 00 c0 01 00'
+    bmc.responses['ipmitool fru print 3'] = (
+        ' Product Name          : DPS-550AB-39 A\n'
+        ' Product Serial        : PSU1-SER-999')
+    assert psu1.get_presence() is True
+    assert psu1.get_model() == 'DPS-550AB-39 A'
+    assert psu1.get_serial() == 'PSU1-SER-999'
+    assert psu2.get_presence() is True
+    assert psu2.get_model() == 'DPS-550AB-39 B'
+    assert [c for c in bmc.calls if c.startswith('ipmitool fru ')] == [
+        'ipmitool fru print 3']
+
+
+def test_missing_sensor_in_exec_batch_does_not_retrigger_batch(bmc):
+    """If one sensor fails inside an otherwise healthy exec batch, that sensor
+    falls back to a single raw call without re-running the 29-sensor batch."""
+    _configure_full_psud(bmc)
+    _read_full_psud_cycle()
+
+    # Drop 0x0d from the next exec batch only (raw fallback still succeeds).
+    orig_exec_reply = bmc._exec_reply
+    def exec_without_0d(cmd):
+        out = orig_exec_reply(cmd)
+        lines = out.splitlines()
+        filtered = []
+        skip_next = False
+        for line in lines:
+            if line.strip() == helper.SENSOR_BATCH_MARKER + '0d':
+                skip_next = True
+                continue
+            if skip_next:
+                skip_next = False
+                continue
+            filtered.append(line)
+        return '\n'.join(filtered) + '\n'
+
+    bmc.clock.advance(4.0)
+    bmc.calls.clear()
+    with patch.object(bmc, '_exec_reply', side_effect=exec_without_0d):
+        assert psu_module.Psu(0).get_temperature() == 30.0
+        assert psu_module.Psu(0).get_voltage() == 12.0
+        assert psu_module.Psu(0).get_current() == 3.0
+        assert psu_module.Psu(0).get_power() == 60.0
+    exec_calls = [c for c in bmc.calls if ' ipmitool exec ' in c]
+    assert len(exec_calls) == 1
+    assert raw_sensor_calls(bmc) == [PSU_RAW.format('0x0d')]
+
+
+def test_steady_state_exec_failure_backs_off_without_blocking_sdr(bmc):
+    """If a steady-state exec refresh fails, it does not run the slow SDR walk
+    synchronously; it falls back to raw and backs off for SENSOR_SNAPSHOT_TTL."""
+    _configure_full_psud(bmc)
+    _read_full_psud_cycle()
+
+    bmc.clock.advance(4.0)
+    bmc.calls.clear()
+    with patch.object(helper, '_read_sensor_batch', lambda started: (1, {})):
+        assert psu_module.Psu(0).get_temperature() == 30.0
+        assert psu_module.Psu(0).get_voltage() == 12.0
+        assert SDR_CMD not in bmc.calls
+        assert raw_sensor_calls(bmc) == [PSU_RAW.format('0x0d'),
+                                         PSU_RAW.format('0x0f')]

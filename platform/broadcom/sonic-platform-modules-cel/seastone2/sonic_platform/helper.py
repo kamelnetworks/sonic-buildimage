@@ -27,11 +27,14 @@ HOST_CHK_CMD = "docker > /dev/null 2>&1"
 # the BMC was saturated and a thermalctld cycle took 45-50 s.
 #
 # Cache duplicate reads only within psud's existing 3-second poll interval.
-# FRU data determines airflow as well as inventory: it must expire even if a
-# replacement happens between presence polls. LED reads bypass the cache so
-# changes made by another process are visible. Thresholds describe BMC sensors.
-# LED writes leave unrelated readings intact. Other writes invalidate this
-# process's cache only, not other daemon processes.
+# FRU data is static hardware inventory (and PSU fan airflow): cache it for
+# CACHE_TTL_STATIC and invalidate immediately whenever a presence/status read
+# observes a change, so steady-state polls never fork ipmitool for FRU while
+# swaps still refresh on presence change (and expire even if a swap completes
+# between presence polls). LED reads bypass the cache so changes made by
+# another process are visible. Thresholds describe BMC sensors. LED writes
+# leave unrelated readings intact. Other writes invalidate this process's
+# cache only, not other daemon processes.
 CACHE_TTL_READ = 3
 CACHE_TTL_STATIC = 300
 # (lower-cased command prefix, TTL)
@@ -42,8 +45,8 @@ CACHE_TTLS = (
     ("ipmitool raw 0x3a 0x0c 0x00 0x02 0x62", 0),    # system LED
     ("ipmitool raw 0x3a 0x0c 0x00 0x02 ", CACHE_TTL_READ),  # CPLD register read
     ("ipmitool raw 0x3a 0x0b ", 0),         # fan LED
-    ("ipmitool fru list ", CACHE_TTL_READ),
-    ("ipmitool fru print ", CACHE_TTL_READ),
+    ("ipmitool fru list ", CACHE_TTL_STATIC),
+    ("ipmitool fru print ", CACHE_TTL_STATIC),
 )
 # Bulk sensor snapshot (kamelnetworks/sonic-buildimage#214)
 #
@@ -428,7 +431,7 @@ def _remember_sensor_raw(sensor_id, output):
         _sensor_observations[sensor_id] = (byte, suffix, stamp, verified)
 
 
-def _scan_once():
+def _scan_once(exec_only=False):
     global _sensor_snapshot, _sensor_scan_running, _sensor_next_scan
     global _sensor_pending
     with _sensor_lock:
@@ -442,7 +445,7 @@ def _scan_once():
     duplicate = set()
     records = []
     ret = raw_ret
-    if not raw_readings:
+    if not raw_readings and not exec_only:
         # No exec support: use the SDR fallback, which still needs a fresh
         # raw observation for every served value.
         ret, records = _read_sdr_elist(SENSOR_SNAPSHOT_CMD)
@@ -454,13 +457,14 @@ def _scan_once():
     finished = time.monotonic()
     snapshot = None
     if raw_readings:
-        snapshot = _Snapshot(
-            {}, set(), min(raw.stamp for raw in raw_readings.values()),
-            finished, raw_readings)
+        started = min(raw.stamp for raw in raw_readings.values())
+        snapshot = _Snapshot({}, set(), started, finished, raw_readings)
         ret = 0
-    elif ret == 0:
+    elif not exec_only and ret == 0:
         snapshot = _Snapshot(readings, duplicate, records[0][1] if records
                              else finished, finished, {})
+    else:
+        ret = ret or 1
     with _sensor_lock:
         published = generation == _sensor_generation
         if published:
@@ -468,9 +472,16 @@ def _scan_once():
             # Approvals and status words belong to one fallback snapshot
             # only. The next snapshot must be proven by its own raw samples.
             _sensor_verified.clear()
-            # A failed bulk read is retried after the freshness window, not
-            # on every following sensor read; raw fallbacks are unaffected.
-            _sensor_next_scan = finished + SENSOR_SNAPSHOT_TTL if ret else 0.0
+            # A failed bulk read backs off for the freshness window. For a
+            # successful exec batch, hold off the next refresh until its oldest
+            # line expires so a single missing sensor falls back to raw instead
+            # of re-running the whole batch immediately.
+            if ret:
+                _sensor_next_scan = finished + SENSOR_SNAPSHOT_TTL
+            elif raw_readings:
+                _sensor_next_scan = snapshot.started + SENSOR_SNAPSHOT_TTL
+            else:
+                _sensor_next_scan = 0.0
             if snapshot is not None:
                 for sensor_id in list(_sensor_observations):
                     if finished - _sensor_observations[sensor_id][2] > 2 * SENSOR_SNAPSHOT_TTL:
@@ -481,16 +492,42 @@ def _scan_once():
         _verify_snapshot(snapshot)
 
 
-def _run_sensor_scan():
+def _run_sensor_scan(exec_only=False):
     """Background entry point; an unexpected failure must not wedge scans."""
     global _sensor_scan_running, _sensor_next_scan, _sensor_pending
     try:
-        _scan_once()
+        _scan_once(exec_only=exec_only)
     except Exception:
         with _sensor_lock:
             _sensor_scan_running = False
             _sensor_pending = None
             _sensor_next_scan = time.monotonic() + SENSOR_SNAPSHOT_TTL
+
+
+def _refresh_exec_snapshot(now):
+    """Refreshes a proven exec snapshot on the first expired read of a cycle.
+
+    Once an exec batch has succeeded in this process, the caller is already
+    known to poll multiple sensors (e.g. psud or thermalctld). On the next
+    poll cycle after the previous batch expires, running the exec batch
+    directly on the first expired sensor (PSU 1) serves both PSU 1 and PSU 2
+    from one ipmitool process instead of making PSU 1's analog reads fall back
+    to individual raw forks while a background thread starts and finishes.
+    """
+    global _sensor_pending, _sensor_scan_running, _sensor_next_scan
+    with _sensor_lock:
+        if _sensor_scan_running or now < _sensor_next_scan:
+            return False
+        _sensor_pending = None
+        _sensor_scan_running = True
+        _sensor_next_scan = now + SENSOR_SNAPSHOT_TTL
+        executor = _sensor_executor
+    worker = lambda: _run_sensor_scan(exec_only=True)
+    if executor is None:
+        worker()
+    else:
+        executor(worker)
+    return True
 
 
 def _maybe_start_sensor_scan(sensor_id, now):
@@ -519,43 +556,86 @@ def _maybe_start_sensor_scan(sensor_id, now):
         executor(_run_sensor_scan)
 
 
-def _snapshot_reply(sensor_id, now):
+def _fresh_snapshot_reply(snapshot, verified, sensor_id, now):
+    """Returns a fresh reply from `snapshot` for `sensor_id`, or None.
+
+    Also returns a boolean indicating whether the snapshot already holds a
+    fresh (possibly unusable/unverified) SDR entry for this sensor, in which
+    case starting another scan would not help.
+    """
+    spec = SENSOR_SPECS.get(sensor_id)
+    if spec is None or snapshot is None:
+        return None, False
+    raw = (snapshot.raw_readings or {}).get(sensor_id)
+    if (raw is not None and
+            raw.stamp <= now < raw.stamp + SENSOR_SNAPSHOT_TTL):
+        # Actual raw bytes and status from the exec batch are complete;
+        # no SDR conversion or old status suffix is involved.
+        return (0, _format_sensor_reply(raw.byte, raw.suffix)), True
+    reading = snapshot.readings.get(sensor_id)
+    fresh = (reading is not None and
+             reading.stamp <= now < reading.stamp + SENSOR_SNAPSHOT_TTL)
+    if sensor_id in snapshot.duplicate:
+        return None, True
+    if fresh and verified is not None:
+        byte = _sensor_byte(reading, spec)
+        scale, suffix = verified
+        if byte is not None and scale == spec[0]:
+            return (0, _format_sensor_reply(byte, suffix)), True
+    return None, fresh
+
+
+def _snapshot_reply(sensor_id, now, allow_refresh=True):
     """
     Answers one analog sensor read from the verified bulk snapshot.
 
     Returns (exit status, output) shaped exactly like a `raw 0x04 0x2d`
-    reply, or None to let the caller run the original raw command. Serving
-    never waits for a scan: the bulk read is only ever started in the
-    background.
+    reply, or None to let the caller run the original raw command.
     """
-    spec = SENSOR_SPECS.get(sensor_id)
-    if spec is None:
+    if sensor_id not in SENSOR_SPECS:
         return None
     with _sensor_lock:
         snapshot = _sensor_snapshot
         verified = _sensor_verified.get(sensor_id)
-    if snapshot is not None:
-        raw = (snapshot.raw_readings or {}).get(sensor_id)
-        if (raw is not None and
-                raw.stamp <= now < raw.stamp + SENSOR_SNAPSHOT_TTL):
-            # Actual raw bytes and status from the exec batch are complete;
-            # no SDR conversion or old status suffix is involved.
-            return 0, _format_sensor_reply(raw.byte, raw.suffix)
-        reading = snapshot.readings.get(sensor_id)
-        fresh = (reading is not None and
-                 reading.stamp <= now < reading.stamp + SENSOR_SNAPSHOT_TTL)
-        if sensor_id in snapshot.duplicate:
-            return None
-        if fresh and verified is not None:
-            byte = _sensor_byte(reading, spec)
-            scale, suffix = verified
-            if byte is not None and scale == spec[0]:
-                return 0, _format_sensor_reply(byte, suffix)
-        if fresh:
-            # The current fallback snapshot is unusable or not yet proven;
-            # another bulk read would not change it, so use the raw read.
-            return None
+    reply, handled = _fresh_snapshot_reply(snapshot, verified, sensor_id, now)
+    if reply is not None:
+        return reply
+    if handled:
+        return None
+    if not allow_refresh:
+        return None
+    if snapshot is not None and snapshot.raw_readings:
+        if _refresh_exec_snapshot(now):
+            after = time.monotonic()
+            with _sensor_lock:
+                updated = _sensor_snapshot
+                updated_verified = _sensor_verified.get(sensor_id)
+            reply, _ = _fresh_snapshot_reply(
+                updated, updated_verified, sensor_id, after)
+            if reply is not None:
+                return reply
+        return None
     _maybe_start_sensor_scan(sensor_id, now)
+    return None
+
+
+def _fru_id_for_presence_key(key):
+    """Returns the FRU id associated with a presence/status command, or None."""
+    if key == "ipmitool raw 0x04 0x2d 0x72":
+        return 3
+    if key == "ipmitool raw 0x04 0x2d 0x73":
+        return 4
+    if key.startswith("ipmitool raw 0x3a 0x03 0x03 "):
+        parts = key.split()
+        if len(parts) == 6:
+            try:
+                offset = int(parts[5], 0)
+            except ValueError:
+                return None
+            if 0 <= offset <= 3:
+                return 5 + offset
+            if 4 <= offset <= 5:
+                return 3 + (offset - 4)
     return None
 
 
@@ -567,8 +647,12 @@ def _observe_presence(key, result):
         return
     previous = _presence_replies.get(key)
     if previous is not None and previous != result:
+        fru_id = _fru_id_for_presence_key(key)
+        suffix = ' {}'.format(fru_id) if fru_id is not None else None
         for cached_key in list(_cache):
-            if cached_key.startswith("ipmitool fru "):
+            if not cached_key.startswith("ipmitool fru "):
+                continue
+            if suffix is None or cached_key.endswith(suffix):
                 del _cache[cached_key]
     _presence_replies[key] = result
 
@@ -623,12 +707,16 @@ def run_ipmitool(cmd):
     now = time.monotonic()
     sensor_id = _sensor_read_id(key)
     if sensor_id is not None:
-        reply = _snapshot_reply(sensor_id, now)
+        reply = _snapshot_reply(sensor_id, now, allow_refresh=False)
         if reply is not None:
             return reply
     entry = _cache.get(key)
     if entry is not None and entry[0] > now:
         return entry[1]
+    if sensor_id is not None:
+        reply = _snapshot_reply(sensor_id, now, allow_refresh=True)
+        if reply is not None:
+            return reply
 
     ret, data = subprocess.getstatusoutput(cmd)
     if sensor_id is not None and ret == 0:
