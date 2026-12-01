@@ -362,7 +362,7 @@ module sonic-route-map {
                 leaf set_tag {
                     type uint32;
                     description
-                        "Value of the tag set member";
+                        "Value of the tag set member. Zero clears the route tag.";
                 }
             }
         }

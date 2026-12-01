@@ -445,6 +445,12 @@ def hdl_set_extcomm(daemon, cmd_str, op, st_idx, args, is_inline):
         cmd_list += get_command_cmn(daemon, cmd_str, op, st_idx, new_args, None)
     return cmd_list
 
+def hdl_set_tag(daemon, cmd_str, op, st_idx, args, data):
+    if args[st_idx] in (0, '0'):
+        args = args[:st_idx] + ('untagged',) + args[st_idx + 1:]
+    return get_command_cmn(daemon, cmd_str, op, st_idx, args, data)
+
+
 def hdl_set_asn(daemon, cmd_str, op, st_idx, args, data):
     if 0 not in args[0]:
         return None
@@ -1947,6 +1953,7 @@ class BGPConfigDaemon:
                          ('set_ipv6_next_hop_prefer_global', '[bgpd]{no:no-prefix}set ipv6 next-hop prefer-global', ['true', 'false']),
                          (['set_metric_action', '+set_metric', '+set_med'], '{}set metric {} ', handle_rmap_set_metric),
                          ('set_med',                        '{no:no-prefix}set metric {}'),
+                         ('set_tag',                        '{no:no-prefix}set tag {}', hdl_set_tag),
                          (('set_asn', '+set_repeat_asn'),   '[bgpd]{no:no-prefix}set as-path prepend {:repeat}', hdl_set_asn),
                          ('set_asn_list',                   '[bgpd]{no:no-prefix}set as-path prepend {:asn_list}', hdl_set_asn_list),
                          ('set_community_inline',           '[bgpd]{no:no-prefix}set community {}'),
