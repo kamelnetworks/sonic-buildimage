@@ -13,13 +13,20 @@ checks the behaviour the patches add:
     the ports they replace (#197), except that a target mode generating rs
     (PAM4) keeps rs. ConfigMgmtDPB._inheritPortAttrs() is run here against a
     stub data tree.
+  - 0007: warm/fast/express reboot lifecycle hooks (object / prepare / undo),
+    --force, and the 10-lacp partner fast-rate check (#229). The patched hook
+    runner, fast-reboot option parser/wiring, and 10-lacp hook are exercised
+    via the patch's tests/reboot_hooks_test.py suite.
 
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
 import ast
+import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -92,6 +99,9 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
                 with self.subTest(patch=name):
                     run(['patch', '-p1', '--fuzz=0', '--forward', '--batch', '--silent',
                          '--no-backup-if-mismatch', '-i', str(PATCH_DIR / name)], tree)
+            for rel in ('scripts/reboot_hooks_helper', 'scripts/reboot-hooks.d/10-lacp'):
+                mode = stat.S_IMODE(os.stat(tree / rel).st_mode)
+                self.assertTrue(mode & stat.S_IXUSR, f'{rel} is not executable (mode {oct(mode)})')
         finally:
             shutil.rmtree(tree, ignore_errors=True)
 
@@ -187,6 +197,38 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
                       'ntp example.com', 'ntp,example.com', 'a' * 64 + '.example.com',
                       '.'.join(['a' * 50] * 5), '2001:db8::1', 'ntp.example.com\n']:
             self.assertFalse(is_hostname(value), repr(value))
+
+    def test_warm_reboot_hooks_and_lacp_check(self):
+        patch_name = '0007-warm-reboot-add-lifecycle-hooks-and-lacp-fast-rate-check.patch'
+        self.assertIn(patch_name, self.touched)
+        for rel in ('scripts/fast-reboot', 'scripts/reboot_hooks_helper',
+                    'scripts/reboot-hooks.d/10-lacp', 'setup.py', 'tests/reboot_hooks_test.py'):
+            self.assertIn(rel, self.touched[patch_name])
+
+        # Verify patched shell scripts have valid bash syntax.
+        for rel in ('scripts/fast-reboot', 'scripts/reboot_hooks_helper'):
+            run(['bash', '-n', str(self.tmp / rel)], self.tmp)
+
+        # Verify setup.py installs the hook helper and 10-lacp drop-in.
+        setup_text = self.patched('setup.py')
+        self.assertIn("'scripts/reboot_hooks_helper'", setup_text)
+        self.assertIn('"share/sonic/reboot-hooks.d"', setup_text)
+        self.assertIn('"scripts/reboot-hooks.d/10-lacp"', setup_text)
+
+        # Ensure patched code carries no fork-specific paths (upstream-ready).
+        for rel in ('scripts/fast-reboot', 'scripts/reboot_hooks_helper',
+                    'scripts/reboot-hooks.d/10-lacp'):
+            self.assertNotIn('kamel', self.patched(rel).lower(), f'fork-specific reference in {rel}')
+
+        # Run the full hook runner + fast-reboot + 10-lacp unit test suite.
+        proc = subprocess.run(
+            [sys.executable, '-m', 'unittest', '-v', 'tests/reboot_hooks_test.py'],
+            cwd=self.tmp,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == '__main__':

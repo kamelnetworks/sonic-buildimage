@@ -37,3 +37,15 @@ sonic-vlan.yang previously allowed up to 9216 and vlanmgrd passed that to
 APPL_DB even though the kernel Vlan interface refused it. The step runs in
 common_migration_ops on every migration and adds no fork-only database
 version. Keep it after the other patches when resolving series conflicts.
+
+0007 adds a drop-in pre-reboot hook runner (object / prepare / undo) and
+--force option to scripts/fast-reboot (which warm-reboot and express-reboot
+symlink to), plus the first built-in hook 10-lacp that objects when any LACP
+partner advertises short timeout / fast rate (partner_lacpdu_info.state bit 1;
+#229, upstream sonic-net/sonic-buildimage#31252). Hooks are discovered across
+/etc/sonic/reboot-hooks.d, /usr/local/share/sonic/reboot-hooks.d, and
+/usr/share/sonic/reboot-hooks.d (earlier directories override later ones;
+symlinking to /dev/null masks a built-in hook). --force bypasses hook
+objections while keeping the existing -f meaning (ignore Orchagent
+RESTARTCHECK failure). Written without fork-specific paths so it can be
+offered upstream. Keep it after the other patches when resolving conflicts.
