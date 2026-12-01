@@ -698,6 +698,24 @@ persist_config_save_retry()
     return 1
 }
 
+# Succeed if a saved config_db file still has a VLAN mtu above the Bridge's
+# 9100. A warm upgrade does not save CONFIG_DB, so this saved value would keep
+# failing YANG validation. The value is migrated on the next cold boot.
+saved_config_has_legacy_vlan_mtu()
+{
+    local file
+
+    for file in $(get_config_db_file_list); do
+        file="${CONFIG_DB_PATH}${file}"
+        [[ -r "$file" ]] || continue
+        if jq -e '[.VLAN[]? | select((((.mtu // "0") | tonumber?) // 0) > 9100)] | length > 0' \
+            "$file" > /dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Perform configuration migration from backup copy.
 #  - This step is performed when a new image is installed and SONiC switch boots into it
 do_config_migration()
@@ -731,7 +749,14 @@ do_config_migration()
         echo "Warm reboot detected..."
         load_cold_booted_namespaces
         do_db_migration
-        rm -f "$PENDING_CONFIG_SAVE_FLAG" "$PENDING_CONFIG_MIGRATION_FLAG"
+        if saved_config_has_legacy_vlan_mtu; then
+            echo "The saved config has a VLAN mtu above 9100; a cold boot is required to save the clamped value."
+            logger -t config-setup -p user.warning "The saved config has a VLAN mtu above 9100; a cold boot is required to save the clamped value."
+            persist_config_save_retry || true
+        else
+            rm -f "$PENDING_CONFIG_SAVE_FLAG"
+        fi
+        rm -f "$PENDING_CONFIG_MIGRATION_FLAG"
         exit 0
     elif check_all_config_db_present; then
         echo "Use config_db.json from old system..."

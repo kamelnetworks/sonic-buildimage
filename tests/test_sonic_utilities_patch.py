@@ -77,9 +77,23 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
             self.assertTrue(self.touched[name], f'{name} has no diff headers')
 
     def test_series_applies_to_pinned_submodule(self):
-        # The direct check against the checkout, independent of the export above.
-        for name in self.series:
-            run(['git', 'apply', '--check', '--whitespace=nowarn', str(PATCH_DIR / name)], SUBMODULE)
+        # The direct check against the whole pinned tree, independent of the
+        # export above. Apply the patches in series order with patch(1) and
+        # no fuzz, as quilt does in the build: a patch may rely on context an
+        # earlier one added, and 'git apply' accepts hunks quilt refuses.
+        if not shutil.which('patch'):
+            self.skipTest('patch not found')
+        tree = Path(tempfile.mkdtemp(prefix='sonic-utilities-tree-'))
+        try:
+            archive = subprocess.run(['git', 'archive', 'HEAD'], cwd=SUBMODULE,
+                                     capture_output=True, check=True).stdout
+            subprocess.run(['tar', '-x', '-C', str(tree)], input=archive, check=True)
+            for name in self.series:
+                with self.subTest(patch=name):
+                    run(['patch', '-p1', '--fuzz=0', '--forward', '--batch', '--silent',
+                         '--no-backup-if-mismatch', '-i', str(PATCH_DIR / name)], tree)
+        finally:
+            shutil.rmtree(tree, ignore_errors=True)
 
     def patched(self, path):
         return (self.tmp / path).read_text()

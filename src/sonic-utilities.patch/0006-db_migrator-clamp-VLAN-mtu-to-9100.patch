@@ -1,0 +1,148 @@
+From 6f1c2a4d8e9b7c3f5a0d2e4b6c8f1a3d5e7b9c0f Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Mon, 30 Nov 2026 18:56:34 +0000
+Subject: [PATCH] db_migrator: clamp VLAN mtu to the Bridge's 9100
+
+sonic-vlan.yang used to allow a VLAN mtu up to 9216, and vlanmgrd
+published it to APPL_DB although the kernel Vlan interface, which sits on
+the Bridge with mtu 9100, refused it. The YANG range and vlanmgrd now cap
+it at 9100, so a config saved by an older image would fail validation.
+Clamp such values in common_migration_ops, which runs on every migration,
+so no fork-only database version is introduced.
+---
+ scripts/db_migrator.py                        | 21 ++++++++++++
+ .../config_db/vlan_mtu_expected.json          | 16 ++++++++++
+ .../config_db/vlan_mtu_input.json             | 16 ++++++++++
+ tests/db_migrator_test.py                     | 32 +++++++++++++++++++
+ 4 files changed, 85 insertions(+)
+ create mode 100644 tests/db_migrator_input/config_db/vlan_mtu_expected.json
+ create mode 100644 tests/db_migrator_input/config_db/vlan_mtu_input.json
+
+diff --git a/scripts/db_migrator.py b/scripts/db_migrator.py
+index 83f63120..32171659 100755
+--- a/scripts/db_migrator.py
++++ b/scripts/db_migrator.py
+@@ -920,6 +920,26 @@ class DBMigrator():
+             if keys:
+                 self.configDB.delete(self.configDB.CONFIG_DB, authorization_key)
+ 
++    def migrate_vlan_mtu(self):
++        """
++        Clamp a VLAN mtu above the Bridge mtu (9100) to 9100.
++
++        sonic-vlan.yang used to allow a VLAN mtu up to 9216. vlanmgrd
++        published such a value to APPL_DB although the kernel Vlan interface,
++        which sits on the Bridge with mtu 9100, refused it. The YANG range and
++        vlanmgrd now cap it at 9100, so clamp values saved by older images
++        here. This runs in common_migration_ops on every migration, so it
++        does not introduce a fork-only database version.
++        """
++        for vlan, entry in self.configDB.get_table('VLAN').items():
++            try:
++                mtu = int(entry.get('mtu'))
++            except (TypeError, ValueError):
++                continue
++            if mtu > 9100:
++                self.configDB.set(self.configDB.CONFIG_DB, 'VLAN|{}'.format(vlan), 'mtu', '9100')
++                log.log_notice('Clamped VLAN {} mtu {} to 9100'.format(vlan, mtu))
++
+     def migrate_dhcp_servers_to_dhcpv4_relay(self):
+         try:
+             vlan_table = self.configDB.get_table("VLAN")
+@@ -1507,6 +1527,7 @@ class DBMigrator():
+         # update FRR config mode based on minigraph parser on target image
+         self.migrate_routing_config_mode()
+ 
++        self.migrate_vlan_mtu()
+         self.migrate_tacplus()
+         self.migrate_aaa()
+         self.migrate_port_valid_speeds()
+diff --git a/tests/db_migrator_input/config_db/vlan_mtu_expected.json b/tests/db_migrator_input/config_db/vlan_mtu_expected.json
+new file mode 100644
+index 00000000..1cef952c
+--- /dev/null
++++ b/tests/db_migrator_input/config_db/vlan_mtu_expected.json
+@@ -0,0 +1,16 @@
++{
++    "VLAN|Vlan100": {
++        "vlanid": "100",
++        "mtu": "9100"
++    },
++    "VLAN|Vlan200": {
++        "vlanid": "200",
++        "mtu": "9000"
++    },
++    "VLAN|Vlan300": {
++        "vlanid": "300"
++    },
++    "VERSIONS|DATABASE": {
++        "VERSION": "version_202605_01"
++    }
++}
+diff --git a/tests/db_migrator_input/config_db/vlan_mtu_input.json b/tests/db_migrator_input/config_db/vlan_mtu_input.json
+new file mode 100644
+index 00000000..bb882b9b
+--- /dev/null
++++ b/tests/db_migrator_input/config_db/vlan_mtu_input.json
+@@ -0,0 +1,16 @@
++{
++    "VLAN|Vlan100": {
++        "vlanid": "100",
++        "mtu": "9216"
++    },
++    "VLAN|Vlan200": {
++        "vlanid": "200",
++        "mtu": "9000"
++    },
++    "VLAN|Vlan300": {
++        "vlanid": "300"
++    },
++    "VERSIONS|DATABASE": {
++        "VERSION": "version_202605_01"
++    }
++}
+diff --git a/tests/db_migrator_test.py b/tests/db_migrator_test.py
+index 81c19835..a39e12a2 100644
+--- a/tests/db_migrator_test.py
++++ b/tests/db_migrator_test.py
+@@ -1117,6 +1117,38 @@ class TestDhcpv4RelayMigrator(object):
+         assert relay_entry.get("dhcpv4_servers") == [dhcp_server]
+ 
+ 
++class TestVlanMtuMigrator(object):
++    def setup_method(self):
++        self.version_info = mock.patch.object(device_info, 'get_sonic_version_info',
++                                              return_value={'asic_type': 'broadcom'})
++        self.version_info.start()
++        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'vlan_mtu_input')
++
++    def teardown_method(self):
++        dbconnector.dedicated_dbs['CONFIG_DB'] = None
++        self.version_info.stop()
++
++    def expected_vlan_table(self):
++        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'vlan_mtu_expected')
++        return Db().cfgdb.get_table('VLAN')
++
++    def test_vlan_mtu_migrator(self):
++        import db_migrator
++        dbmgtr = db_migrator.DBMigrator(None)
++        dbmgtr.migrate()
++        resulting_table = dbmgtr.configDB.get_table('VLAN')
++        assert not DeepDiff(resulting_table, self.expected_vlan_table(), ignore_order=True)
++        assert dbmgtr.get_version() == dbmgtr.CURRENT_VERSION
++
++    def test_vlan_mtu_migrator_idempotent(self):
++        import db_migrator
++        dbmgtr = db_migrator.DBMigrator(None)
++        dbmgtr.migrate_vlan_mtu()
++        dbmgtr.migrate_vlan_mtu()
++        resulting_table = dbmgtr.configDB.get_table('VLAN')
++        assert not DeepDiff(resulting_table, self.expected_vlan_table(), ignore_order=True)
++
++
+ class TestIPinIPTunnelEcnModeMigrator(object):
+ 
+ 
+-- 
+2.52.0

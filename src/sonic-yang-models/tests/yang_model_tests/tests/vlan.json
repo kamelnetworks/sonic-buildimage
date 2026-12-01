@@ -2,6 +2,17 @@
     "VALID_VLAN": {
         "desc": "Configure VLAN table."
     },
+    "VLAN_MTU_MAX": {
+        "desc": "Configure the largest VLAN mtu, the Bridge's 9100."
+    },
+    "VLAN_MTU_ABOVE_BRIDGE": {
+        "desc": "Configure a VLAN mtu above the Bridge's 9100, which the kernel refuses.",
+        "eStrKey" : "Range"
+    },
+    "VLAN_MTU_LEGACY_9216": {
+        "desc": "A saved VLAN mtu of 9216, valid before the 9100 cap; db_migrator clamps it on upgrade.",
+        "eStrKey" : "Range"
+    },
     "VLAN_INTERFACE_IPPREFIX_MUST_CONDITION_FALSE": {
         "desc": "Vlan Interface Ip-prefix must condition failure.",
         "eStrKey" : "Must"
