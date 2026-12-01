@@ -10,9 +10,10 @@ checks the behaviour the patches add:
     validator, utilities_common.cli.is_hostname(), is exercised here without
     importing sonic-utilities (that needs swsscommon).
   - 0005: 'config interface breakout' gives the new ports the mtu and fec of
-    the ports they replace (#197), except that a target mode generating rs
-    (PAM4) keeps rs. ConfigMgmtDPB._inheritPortAttrs() is run here against a
-    stub data tree.
+    the ports they replace (#197, #225), except that a target mode generating
+    rs (PAM4) keeps rs, 10G children never inherit rs, and 1G children never
+    inherit an active fec. ConfigMgmtDPB._inheritPortAttrs() is run here
+    against a stub data tree.
 
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
@@ -156,6 +157,35 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         # no active old fec keeps the generated value
         out = run({'Ethernet0': {'lanes': '1,2,3,4,5,6,7,8', 'fec': 'none'}}, pam4)
         self.assertEqual({e['fec'] for e in out.values()}, {'rs'})
+        # 400G-rs -> 4x10G (Silverstone-X 4x10G[25G](4), #225): 10G never inherits rs
+        ten_g = {f'Ethernet{i}': {'lanes': str(217 + i), 'speed': '10000'} for i in range(4)}
+        out = run({'Ethernet0': {'lanes': '217,218,219,220,221,222,223,224',
+                                 'speed': '400000', 'mtu': '9100', 'fec': 'rs'}}, ten_g)
+        self.assertEqual({(e['mtu'], e['fec'], e['speed']) for e in out.values()},
+                         {('9100', 'none', '10000')})
+        # 100G-rs -> 4x10G: 10G never inherits rs, keeps mtu
+        out = run({'Ethernet8': {'lanes': '73,74,75,76', 'speed': '100000',
+                                 'mtu': '9216', 'fec': 'rs'}},
+                  {f'Ethernet{i}': {'lanes': str(65 + i), 'speed': '10000'} for i in range(8, 12)})
+        self.assertEqual({(e['mtu'], e['fec'], e['speed']) for e in out.values()},
+                         {('9216', 'none', '10000')})
+        # 400G-rs -> 4x10G with a platform default fec keeps that platform default
+        ten_g_fc = {f'Ethernet{i}': {'lanes': str(217 + i), 'speed': '10000', 'fec': 'fc'}
+                    for i in range(4)}
+        out = run({'Ethernet0': {'lanes': '217,218,219,220,221,222,223,224',
+                                 'speed': '400000', 'mtu': '9100', 'fec': 'rs'}}, ten_g_fc)
+        self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9100', 'fc')})
+        # 100G-fc -> 4x10G: 10G still accepts Clause 74 fc
+        out = run({'Ethernet8': {'lanes': '73,74,75,76', 'speed': '100000',
+                                 'mtu': '9216', 'fec': 'fc'}},
+                  {f'Ethernet{i}': {'lanes': str(65 + i), 'speed': '10000'} for i in range(8, 12)})
+        self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9216', 'fc')})
+        # 1G children never inherit rs or fc
+        one_g = {f'Ethernet{i}': {'lanes': str(73 + i), 'speed': '1000'} for i in range(4)}
+        for old_fec in ('rs', 'fc'):
+            out = run({'Ethernet0': {'lanes': '73,74,75,76', 'speed': '100000',
+                                     'mtu': '9000', 'fec': old_fec}}, one_g)
+            self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9000', 'none')})
 
     def test_ntp_add_uses_hostname_validation(self):
         main = self.patched('config/main.py')

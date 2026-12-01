@@ -5,21 +5,23 @@ Subject: [PATCH] config interface breakout: new ports inherit mtu and fec
 
 The ports that 'config interface breakout' adds get the highest mtu of the
 ports it deletes, and the fec of the first deleted port (in lane order)
-whose fec is set and not 'none'. A target mode that generates rs (PAM4)
-keeps rs instead of inheriting an old fec. Without an active fec on any
-deleted port, a new port keeps the fec from platform.json (rs for 50G+ per
-lane) or gets 'none'. Without an mtu on any deleted port, the new ports get
-no mtu.
+whose fec is set and not 'none', when the target mode accepts it. A target
+mode that generates rs (PAM4) keeps rs instead of inheriting an old fec;
+10G children never inherit rs and 1G children never inherit an active fec.
+Otherwise, or without an active fec on any deleted port, a new port keeps
+the fec from platform.json (rs for 50G+ per lane) or gets 'none'. Without
+an mtu on any deleted port, the new ports get no mtu.
 
 kamelnetworks/sonic-buildimage#197
+kamelnetworks/sonic-buildimage#225
 ---
- config/config_mgmt.py            |  59 ++++++++++
- tests/config_dpb_inherit_test.py | 239 +++++++++++++++++++++++++++++++++++++++
- 2 files changed, 298 insertions(+)
+ config/config_mgmt.py            |  84 +++++++++
+ tests/config_dpb_inherit_test.py | 293 +++++++++++++++++++++++++++++++
+ 2 files changed, 377 insertions(+)
  create mode 100644 tests/config_dpb_inherit_test.py
 
 diff --git a/config/config_mgmt.py b/config/config_mgmt.py
-index b16ffd8..b3b17c7 100644
+index b16ffd8..b8139c8 100644
 --- a/config/config_mgmt.py
 +++ b/config/config_mgmt.py
 @@ -428,6 +428,10 @@ class ConfigMgmtDPB(ConfigMgmt):
@@ -33,7 +35,7 @@ index b16ffd8..b3b17c7 100644
              # delete Port and get the Config diff, deps and True/False
              delConfigToLoad, deps, ret = self._deletePorts(ports=delPorts, \
                  force=force)
-@@ -465,6 +469,61 @@ class ConfigMgmtDPB(ConfigMgmt):
+@@ -465,6 +469,86 @@ class ConfigMgmtDPB(ConfigMgmt):
  
          return None, True
  
@@ -42,11 +44,14 @@ index b16ffd8..b3b17c7 100644
 +        Copy mtu and fec of the ports being deleted to the ports being added.
 +        The new ports get the highest mtu of the old ports, and the fec of the
 +        first old port (in lane order) whose fec is active, i.e. set and not
-+        'none'. A target mode that generates rs (PAM4) keeps rs instead of
-+        inheriting, since those lanes do not accept a legacy fec such as 'fc'.
-+        If no old port had an active fec, a new port keeps the fec that
-+        platform.json gives it, else gets 'none'. Without an mtu on any old
-+        port, the new ports get no mtu (default).
++        'none', provided the target port accepts that fec. A target mode that
++        generates rs (PAM4) keeps rs instead of inheriting, since those lanes
++        do not accept a legacy fec such as 'fc'. RS-FEC is not defined for
++        10GBASE-R or 1G, so 10G children never inherit 'rs' and 1G children
++        never inherit an active fec; in those cases, or when no old port had
++        an active fec, a new port keeps the fec that platform.json gives it,
++        else gets 'none'. Without an mtu on any old port, the new ports get no
++        mtu (default).
 +
 +        Parameters:
 +            delPorts (list): ports to be deleted.
@@ -66,6 +71,30 @@ index b16ffd8..b3b17c7 100644
 +                return 0
 +        old.sort(key=_firstLane)
 +
++        def _portSpeed(entry):
++            try:
++                return int(entry.get('speed'))
++            except (TypeError, ValueError):
++                return None
++
++        def _fecAccepted(entry, candidate):
++            if candidate is None:
++                return False
++            # platform.json generates rs for PAM4. Keep that generated fec
++            # whatever the old ports used; a legacy fec such as 'fc' is not
++            # accepted by those lanes.
++            if entry.get('fec') == 'rs':
++                return False
++            speed = _portSpeed(entry)
++            if speed is not None:
++                # 1G ports accept no active FEC; RS-FEC is not defined for
++                # 10GBASE-R (IEEE 802.3 Clause 91 starts at 25G/100G).
++                if speed <= 1000:
++                    return False
++                if speed <= 10000 and candidate == 'rs':
++                    return False
++            return True
++
 +        mtus = [int(entry['mtu']) for entry in old if entry.get('mtu')]
 +        mtu = str(max(mtus)) if mtus else None
 +        fecs = [entry['fec'] for entry in old \
@@ -78,17 +107,15 @@ index b16ffd8..b3b17c7 100644
 +            entry = dict(entry)
 +            if mtu is not None:
 +                entry['mtu'] = mtu
-+            # platform.json generates rs for PAM4. Keep that generated fec
-+            # whatever the old ports used; a legacy fec such as 'fc' is not
-+            # accepted by those lanes.
-+            if entry.get('fec') != 'rs':
-+                if fec is not None:
-+                    entry['fec'] = fec
-+                elif not entry.get('fec'):
-+                    entry['fec'] = 'none'
++            if _fecAccepted(entry, fec):
++                entry['fec'] = fec
++            elif not entry.get('fec'):
++                entry['fec'] = 'none'
 +            newJson['PORT'][port] = entry
++        resolvedFecs = sorted({e.get('fec') for e in newJson['PORT'].values()})
++        resolvedFec = resolvedFecs[0] if len(resolvedFecs) == 1 else (resolvedFecs or None)
 +        self.sysLog(doPrint=True, msg='Ports {} inherit mtu {} fec {} from {}'.\
-+            format(list(newJson['PORT'].keys()), mtu, fec, delPorts))
++            format(list(newJson['PORT'].keys()), mtu, resolvedFec, delPorts))
 +
 +        return newJson
 +
@@ -97,17 +124,19 @@ index b16ffd8..b3b17c7 100644
          Delete ports and dependencies from data tree, validate and return resultant
 diff --git a/tests/config_dpb_inherit_test.py b/tests/config_dpb_inherit_test.py
 new file mode 100644
-index 0000000..34c05dc
+index 0000000..6028565
 --- /dev/null
 +++ b/tests/config_dpb_inherit_test.py
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,293 @@
 +'''
 +Dynamic Port Breakout: the ports that breakOutPort() adds inherit mtu and fec
 +from the ports it deletes. The highest mtu of the old ports wins, and the fec
-+of the first old port (in lane order) whose fec is set and not 'none'. A
-+target mode that generates rs (PAM4) keeps rs instead of inheriting an old
-+fec. Without an active fec on any old port, a new port keeps the fec from
-+platform.json (rs for 50G+ per lane) or gets 'none'.
++of the first old port (in lane order) whose fec is set and not 'none', when
++the target mode accepts it. A target mode that generates rs (PAM4) keeps rs
++instead of inheriting an old fec, 10G children never inherit rs, and 1G
++children never inherit an active fec. Otherwise, or without an active fec on
++any old port, a new port keeps the fec from platform.json (rs for 50G+ per
++lane) or gets 'none'.
 +'''
 +import json
 +import os
@@ -313,6 +342,58 @@ index 0000000..34c05dc
 +        assert ret is True
 +        for name, entry in added_ports(cmdpb).items():
 +            assert (entry['mtu'], entry['fec']) == ('9216', 'rs'), name
++
++    def test_400G_rs_to_4x10G_does_not_inherit_rs(self):
++        # Silverstone-X 400G (rs) -> 4x10G[25G](4): RS-FEC is not defined for
++        # 10GBASE-R, so the 10G children get fec none while keeping mtu.
++        cmdpb = dpb(base_config({
++            'Ethernet0': port('Eth1', '217,218,219,220,221,222,223,224', '400000',
++                              mtu='9100', fec='rs'),
++        }))
++        deps, ret = break_out(cmdpb, ['Ethernet0'],
++                              child_ports(0, [217, 218, 219, 220], '10000', 1))
++
++        assert ret is True
++        added = added_ports(cmdpb)
++        assert sorted(added) == ['Ethernet0', 'Ethernet1', 'Ethernet2', 'Ethernet3']
++        for name, entry in added.items():
++            assert (entry['mtu'], entry['fec'], entry['speed']) == ('9100', 'none', '10000'), name
++
++    def test_100G_rs_to_4x10G_does_not_inherit_rs(self):
++        # 100G (rs) -> 4x10G: 10G children get fec none while keeping mtu.
++        cmdpb = dpb(base_config({
++            'Ethernet8': port('Eth3', '73,74,75,76', '100000', mtu='9216', fec='rs'),
++        }))
++        deps, ret = break_out(cmdpb, ['Ethernet8'],
++                              child_ports(8, [73, 74, 75, 76], '10000', 1))
++
++        assert ret is True
++        for name, entry in added_ports(cmdpb).items():
++            assert (entry['mtu'], entry['fec'], entry['speed']) == ('9216', 'none', '10000'), name
++
++    def test_10G_keeps_platform_default_fec_when_parent_has_rs(self):
++        # If platform.json sets a default fec for a 10G mode, keep it rather
++        # than inheriting rs or overwriting with none.
++        cmdpb = dpb(base_config({
++            'Ethernet0': port('Eth1', '1,2,3,4,5,6,7,8', '400000', mtu='9100', fec='rs'),
++        }))
++        deps, ret = break_out(cmdpb, ['Ethernet0'],
++                              child_ports(0, [1, 2, 3, 4], '10000', 1, fec='fc'))
++
++        assert ret is True
++        for name, entry in added_ports(cmdpb).items():
++            assert (entry['mtu'], entry['fec'], entry['speed']) == ('9100', 'fc', '10000'), name
++
++    def test_1G_child_never_inherits_active_fec(self):
++        cmdpb = dpb(base_config({
++            'Ethernet8': port('Eth3', '73,74,75,76', '100000', mtu='9000', fec='rs'),
++        }))
++        deps, ret = break_out(cmdpb, ['Ethernet8'],
++                              child_ports(8, [73, 74, 75, 76], '1000', 1))
++
++        assert ret is True
++        for name, entry in added_ports(cmdpb).items():
++            assert (entry['mtu'], entry['fec'], entry['speed']) == ('9000', 'none', '1000'), name
 +
 +    def test_force_and_default_config(self):
 +        # -f deletes the ACL binding, -l merges the default config for the
