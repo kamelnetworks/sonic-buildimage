@@ -1,0 +1,69 @@
+Subject: [PATCH] Bound the gNOI Ping host command by a server deadline
+
+diff --git a/pkg/gnoi/system/netdiag_test.go b/pkg/gnoi/system/netdiag_test.go
+--- a/pkg/gnoi/system/netdiag_test.go
++++ b/pkg/gnoi/system/netdiag_test.go
+@@ -6,6 +6,7 @@
+ 	"reflect"
+ 	"strings"
+ 	"testing"
++	"time"
+ 
+ 	syspb "github.com/openconfig/gnoi/system"
+ 	"github.com/openconfig/gnoi/types"
+@@ -287,6 +288,20 @@
+ 	wantCode(t, err, codes.Canceled)
+ }
+ 
++func TestHandlePingHasServerDeadline(t *testing.T) {
++	original := runHostCommandStream
++	t.Cleanup(func() { runHostCommandStream = original })
++	runHostCommandStream = func(ctx context.Context, _ string, _ []string, _ *exec.RunHostCommandOptions, _ func(string) error) (int, error) {
++		deadline, ok := ctx.Deadline()
++		if !ok || time.Until(deadline) > 3*time.Minute {
++			t.Fatalf("ping command deadline = %v, present = %t", deadline, ok)
++		}
++		return -1, context.DeadlineExceeded
++	}
++	err := HandlePing(&syspb.PingRequest{Destination: "198.51.100.1"}, &fakePingStream{ctx: context.Background()})
++	wantCode(t, err, codes.DeadlineExceeded)
++}
++
+ func TestHandlePingTooBig(t *testing.T) {
+ 	tests := []struct {
+ 		name    string
+diff --git a/pkg/gnoi/system/ping.go b/pkg/gnoi/system/ping.go
+--- a/pkg/gnoi/system/ping.go
++++ b/pkg/gnoi/system/ping.go
+@@ -1,6 +1,7 @@
+ package system
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"regexp"
+ 	"strconv"
+@@ -21,6 +22,10 @@
+ 	minPingInterval = int64(100 * time.Millisecond)
+ 	// Longest per-reply wait accepted.
+ 	maxPingWait = int64(60 * time.Second)
++	// Bound the host command even when the caller provides no deadline.
++	// This allows 100 packets at the default one-second interval plus the
++	// maximum reply wait and time for namespace setup and name resolution.
++	maxPingDuration = 3 * time.Minute
+ 	// Largest ICMP payload accepted. IPv6 adds a 40 byte header and ICMP adds
+ 	// 8, so this is the largest payload that fits in a 9216 byte frame. It is
+ 	// enough to test a 9100 byte MTU without exceeding a jumbo frame.
+@@ -190,8 +195,11 @@
+ 	}
+ 	log.V(1).Infof("gNOI: Ping running %s %v", name, args)
+ 
++	ctx, cancel := context.WithTimeout(stream.Context(), maxPingDuration)
++	defer cancel()
++
+ 	var p pingParser
+-	exitCode, err := runHostCommandStream(stream.Context(), name, args, hostCommandOpts, func(line string) error {
++	exitCode, err := runHostCommandStream(ctx, name, args, hostCommandOpts, func(line string) error {
+ 		if resp := p.parse(line); resp != nil {
+ 			return stream.Send(resp)
+ 		}
