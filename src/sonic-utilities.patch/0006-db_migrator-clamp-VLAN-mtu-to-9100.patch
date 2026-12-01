@@ -49,14 +49,12 @@ index 83f63120..32171659 100755
      def migrate_dhcp_servers_to_dhcpv4_relay(self):
          try:
              vlan_table = self.configDB.get_table("VLAN")
-@@ -1507,6 +1527,7 @@ class DBMigrator():
-         # update FRR config mode based on minigraph parser on target image
+@@ -1508,4 +1528,5 @@ class DBMigrator():
          self.migrate_routing_config_mode()
  
 +        self.migrate_vlan_mtu()
          self.migrate_tacplus()
          self.migrate_aaa()
-         self.migrate_port_valid_speeds()
 diff --git a/tests/db_migrator_input/config_db/vlan_mtu_expected.json b/tests/db_migrator_input/config_db/vlan_mtu_expected.json
 new file mode 100644
 index 00000000..1cef952c
