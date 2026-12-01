@@ -143,6 +143,92 @@ class FakeIpmitool:
                 return 0, '\n'.join(fields)
         return 1, 'Unable to send RAW command (channel=0x0 netfn=0x3a lun=0x0 cmd=0x3 rsp=0xcc): Invalid data field in request'
 
+    def popen(self, cmd, **kwargs):
+        """Stand-in for subprocess.Popen used by the bulk reads."""
+        self.calls.append(cmd)
+        forced = None
+        for prefix, code in getattr(self, 'popen_returncodes', {}).items():
+            if cmd == prefix or cmd.startswith(prefix):
+                forced = code
+                break
+        data = None if forced is not None else self.responses.get(cmd)
+        is_exec = ' ipmitool exec ' in cmd
+        if data is None and is_exec:
+            # Emulate one ipmitool process running a generated exec script.
+            data = self._exec_reply(cmd)
+        return _FakePopen(self, cmd, data=data, forced=forced,
+                          line_delay=not is_exec, exec_delay=is_exec)
+
+    def _exec_reply(self, cmd):
+        try:
+            path = cmd.split(' ipmitool exec ', 1)[1].strip().strip("'\"")
+            script = Path(path).read_text().splitlines()
+        except Exception:
+            return None
+        replies = {key.lower(): value
+                   for key, value in self.responses.items()}
+        lines = []
+        for line in script:
+            parts = line.split()
+            if not parts:
+                continue
+            if parts[0] == 'echo':
+                lines.append(' '.join(parts[1:]) + ' \n')
+            elif parts[0] == 'raw':
+                raw_cmd = 'ipmitool ' + ' '.join(parts)
+                if raw_cmd.lower() in replies:
+                    lines.append(replies[raw_cmd.lower()] + '\n')
+        return ''.join(lines) if lines else None
+
+
+class _FakeStdout:
+    """Iterates a canned reply, optionally advancing a fake clock per line."""
+
+    def __init__(self, owner, lines, line_delay=True, exec_delay=False):
+        self._owner = owner
+        self._lines = iter(lines)
+        self._line_delay = line_delay
+        self._exec_delay = exec_delay
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        gate = getattr(self._owner, 'scan_gate', None)
+        if gate is not None:
+            gate.wait(5)
+        line = next(self._lines)
+        clock = getattr(self._owner, 'clock', None)
+        delay = getattr(self._owner, 'scan_line_delay', 0.0)
+        if clock is not None and delay and self._line_delay:
+            clock.advance(delay)
+        transaction = getattr(self._owner, 'scan_transaction_delay', None)
+        if transaction is None:
+            transaction = getattr(self._owner, 'scan_line_delay', 0.0)
+        if (clock is not None and transaction and self._exec_delay and
+                not line.startswith('seastone2-sensor-')):
+            clock.advance(transaction)
+        return line
+
+    def close(self):
+        pass
+
+
+class _FakePopen:
+    def __init__(self, owner, cmd, data=None, forced=None, line_delay=True,
+                 exec_delay=False):
+        self._owner = owner
+        self.returncode = forced if forced is not None else (
+            0 if data is not None else 1)
+        self.stdout = _FakeStdout(owner, data.splitlines(True) if data else [],
+                                  line_delay=line_delay, exec_delay=exec_delay)
+
+    def wait(self):
+        return self.returncode
+
+    def kill(self):
+        pass
+
 
 @pytest.fixture
 def ipmi():
@@ -151,6 +237,7 @@ def ipmi():
     fake = FakeIpmitool()
     helper.clear_cache()
     with patch.object(subprocess, 'getstatusoutput', fake), \
+            patch.object(subprocess, 'Popen', fake.popen), \
             patch.object(helper, 'CACHE_TTLS', ()):
         yield fake
 
