@@ -445,6 +445,12 @@ def hdl_set_extcomm(daemon, cmd_str, op, st_idx, args, is_inline):
         cmd_list += get_command_cmn(daemon, cmd_str, op, st_idx, new_args, None)
     return cmd_list
 
+def hdl_set_tag(daemon, cmd_str, op, st_idx, args, data):
+    if args[st_idx] in (0, '0'):
+        args = args[:st_idx] + ('untagged',) + args[st_idx + 1:]
+    return get_command_cmn(daemon, cmd_str, op, st_idx, args, data)
+
+
 def hdl_set_asn(daemon, cmd_str, op, st_idx, args, data):
     if 0 not in args[0]:
         return None
@@ -1927,9 +1933,6 @@ class BGPConfigDaemon:
     ]
 
     route_map_key_map = [('match_interface',                '{no:no-prefix}match interface {}'),
-                         ('match_prefix_set|ipv4',          '{no:no-prefix}match ip address prefix-list {}'),
-                         ('match_prefix_set|ipv6',          '{no:no-prefix}match ipv6 address prefix-list {}'),
-                         ('match_ipv6_prefix_set',          '{no:no-prefix}match ipv6 address prefix-list {}'),
                          ('match_neighbor',                 '[bgpd]{no:no-prefix}match peer {:peer-ip}'),
                          ('match_tag',                      '{no:no-prefix}match tag {}'),
                          ('match_protocol',                 '[zebra]{no:no-prefix}match source-protocol {:src-proto}'),
@@ -1950,7 +1953,7 @@ class BGPConfigDaemon:
                          ('set_ipv6_next_hop_prefer_global', '[bgpd]{no:no-prefix}set ipv6 next-hop prefer-global', ['true', 'false']),
                          (['set_metric_action', '+set_metric', '+set_med'], '{}set metric {} ', handle_rmap_set_metric),
                          ('set_med',                        '{no:no-prefix}set metric {}'),
-                         ('set_tag',                        '{no:no-prefix}set tag {}'),
+                         ('set_tag',                        '{no:no-prefix}set tag {}', hdl_set_tag),
                          (('set_asn', '+set_repeat_asn'),   '[bgpd]{no:no-prefix}set as-path prepend {:repeat}', hdl_set_asn),
                          ('set_asn_list',                   '[bgpd]{no:no-prefix}set as-path prepend {:asn_list}', hdl_set_asn_list),
                          ('set_community_inline',           '[bgpd]{no:no-prefix}set community {}'),
@@ -2706,6 +2709,56 @@ class BGPConfigDaemon:
                 self.__cleanup_nbr_cache(vrf, nbr)
             peer_grp.ref_nbrs.clear()
 
+    def __route_map_prefix_matches(self, entry):
+        matches = {}
+        name = entry.get('match_prefix_set')
+        prefix_set = self.prefix_set_list.get(name)
+        if prefix_set is not None:
+            family = 'ip' if prefix_set.af == socket.AF_INET else 'ipv6'
+            matches[family] = name
+        if 'match_ipv6_prefix_set' in entry:
+            matches['ipv6'] = entry['match_ipv6_prefix_set']
+        return matches
+
+    def __update_route_map_prefix_matches(self, row_key, data, cmd_prefix, force):
+        fields = ('match_prefix_set', 'match_ipv6_prefix_set')
+        changes = {field: data[field] for field in fields if field in data}
+        if not changes:
+            return
+
+        table_key = ExtConfigDBConnector.get_table_key('ROUTE_MAP', row_key)
+        previous = self.table_data_cache.get(table_key, {})
+        desired = previous.copy()
+        for field, value in changes.items():
+            if value.op == CachedDataWithOp.OP_DELETE:
+                desired.pop(field, None)
+            else:
+                desired[field] = value.data
+
+        old_matches = self.__route_map_prefix_matches(previous)
+        new_matches = self.__route_map_prefix_matches(desired)
+        # Apply replacements before removals so there is always a prefix match
+        # while switching between address families.
+        commands = [
+            'match {} address prefix-list {}'.format(family, name)
+            for family, name in new_matches.items()
+            if force or name != old_matches.get(family)
+        ]
+        commands += [
+            'no match {} address prefix-list {}'.format(family, name)
+            for family, name in old_matches.items()
+            if family not in new_matches
+        ]
+        for clause in commands:
+            command = ['vtysh']
+            for part in (*cmd_prefix, clause):
+                command.extend(['-c', part])
+            if not self.__run_command('ROUTE_MAP', command):
+                syslog.syslog(syslog.LOG_ERR, 'failed running route-map prefix match command')
+                return
+        for value in changes.values():
+            value.status = CachedDataWithOp.STAT_SUCC
+
     def __delete_route_map(self, map_name, seq_no, data):
         if map_name in self.route_map and seq_no in self.route_map[map_name]:
             del(self.route_map[map_name][seq_no])
@@ -2869,14 +2922,11 @@ class BGPConfigDaemon:
                     _, af_ip_type = key.split('|')
                     tbl_key, _ = af_ip_type.lower().split('_')
                     tbl_key = {'admin_status': tbl_key}
-                elif table == 'ROUTE_MAP':
-                    tbl_key = {}
-                    for attr_name, table_name in {'match_prefix_set': 'PREFIX', 'match_next_hop_set': 'PREFIX'}.items():
-                        if attr_name in data:
-                            pfx_set_name = self.get_prefix_set_name(data[attr_name].data, table_name)
-                            if pfx_set_name in self.prefix_set_list:
-                                af_mode = self.prefix_set_list[pfx_set_name].af
-                                tbl_key[attr_name] = 'ipv4' if af_mode == socket.AF_INET else 'ipv6'
+                elif table == 'ROUTE_MAP' and 'match_next_hop_set' in data:
+                    pfx_set_name = self.get_prefix_set_name(data['match_next_hop_set'].data, 'PREFIX')
+                    if pfx_set_name in self.prefix_set_list:
+                        af_mode = self.prefix_set_list[pfx_set_name].af
+                        tbl_key = {'match_next_hop_set': 'ipv4' if af_mode == socket.AF_INET else 'ipv6'}
                 elif table == 'STATIC_ROUTE':
                     af_id, new_key = IpNextHopSet.get_af_norm_prefix(key)
                     if new_key is not None:
@@ -3336,6 +3386,10 @@ class BGPConfigDaemon:
                         continue
                     cmd_prefix = ['configure terminal',
                                   'route-map {} {} {}'.format(map_name, self.route_map[map_name][seq_no], seq_no)]
+                    operation = data.get('route_operation')
+                    self.__update_route_map_prefix_matches(
+                        '{}|{}'.format(map_name, seq_no), data, cmd_prefix,
+                        operation is not None and operation.op != CachedDataWithOp.OP_NONE)
                     if not key_map.run_command(self, table, data, cmd_prefix):
                         syslog.syslog(syslog.LOG_ERR, 'failed running route-map config command')
                         continue

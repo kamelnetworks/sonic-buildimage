@@ -566,30 +566,54 @@ def test_route_map_template_match_ipv6_prefix_set():
     assert ' match ipv6 address prefix-list PL_V6' in result
 
 
+def test_route_map_template_dedicated_ipv6_prefix_set_takes_precedence():
+    pfx_sets = {'LEGACY': {'mode': 'IPv6'}, 'DEDICATED': {'mode': 'IPv6'}}
+    result = _render_route_map(PREFIX_SET=pfx_sets,
+                               ROUTE_MAP={('RM_IN', '10'): {'route_operation': 'permit',
+                                                            'match_prefix_set': 'LEGACY',
+                                                            'match_ipv6_prefix_set': 'DEDICATED'}})
+    assert ' match ipv6 address prefix-list DEDICATED' in result
+    assert ' match ipv6 address prefix-list LEGACY' not in result
+
+
 @patch.dict('sys.modules', **mockmapping)
 @patch('frrcfgd.frrcfgd.g_run_command')
 def test_route_map_match_ipv6_prefix_set_runtime(run_cmd):
-    """#178: a live ROUTE_MAP update with match_ipv6_prefix_set must program
-    'match ipv6 address prefix-list', and its delete must remove it."""
-    from frrcfgd.frrcfgd import BGPConfigDaemon, CachedDataWithOp
+    import socket
+    from types import SimpleNamespace
+    from frrcfgd.frrcfgd import BGPConfigDaemon, ExtConfigDBConnector
+
     run_cmd.return_value = True
     daemon = BGPConfigDaemon()
     daemon.route_map = {'RM_IN': {'10': 'permit'}}
+    cache_key = ExtConfigDBConnector.get_table_key('ROUTE_MAP', 'RM_IN|10')
+    daemon.table_data_cache[cache_key] = {'route_operation': 'permit'}
+    daemon.prefix_set_list = {
+        'LEGACY': SimpleNamespace(af=socket.AF_INET6),
+        'IPV4': SimpleNamespace(af=socket.AF_INET),
+    }
 
-    def last_cmds():
-        cmds = []
-        for call in run_cmd.call_args_list:
-            assert call[0][0] == 'ROUTE_MAP'
-            cmds.append(call[0][1])
-        return cmds
-
-    for op, prefix in ((CachedDataWithOp.OP_ADD, ''), (CachedDataWithOp.OP_DELETE, 'no ')):
+    def update(fields, *clauses):
         run_cmd.reset_mock()
-        daemon.bgp_message.put(('RM_IN|10', False, 'ROUTE_MAP',
-                                {'match_ipv6_prefix_set': CachedDataWithOp('PL_V6', op)}))
-        daemon._BGPConfigDaemon__update_bgp([])
-        assert last_cmds() == [['vtysh', '-c', 'configure terminal', '-c', 'route-map RM_IN permit 10',
-                                '-c', '{}match ipv6 address prefix-list PL_V6'.format(prefix)]]
+        daemon.bgp_table_handler_common('ROUTE_MAP', 'RM_IN|10',
+                                        {'route_operation': 'permit', **fields})
+        assert [call.args[1] for call in run_cmd.call_args_list] == [
+            ['vtysh', '-c', 'configure terminal', '-c', 'route-map RM_IN permit 10', '-c', clause]
+            for clause in clauses
+        ]
+
+    legacy = {'match_prefix_set': 'LEGACY'}
+    dedicated = {'match_ipv6_prefix_set': 'PL_V6'}
+    ipv4 = {'match_prefix_set': 'IPV4'}
+    update(dedicated, 'match ipv6 address prefix-list PL_V6')
+    update({**legacy, **dedicated})
+    update(dedicated)
+    update({**legacy, **dedicated})
+    update(legacy, 'match ipv6 address prefix-list LEGACY')
+    update({**legacy, **dedicated}, 'match ipv6 address prefix-list PL_V6')
+    update({**ipv4, **dedicated}, 'match ip address prefix-list IPV4')
+    update(ipv4, 'no match ipv6 address prefix-list PL_V6')
+    update({}, 'no match ip address prefix-list IPV4')
 
 
 def test_route_map_template_ext_community_soo():
@@ -610,9 +634,11 @@ def test_route_map_template_ext_community_soo():
 
 def test_route_map_template_set_tag():
     """#181: ROUTE_MAP.set_tag must render 'set tag'."""
-    result = _render_route_map(ROUTE_MAP={('RM_IN', '10'): {'route_operation': 'permit',
-                                                            'set_tag': '42'}})
-    assert ' set tag 42\n' in result
+    for value, expected in (('42', '42'), ('0', 'untagged'), (0, 'untagged')):
+        result = _render_route_map(ROUTE_MAP={('RM_IN', '10'): {
+            'route_operation': 'permit', 'set_tag': value,
+        }})
+        assert ' set tag {}\n'.format(expected) in result
 
 
 @patch.dict('sys.modules', **mockmapping)
@@ -625,11 +651,12 @@ def test_route_map_set_tag_runtime(run_cmd):
     daemon = BGPConfigDaemon()
     daemon.route_map = {'RM_IN': {'10': 'permit'}}
 
-    for op, prefix in ((CachedDataWithOp.OP_ADD, ''), (CachedDataWithOp.OP_DELETE, 'no ')):
-        run_cmd.reset_mock()
-        daemon.bgp_message.put(('RM_IN|10', False, 'ROUTE_MAP',
-                                {'set_tag': CachedDataWithOp('42', op)}))
-        daemon._BGPConfigDaemon__update_bgp([])
-        assert [c[0][1] for c in run_cmd.call_args_list] == [
-            ['vtysh', '-c', 'configure terminal', '-c', 'route-map RM_IN permit 10',
-             '-c', '{}set tag 42'.format(prefix)]]
+    for value, expected in (('42', '42'), ('0', 'untagged'), (0, 'untagged')):
+        for op, prefix in ((CachedDataWithOp.OP_ADD, ''), (CachedDataWithOp.OP_DELETE, 'no ')):
+            run_cmd.reset_mock()
+            daemon.bgp_message.put(('RM_IN|10', False, 'ROUTE_MAP',
+                                    {'set_tag': CachedDataWithOp(value, op)}))
+            daemon._BGPConfigDaemon__update_bgp([])
+            assert [c.args[1] for c in run_cmd.call_args_list] == [
+                ['vtysh', '-c', 'configure terminal', '-c', 'route-map RM_IN permit 10',
+                 '-c', '{}set tag {}'.format(prefix, expected)]]

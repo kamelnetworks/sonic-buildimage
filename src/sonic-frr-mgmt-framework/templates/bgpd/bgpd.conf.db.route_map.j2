@@ -29,7 +29,7 @@ route-map {{rm_key[0]}} {{rm_val['route_operation']}} {{rm_key[1]}}
 {% if PREFIX_SET is defined and PREFIX_SET|length > 0 %}
 {% if 'match_prefix_set' in rm_val %}
 {% for pfx_key, pfx_val in PREFIX_SET.items() %}
-{% if rm_val['match_prefix_set'] == pfx_key %}
+{% if rm_val['match_prefix_set'] == pfx_key and (pfx_val['mode'] != 'IPv6' or 'match_ipv6_prefix_set' not in rm_val) %}
  match {{ip_str[pfx_val['mode']]}} address prefix-list {{rm_val['match_prefix_set']}}
 {% endif %}
 {% endfor %}
@@ -149,7 +149,7 @@ route-map {{rm_key[0]}} {{rm_val['route_operation']}} {{rm_key[1]}}
  set origin {{rm_val['set_origin']|lower}}
 {% endif %}
 {% if 'set_tag' in rm_val %}
- set tag {{rm_val['set_tag']}}
+ set tag {{'untagged' if rm_val['set_tag'] in [0, '0'] else rm_val['set_tag']}}
 {% endif %}
 {% endif %}
 {% endfor %}
