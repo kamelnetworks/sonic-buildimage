@@ -13,6 +13,7 @@ try:
     import time
     import struct
     import mmap
+    from sonic_platform_base.sonic_xcvr.api.public.sff8636 import Sff8636Api
     from sonic_platform_base.sonic_xcvr.sfp_optoe_base import SfpOptoeBase
     from sonic_platform_base.sonic_xcvr.eeprom_rw import ModuleEepromLowerMemoryInfo
 
@@ -153,6 +154,13 @@ class Sfp(SfpOptoeBase):
         """
         lpmode_state = False
         if (self.port_type == 'QSFP'):
+
+            # SFF-8636 power override makes the EEPROM setting take precedence over LPMode.
+            api = self.get_xcvr_api()
+            if isinstance(api, Sff8636Api) and api.get_power_override():
+                power_set = api.get_power_set()
+                if power_set is not None:
+                    return bool(power_set)
 
             # Port offset starts with 0x4000
             port_offset = 16384 + ((self.index-1) * 16)

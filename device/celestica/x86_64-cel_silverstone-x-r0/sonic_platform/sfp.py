@@ -12,6 +12,7 @@ try:
     import os
     import time
     import subprocess
+    from sonic_platform_base.sonic_xcvr.api.public.sff8636 import Sff8636Api
     from sonic_platform_base.sonic_xcvr.sfp_optoe_base import SfpOptoeBase
     from sonic_platform_base.sonic_xcvr.eeprom_rw import ModuleEepromLowerMemoryInfo
 except ImportError as e:
@@ -146,6 +147,13 @@ class Sfp(SfpOptoeBase):
         if self.port_type != 'QSFP':
             # SFP+ cages have no LPMode signal (and no QSFPxx sysfs node).
             return False
+
+        # SFF-8636 power override makes the EEPROM setting take precedence over LPMode.
+        api = self.get_xcvr_api()
+        if isinstance(api, Sff8636Api) and api.get_power_override():
+            power_set = api.get_power_set()
+            if power_set is not None:
+                return bool(power_set)
 
         try:
             port_lpmode_path = self.LP_PATH.format(self.index + 1)

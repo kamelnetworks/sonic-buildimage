@@ -163,6 +163,8 @@ def load_platform(fs):
         'sonic_platform_base': stub_module('sonic_platform_base'),
         'sonic_platform_base.chassis_base': stub_module('sonic_platform_base.chassis_base', ChassisBase=ChassisBase),
         'sonic_platform_base.sonic_xcvr': stub_module('sonic_platform_base.sonic_xcvr'),
+        'sonic_platform_base.sonic_xcvr.api.public.sff8636': stub_module(
+            'sonic_platform_base.sonic_xcvr.api.public.sff8636', Sff8636Api=type('Sff8636Api', (), {})),
         'sonic_platform_base.sonic_xcvr.sfp_optoe_base': stub_module(
             'sonic_platform_base.sonic_xcvr.sfp_optoe_base', SfpOptoeBase=SfpOptoeBase),
         'sonic_platform_base.sonic_xcvr.eeprom_rw': stub_module(

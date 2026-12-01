@@ -166,7 +166,8 @@ class SffMgrPlatformTest(unittest.TestCase):
         if task is None:
             chassis = MagicMock()
             chassis.get_sfp = MagicMock(return_value=sfp)
-            task = SffManagerTask([''], threading.Event(), chassis, MagicMock())
+            with patch('xcvrd.sff_mgr.XcvrTableHelper'):
+                task = SffManagerTask([''], threading.Event(), chassis, MagicMock())
         for event in events:
             task.on_port_update_event(event)
         observer = MagicMock()
@@ -238,6 +239,7 @@ class SffMgrPlatformTest(unittest.TestCase):
     def check_sff_mgr_flow(self, sfp, pport, read_pin, pin_value):
         self.assertIsInstance(sfp.get_xcvr_api(), Sff8636Api)
         self.assertEqual(sfp.get_xcvr_api().get_power_class(), 5)
+        self.assertTrue(sfp.get_lpmode())
         # Insertion with the port admin up and host_tx_ready true: high power
         # class enabled, power override takes the module out of low power
         # mode, TX enabled on all four lanes.
@@ -246,11 +248,10 @@ class SffMgrPlatformTest(unittest.TestCase):
         eeprom = self.eeprom()
         self.assertEqual(eeprom[93] & 0x0F, POWER_OVERRIDE | HIGH_POWER_CLASS_5_TO_7)
         self.assertEqual(eeprom[86], 0x00)
-        # sff_mgr drives the module through EEPROM byte 93; the platform's
-        # LPMode pin is left where it was, so the platform get_lpmode() (what
-        # `show interfaces transceiver lpmode` prints) still reports the pin.
+        # sff_mgr selects high power through EEPROM without changing the pin.
         self.assertEqual(read_pin(), pin_value)
         self.assertFalse(sfp.get_xcvr_api().get_lpmode())
+        self.assertFalse(sfp.get_lpmode())
         # host_tx_ready going false disables TX and leaves power alone.
         self.run_sff_mgr(sfp, pport, [self.port_event(pport, host_tx_ready='false')], task)
         eeprom = self.eeprom()
