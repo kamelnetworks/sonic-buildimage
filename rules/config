@@ -196,6 +196,10 @@ INCLUDE_SYSTEM_EVENTD = y
 # INCLUDE_SYSTEM_TELEMETRY - build docker-sonic-telemetry for system telemetry support
 INCLUDE_SYSTEM_TELEMETRY = n
 
+# INCLUDE_SYSMGR - build docker-sysmgr, which runs rebootbackend and so serves
+# the gNOI System.Reboot/RebootStatus/CancelReboot RPCs
+INCLUDE_SYSMGR ?= y
+
 # INCLUDE_SYSTEM_OTEL - build docker-sonic-otel for High Frequency Telemetry (HFT) support
 INCLUDE_SYSTEM_OTEL = y
 

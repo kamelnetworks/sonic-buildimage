@@ -12,7 +12,18 @@
 # is enabled. Nothing here disables gNMI (docker-sonic-gnmi), sFlow
 # (docker-sflow), LLDP, teamd/LACP, BGP/FRR, swss, syncd, database, pmon or the
 # platform containers.
+#
+# What the profile does not support: the gNOI system RPCs System.Reboot,
+# System.CancelReboot (both mutating) and System.RebootStatus (read-only). gnmi
+# still accepts all three, but nothing answers: the subscriber behind those
+# channels is rebootbackend in docker-sysmgr, which this profile does not install
+# (INCLUDE_SYSMGR = n). Other gNMI Get/Subscribe reads are unaffected. The gearbox
+# images (gbsyncd) are dropped for every platform, so the profile is not
+# suitable for gearbox platforms.
 ifeq ($(ENABLE_LOW_MEMORY_PROFILE),y)
+
+# sysmgr/rebootbackend: the gNOI system RPCs above go unanswered without it.
+INCLUDE_SYSMGR = n
 
 # SNMP agent and its MIB processing: not used by the default workflows.
 INCLUDE_SNMP = n

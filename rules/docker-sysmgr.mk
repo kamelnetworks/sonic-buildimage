@@ -17,15 +17,18 @@ $(DOCKER_SYSMGR)_LOAD_DOCKERS += $($(DOCKER_CONFIG_ENGINE_TRIXIE)_LOAD_DOCKERS)
 $(DOCKER_SYSMGR)_VERSION = 1.0.0
 $(DOCKER_SYSMGR)_PACKAGE_NAME = sysmgr
 
-# sysmgr supervises system-level config changes for the management containers;
-# the low-memory profile (rules/low-memory-profile.mk) does not install it.
-ifneq ($(ENABLE_LOW_MEMORY_PROFILE),y)
+# sysmgr runs rebootbackend, the subscriber that answers the gNOI
+# System.Reboot, RebootStatus and CancelReboot RPCs that docker-sonic-gnmi
+# publishes. Dropping it (INCLUDE_SYSMGR=n) leaves those RPCs unanswered.
 SONIC_DOCKER_IMAGES += $(DOCKER_SYSMGR)
+ifeq ($(INCLUDE_SYSMGR), y)
 SONIC_INSTALL_DOCKER_IMAGES += $(DOCKER_SYSMGR)
 endif
 
 SONIC_DOCKER_DBG_IMAGES += $(DOCKER_SYSMGR_DBG)
+ifeq ($(INCLUDE_SYSMGR), y)
 SONIC_INSTALL_DOCKER_DBG_IMAGES += $(DOCKER_SYSMGR_DBG)
+endif
 
 $(DOCKER_SYSMGR)_CONTAINER_NAME = sysmgr
 $(DOCKER_SYSMGR)_RUN_OPT += -v /var/run/dbus:/var/run/dbus:rw  
@@ -34,7 +37,5 @@ $(DOCKER_SYSMGR)_GIT_REPOSITORIES += "sonic-swss"
 $(DOCKER_SYSMGR)_GIT_REPOSITORIES += "sonic-swss-common"
 
 
-ifneq ($(ENABLE_LOW_MEMORY_PROFILE),y)
 SONIC_TRIXIE_DOCKERS += $(DOCKER_SYSMGR)
-endif
 SONIC_TRIXIE_DBG_DOCKERS += $(DOCKER_SYSMGR_DBG)
