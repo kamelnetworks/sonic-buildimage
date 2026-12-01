@@ -69,11 +69,13 @@ sonic-cfggen() {
 }
 
 # db_migrator.py -o migrate as far as these tests are concerned: drop
-# valid_speeds from PORT (sonic-utilities patch 0004) and set the schema
+# valid_speeds from PORT (sonic-utilities patch 0004), clamp a VLAN mtu above
+# the Bridge's 9100 (sonic-utilities patch 0006, #174), and set the schema
 # version.
 fake_db_migrator() {
     echo "db_migrator.py -o migrate" >> "$CONFIG_CALL_LOG"
     jq 'if .PORT then .PORT |= map_values(del(.valid_speeds)) else . end
+        | if .VLAN then .VLAN |= with_entries(.value |= (if has("mtu") and (((.mtu | tonumber?) // 0) > 9100) then .mtu = "9100" else . end)) else . end
         | .VERSIONS.DATABASE.VERSION = "version_202605_01"' \
         "$FAKE_CONFIG_DB" > "${FAKE_CONFIG_DB}.new"
     mv "${FAKE_CONFIG_DB}.new" "$FAKE_CONFIG_DB"
@@ -83,12 +85,12 @@ fake_db_migrator() {
 # "config reload" fail the way it does when config_db.json fails YANG
 # validation, unless -f is given and no file name is given (the only form
 # in which -f skips the validation). CONFIG_RELOAD_VALID=file fails it only
-# when the file has a PORT valid_speeds field (#136); there a successful
-# reload loads the file into the fake CONFIG_DB and then runs db_migrator on
-# it, as the real command does (migrate_db_to_lastest at the end of reload()
-# in sonic-utilities config/main.py), and "config save" writes the fake
-# CONFIG_DB back to CONFIG_DB_JSON. CONFIG_RELOAD_VALID=never fails every
-# reload, -f or not.
+# when the file has a PORT valid_speeds field (#136) or a VLAN mtu above
+# 9100 (#174); there a successful reload loads the file into the fake
+# CONFIG_DB and then runs db_migrator on it, as the real command does
+# (migrate_db_to_lastest at the end of reload() in sonic-utilities
+# config/main.py), and "config save" writes the fake CONFIG_DB back to
+# CONFIG_DB_JSON. CONFIG_RELOAD_VALID=never fails every reload, -f or not.
 config() {
     printf '%s\n' "$*" >> "$CONFIG_CALL_LOG"
     if [[ "$1" == "save" ]]; then
@@ -112,12 +114,14 @@ config() {
     done
     if [[ "${CONFIG_RELOAD_VALID}" == "file" ]]; then
         if [[ $force == 1 && -z "$filename" ]] || \
-           ! jq -e '[.PORT[]? | has("valid_speeds")] | any' "${filename:-$CONFIG_DB_JSON}" > /dev/null; then
+           ! jq -e '([.PORT[]? | has("valid_speeds")] | any) or
+                    ([.VLAN[]? | select((((.mtu // "0") | tonumber?) // 0) > 9100)] | length > 0)' \
+               "${filename:-$CONFIG_DB_JSON}" > /dev/null; then
             cp "${filename:-$CONFIG_DB_JSON}" "$FAKE_CONFIG_DB"
             fake_db_migrator
             return 0
         fi
-        echo "All Keys are not parsed in PORT ... 'valid_speeds' ... fails YANG validation!"
+        echo "Legacy PORT valid_speeds or VLAN mtu above 9100 fails YANG validation!"
         echo "Aborted!"
         return 1
     fi
@@ -257,6 +261,34 @@ assert_eq "valid_speeds upgrade: later config reload" 0 "$RC"
 assert_eq "valid_speeds upgrade: pending flag cleared" missing \
     "$([ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] && echo present || echo missing)"
 
+# #174 with the #96 fallback: the old file has a VLAN mtu of 9216, the
+# largest value sonic-vlan.yang used to allow, so it is loaded with -f.
+# "config reload" itself already migrates CONFIG_DB, so by the time
+# config-setup runs do_db_migration there is nothing left to clamp; the save
+# must still happen because CONFIG_DB no longer matches the file. Then the
+# next "config reload" by hand passes without any manual step, and the rest
+# of the VLAN entry and the in-range VLAN are kept.
+CONFIG_RELOAD_VALID=file
+echo '{
+    "VLAN": {
+        "Vlan100": {"vlanid": "100", "mtu": "9216"},
+        "Vlan200": {"vlanid": "200", "mtu": "9000"}
+    },
+    "VERSIONS": {"DATABASE": {"VERSION": "version_202605_01"}}
+}' > "$CONFIG_DB_JSON"
+run_config_migration_with_pending_flag
+assert_eq "vlan mtu upgrade: exit status" 0 "$RC"
+assert_eq "vlan mtu upgrade: calls" \
+    $'reload -y -n\nreload -y -n -f\ndb_migrator.py -o migrate\ndb_migrator.py -o migrate' \
+    "$(cat "$CONFIG_CALL_LOG")"
+assert_eq "vlan mtu upgrade: mtu in saved file" '"9100"' "$(jq '.VLAN.Vlan100.mtu' "$CONFIG_DB_JSON")"
+assert_eq "vlan mtu upgrade: in-range mtu kept" '"9000"' "$(jq '.VLAN.Vlan200.mtu' "$CONFIG_DB_JSON")"
+assert_eq "vlan mtu upgrade: other fields kept" '"100"' "$(jq '.VLAN.Vlan100.vlanid' "$CONFIG_DB_JSON")"
+set +e; config reload -y > /dev/null; RC=$?; set -e
+assert_eq "vlan mtu upgrade: later config reload" 0 "$RC"
+assert_eq "vlan mtu upgrade: pending flags cleared" "missing missing" \
+    "$([ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] && echo present || echo missing) $([ -e "$PENDING_CONFIG_SAVE_FLAG" ] && echo present || echo missing)"
+
 # A config the migrator doesn't change is not saved, so the upgrade leaves
 # the operator's file as it was, even if its key order and formatting differ
 # from what "config save" would write.
@@ -269,6 +301,43 @@ assert_eq "clean upgrade: exit status" 0 "$RC"
 assert_eq "clean upgrade: calls" $'reload -y -n\ndb_migrator.py -o migrate\ndb_migrator.py -o migrate' \
     "$(cat "$CONFIG_CALL_LOG")"
 assert_eq "clean upgrade: file unchanged" "" "$(cmp "$CONFIG_DB_JSON" "${FAKE_DIR}/clean.json" 2>&1)"
+
+# A VLAN config the migrator doesn't change is not saved. A VLAN mtu of
+# exactly 9100 is valid, and key order/formatting differences alone are not a
+# reason to rewrite the operator's file.
+echo '{"VERSIONS": {"DATABASE": {"VERSION": "version_202605_01"}},
+"VLAN": {"Vlan200": {"mtu": "9000", "vlanid": "200"},
+"Vlan100": {"vlanid": "100", "mtu": "9100"}}}' > "$CONFIG_DB_JSON"
+cp "$CONFIG_DB_JSON" "${FAKE_DIR}/vlan-clean.json"
+run_config_migration
+assert_eq "vlan clean upgrade: exit status" 0 "$RC"
+assert_eq "vlan clean upgrade: calls" $'reload -y -n\ndb_migrator.py -o migrate\ndb_migrator.py -o migrate' \
+    "$(cat "$CONFIG_CALL_LOG")"
+assert_eq "vlan clean upgrade: file unchanged" "" \
+    "$(cmp "$CONFIG_DB_JSON" "${FAKE_DIR}/vlan-clean.json" 2>&1)"
+
+# A VLAN migration that changes the config is saved even without a legacy
+# mtu to clamp (here: the schema version).
+echo '{"VLAN": {"Vlan100": {"vlanid": "100", "mtu": "9100"}},
+"VERSIONS": {"DATABASE": {"VERSION": "version_202505_01"}}}' > "$CONFIG_DB_JSON"
+run_config_migration
+assert_eq "vlan version upgrade: calls" $'reload -y -n\ndb_migrator.py -o migrate\ndb_migrator.py -o migrate' \
+    "$(cat "$CONFIG_CALL_LOG")"
+assert_eq "vlan version upgrade: saved version" '"version_202605_01"' \
+    "$(jq '.VERSIONS.DATABASE.VERSION' "$CONFIG_DB_JSON")"
+
+# If the old file can't be loaded at all, the VLAN migration must not save
+# CONFIG_DB over the operator's file.
+CONFIG_RELOAD_VALID=never
+echo '{"VLAN": {"Vlan100": {"vlanid": "100", "mtu": "9216"}}}' > "$CONFIG_DB_JSON"
+cp "$CONFIG_DB_JSON" "${FAKE_DIR}/vlan-unloadable.json"
+echo '{}' > "$FAKE_CONFIG_DB"
+run_config_migration
+assert_eq "vlan failed load: calls" $'reload -y -n\nreload -y -n -f\ndb_migrator.py -o migrate' \
+    "$(cat "$CONFIG_CALL_LOG")"
+assert_eq "vlan failed load: file unchanged" "" \
+    "$(cmp "$CONFIG_DB_JSON" "${FAKE_DIR}/vlan-unloadable.json" 2>&1)"
+CONFIG_RELOAD_VALID=file
 
 # A migration that changes the config (here: the schema version) is saved
 # even without valid_speeds.
@@ -461,11 +530,26 @@ assert_eq "multi-asic, all equal: matches" 0 "$RC"
 echo '{"PORT": {"Ethernet0": {"speed": "100000", "valid_speeds": "100000"}}}' > "${FAKE_DIR}/config_db1.json"
 set +e; config_db_matches_files; RC=$?; set -e
 assert_eq "multi-asic, asic1 differs: matches" 1 "$RC"
+# The same comparison catches a legacy VLAN mtu in one ASIC namespace.
+echo '{"VLAN": {"Vlan100": {"vlanid": "100", "mtu": "9100"}}}' > "$CONFIG_DB_JSON"
+echo '{"VLAN": {"Vlan100": {"vlanid": "100", "mtu": "9100"}}}' > "$FAKE_CONFIG_DB"
+for ns in 0 1; do
+    echo '{"VLAN": {"Vlan100": {"vlanid": "100", "mtu": "9100"}}}' > "${FAKE_DIR}/config_db${ns}.json"
+    cp "${FAKE_DIR}/config_db${ns}.json" "${FAKE_DIR}/configdb_asic${ns}.json"
+done
+set +e; config_db_matches_files; RC=$?; set -e
+assert_eq "multi-asic vlan, all equal: matches" 0 "$RC"
+echo '{"VLAN": {"Vlan100": {"vlanid": "100", "mtu": "9216"}}}' > "${FAKE_DIR}/config_db1.json"
+set +e; config_db_matches_files; RC=$?; set -e
+assert_eq "multi-asic vlan, asic1 differs: matches" 1 "$RC"
 NUM_ASIC=1
 
 # Warm reboot into a new image: CONFIG_DB comes from the redis dump, not from
 # the file, so it is migrated but neither reloaded nor saved.
+rm -rf "$FAKE_OLD_CONFIG"
+rm -f "$PENDING_CONFIG_MIGRATION_FLAG" "$PENDING_CONFIG_SAVE_FLAG"
 WARM_BOOT=true
+echo '{"PORT": {"Ethernet0": {"valid_speeds": "100000"}}}' > "$CONFIG_DB_JSON"
 echo '{"PORT": {"Ethernet0": {"valid_speeds": "100000"}}}' > "$FAKE_CONFIG_DB"
 load_cold_booted_namespaces() {
     :
@@ -473,6 +557,41 @@ load_cold_booted_namespaces() {
 run_config_migration
 assert_eq "warm upgrade: exit status" 0 "$RC"
 assert_eq "warm upgrade: calls" "db_migrator.py -o migrate" "$(cat "$CONFIG_CALL_LOG")"
+assert_eq "warm upgrade: no save pending" missing \
+    "$([ -e "$PENDING_CONFIG_SAVE_FLAG" ] && echo present || echo missing)"
 WARM_BOOT=false
+
+# Warm upgrade with a legacy VLAN mtu of 9216 in the saved file. CONFIG_DB is
+# migrated but not saved (it came from the redis dump), so keep the save
+# retry: the next cold boot migrates the file with the shared save path. Until
+# then a reload of that file is explicitly not expected; a cold boot is needed.
+rm -rf "$FAKE_OLD_CONFIG"
+rm -f "$PENDING_CONFIG_MIGRATION_FLAG" "$PENDING_CONFIG_SAVE_FLAG"
+WARM_BOOT=true
+echo '{"VLAN": {"Vlan100": {"vlanid": "100", "mtu": "9216"}},
+"VERSIONS": {"DATABASE": {"VERSION": "version_202605_01"}}}' > "$CONFIG_DB_JSON"
+cp "$CONFIG_DB_JSON" "${FAKE_DIR}/warm-vlan.json"
+echo '{"VLAN": {"Vlan100": {"vlanid": "100", "mtu": "9216"}},
+"VERSIONS": {"DATABASE": {"VERSION": "version_202605_01"}}}' > "$FAKE_CONFIG_DB"
+run_config_migration_with_pending_flag
+assert_eq "warm vlan upgrade: exit status" 0 "$RC"
+assert_eq "warm vlan upgrade: calls" "db_migrator.py -o migrate" "$(cat "$CONFIG_CALL_LOG")"
+assert_eq "warm vlan upgrade: file unchanged until cold boot" "" \
+    "$(cmp "$CONFIG_DB_JSON" "${FAKE_DIR}/warm-vlan.json" 2>&1)"
+assert_eq "warm vlan upgrade: save retry kept" present \
+    "$([ -e "$PENDING_CONFIG_SAVE_FLAG" ] && echo present || echo missing)"
+assert_eq "warm vlan upgrade: migration flag cleared" missing \
+    "$([ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] && echo present || echo missing)"
+WARM_BOOT=false
+
+# The next cold boot retries the save from the current file, clamps the VLAN
+# mtu, and clears both pending flags.
+CONFIG_RELOAD_VALID=file
+run_config_migration
+assert_eq "warm vlan upgrade: cold retry exit status" 0 "$RC"
+assert_eq "warm vlan upgrade: mtu after cold retry" '"9100"' \
+    "$(jq '.VLAN.Vlan100.mtu' "$CONFIG_DB_JSON")"
+assert_eq "warm vlan upgrade: pending flags after cold retry" "missing missing" \
+    "$([ -e "$PENDING_CONFIG_MIGRATION_FLAG" ] && echo present || echo missing) $([ -e "$PENDING_CONFIG_SAVE_FLAG" ] && echo present || echo missing)"
 
 echo "PASS: config-setup tests"
