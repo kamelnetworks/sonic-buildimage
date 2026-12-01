@@ -419,6 +419,12 @@ PIP_HTTP_TIMEOUT ?= 60
 # BUILD_REDUCE_IMAGE_SIZE - reduce the image size as much as possbible
 BUILD_REDUCE_IMAGE_SIZE = n
 
+# ENABLE_LOW_MEMORY_PROFILE - build the opt-in low-memory image profile for
+# memory-constrained virtual test deployments. Drops the containers and host
+# services that the default L2/L3, LLDP, LACP, BGP, gNMI and sFlow workflows do
+# not use; see rules/low-memory-profile.mk. The default image is unchanged.
+ENABLE_LOW_MEMORY_PROFILE ?= n
+
 # SONIC_PTF_ENV_PY_VER - SONiC PTF test Python version. Set to 'mixed' to build the
 # image with both Python 2 and 3. Set to 'py3' to build a Python 3 only image
 SONIC_PTF_ENV_PY_VER = py3
