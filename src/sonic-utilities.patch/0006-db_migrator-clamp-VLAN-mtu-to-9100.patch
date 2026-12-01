@@ -11,10 +11,10 @@ Clamp such values in common_migration_ops, which runs on every migration,
 so no fork-only database version is introduced.
 ---
 diff --git a/scripts/db_migrator.py b/scripts/db_migrator.py
-index 4c376a1b..99ab8a47 100755
+index 83f6312..3217165 100755
 --- a/scripts/db_migrator.py
 +++ b/scripts/db_migrator.py
-@@ -902,6 +902,26 @@ class DBMigrator():
+@@ -920,6 +920,26 @@ class DBMigrator():
              if keys:
                  self.configDB.delete(self.configDB.CONFIG_DB, authorization_key)
  
@@ -41,15 +41,17 @@ index 4c376a1b..99ab8a47 100755
      def migrate_dhcp_servers_to_dhcpv4_relay(self):
          try:
              vlan_table = self.configDB.get_table("VLAN")
-@@ -1489,4 +1510,5 @@ class DBMigrator():
+@@ -1507,6 +1527,7 @@ class DBMigrator():
          # update FRR config mode based on minigraph parser on target image
          self.migrate_routing_config_mode()
  
 +        self.migrate_vlan_mtu()
          self.migrate_tacplus()
+         self.migrate_aaa()
+         self.migrate_port_valid_speeds()
 diff --git a/tests/db_migrator_input/config_db/vlan_mtu_expected.json b/tests/db_migrator_input/config_db/vlan_mtu_expected.json
 new file mode 100644
-index 00000000..1cef952c
+index 0000000..1cef952
 --- /dev/null
 +++ b/tests/db_migrator_input/config_db/vlan_mtu_expected.json
 @@ -0,0 +1,16 @@
@@ -71,7 +73,7 @@ index 00000000..1cef952c
 +}
 diff --git a/tests/db_migrator_input/config_db/vlan_mtu_input.json b/tests/db_migrator_input/config_db/vlan_mtu_input.json
 new file mode 100644
-index 00000000..bb882b9b
+index 0000000..bb882b9
 --- /dev/null
 +++ b/tests/db_migrator_input/config_db/vlan_mtu_input.json
 @@ -0,0 +1,16 @@
@@ -92,11 +94,10 @@ index 00000000..bb882b9b
 +    }
 +}
 diff --git a/tests/db_migrator_test.py b/tests/db_migrator_test.py
-index c6c85cd4..bdf42db1 100644
+index 81c1983..a39e12a 100644
 --- a/tests/db_migrator_test.py
 +++ b/tests/db_migrator_test.py
-@@ -1116,5 +1116,37 @@ class TestIPinIPTunnelEcnModeMigrator(object):
-         relay_entry = dbmgtr.configDB.get_entry("DHCPV4_RELAY", vlan_name)
+@@ -1117,6 +1117,38 @@ class TestDhcpv4RelayMigrator(object):
          assert relay_entry.get("dhcpv4_servers") == [dhcp_server]
  
  
@@ -133,3 +134,5 @@ index c6c85cd4..bdf42db1 100644
 +
 +
  class TestIPinIPTunnelEcnModeMigrator(object):
+ 
+ 
