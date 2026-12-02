@@ -35,6 +35,9 @@ SUBMODULES=(
     # to this submodule's debian/ files; nothing imports it.
     platform/broadcom/saibcm-modules
     src/sonic-utilities
+    # tests/test_sonic_gnmi_patch_series.py applies src/sonic-gnmi.patch to
+    # the pinned submodule; nothing imports it.
+    src/sonic-gnmi
 )
 PYPATH=(
     src/sonic-platform-common
