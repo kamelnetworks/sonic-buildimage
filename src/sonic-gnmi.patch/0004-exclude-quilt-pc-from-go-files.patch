@@ -1,0 +1,25 @@
+Subject: [PATCH] Makefile: exclude quilt .pc backups from GO_FILES
+
+slave.mk applies src/sonic-gnmi.patch/series with `quilt push -a`, which
+leaves .pc/<patch>/... backup files in the source tree during the build.
+For files created by a patch, quilt creates an empty backup file, so
+GO_FILES picks up empty .go files under ./.pc/ and .formatcheck fails
+with "expected 'package', found 'EOF'".
+
+Exclude ./.pc/* from the GO_FILES find expression.
+
+Refs: kamelnetworks/sonic-buildimage#231
+
+diff --git a/Makefile b/Makefile
+index b138d3e..666a2b2 100644
+--- a/Makefile
++++ b/Makefile
+@@ -24,7 +24,7 @@ SUDO_GO := sudo -H env -i HOME=/root USER=root LOGNAME=root \
+ FORMAT_CHECK = $(BUILD_DIR)/.formatcheck
+ FORMAT_LOG = $(BUILD_DIR)/go_format.log
+ # Find all .go files excluding vendor, build, and patches files
+-GO_FILES := $(shell find . -type f -name '*.go' ! -path './vendor/*' ! -path './build/*' ! -path './patches/*' ! -path './proto/*' ! -path './swsscommon/*')
++GO_FILES := $(shell find . -type f -name '*.go' ! -path './vendor/*' ! -path './build/*' ! -path './patches/*' ! -path './proto/*' ! -path './swsscommon/*' ! -path './.pc/*')
+ export CVL_SCHEMA_PATH := $(MGMT_COMMON_DIR)/build/cvl/schema
+ 
+ API_YANGS=$(shell find $(MGMT_COMMON_DIR)/build/yang -name '*.yang' -not -path '*/sonic/*' -not -path '*/annotations/*')
