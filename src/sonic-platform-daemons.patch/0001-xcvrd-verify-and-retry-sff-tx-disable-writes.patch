@@ -1,80 +1,75 @@
-From 1ae854b04aa401c31648e121573d8823cd54a0ac Mon Sep 17 00:00:00 2001
+From c5f43f45b8f0c8daf8df0dbbe2804697ea419f79 Mon Sep 17 00:00:00 2001
 From: Antigravity <noreply@google.com>
-Date: Thu, 3 Dec 2026 22:11:05 +0000
-Subject: [PATCH] xcvrd: verify and retry SFF TX-disable writes and serialize
- per-port I/O
+Date: Thu, 3 Dec 2026 23:56:34 +0000
+Subject: [PATCH] xcvrd: verify and retry SFF TX-disable/LPMode writes and
+ serialize per-port I/O
 
 Some SFF-8636 optical modules (e.g. Luxshare 100G AOC) exhibit three
 related failure modes during DPB and xcvrd restart:
-- Byte-86 writes apply 1-3 ms asynchronously and are silently dropped
-  (while I2C returns OK) if another module access lands in that window
-  (e.g. optoe byte-127 page-select for a Page-3 DOM threshold read from
-  SfpStateUpdateTask, or a back-to-back byte-93 lpmode write). Multiple
-  lanes can be lost in one 1x->4x DPB cycle (e.g. b86=0x08 or 0x03).
+- Byte-86 (TX disable) and byte-93 (power control / LPMode) writes apply
+  asynchronously and can be silently dropped (while I2C returns OK) if
+  another module access lands in that window. Multiple lanes can be lost
+  in one 1x->4x DPB cycle (e.g. b86=0x08 or 0x03).
 - Byte-86 reads return 0xff (reserved bits 4-7 set) transiently, for
-  ~0.5 s right after a parent 1x TX disable, or for 50+ s under stress
-  (and the module may temporarily lose its identifier until sfp.reset()).
+  ~0.5 s right after a parent 1x TX disable, or for 50+ s under stress.
   Sff8636Api.get_tx_disable() / xcvr_eeprom.read(TX_DISABLE_FIELD) mask
-  away bits 4-7 (turning 0xff into 0x0f / [True]*4), and
-  Sff8636Api.tx_disable_channel() performs a read-modify-write from that
-  read, writing garbage-derived values.
+  away bits 4-7, and Sff8636Api.tx_disable_channel() performs a RMW from
+  that read, writing garbage-derived values.
 - During a bad-read window, capability checks (is_copper(),
-  get_tx_disable_support()) can return None (causing "not api.get_tx_disable_support()"
-  to permanently disable sff_mgr for the port) or raise TypeError
-  ("'NoneType' object is not subscriptable" from optoe_eeprom_rw), which
-  previously crashed SffManagerTask and restarted xcvrd.
+  get_tx_disable_support()) and power-class checks (POWER_CLASS_FIELD)
+  can return None or raise TypeError from optoe_eeprom_rw, which
+  previously crashed SffManagerTask, permanently disabled sff_mgr for
+  the port, or silently skipped leaving low-power mode.
 
 1. Read raw 8-bit byte 86 directly via xcvr_eeprom.read_raw() on
    Sff8636Api/Sff8436Api (single lower-page read, preserving bits 4-7,
    avoiding upper-page offset-193 / byte-127 page selects).
 2. Treat any read with reserved bits set (bits 4-7 on SFF-8636, e.g.
    0xff / 0xf0) or a read error (None / short read / exception) as
-   INVALID: re-read with bounded delay (up to 20 reads spaced 50 ms
-   apart, ~0.95 s window to tolerate the ~0.5 s post-1x-TX-disable 0xff
-   period while keeping I2C reads light) and NEVER write from an invalid
-   read.
-3. Write the intended full byte-86 value (modifying only the active-lane
-   bits from the last valid read plus already-committed sibling bits)
-   directly via xcvr_eeprom.write(TX_DISABLE_FIELD, ...) on
-   Sff8636Api/Sff8436Api instead of a read-modify-write from a
-   possibly-invalid read.
-4. After settling (10 ms), verify the whole TX-disable byte with a valid
-   read and only re-write (max 5 writes: 1 + 4 retries, 20 ms delay)
-   when a valid read shows wrong bits.
-5. Handle None and transient read exceptions (TypeError/OSError/etc.) in
-   get_xcvr_api(), is_copper(), get_tx_disable_support(),
-   enable_high_power_class(), and lpmode calls: treat them as "unknown,
+   INVALID: re-read with bounded delay (up to 20 reads x 50 ms, ~0.95 s
+   window) and NEVER write from an invalid read.
+3. Write the intended full byte-86 value directly via
+   xcvr_eeprom.write(TX_DISABLE_FIELD, ...) on Sff8636Api/Sff8436Api
+   instead of a RMW from a possibly-invalid read; settle 10 ms, verify
+   the whole byte (including sibling breakout lanes), require two
+   consecutive identical valid reads before skipping as "no change
+   needed", and retry up to 5 total writes only when a valid read shows
+   wrong bits.
+4. Track power_setup_pending per logical port so any port deferred on
+   its insertion/admin-up pass (or failing enable_high_power_class /
+   POWER_CLASS_FIELD read / set_lpmode(False) / byte-93 read-back
+   verification) runs full power setup before byte 86 on its deferred
+   retry pass. Read POWER_CLASS_FIELD directly on Sff8636Api/Sff8436Api
+   to distinguish a read failure (None -> defer) from Power Class 1.
+5. Handle None and transient read exceptions in get_xcvr_api(),
+   is_copper(), get_tx_disable_support(), and power setup as "unknown,
    retry later" (TX state unverified), never as "not supported" and
-   never letting them kill SffManagerTask.
-6. Never block sff_mgr's main loop on prolonged invalid reads: mark
-   failed ports in self.unverified_tx_ports ("TX state unverified") and
-   probe non-blockingly (single read, no sleep) every 2 s on later
-   task_worker() passes (even without new Redis events) so TX is enabled
-   as soon as valid reads resume; clean up on port/xcvr removal.
-7. Add per-physical-port RLock common.get_pport_lock(pport) around
-   transceiver I/O in SffManagerTask, post_port_sfp_info_to_db /
-   SfpStateUpdateTask, DBUtils / DOMDBUtils / StatusDBUtils / VDMDBUtils,
-   and DomInfoUpdateTask to serialize concurrent module accesses.
+   never crashing SffManagerTask. Skip unchanged non-due ports before
+   get_presence()/get_xcvr_api() and probe unverified ports
+   non-blockingly every 2 s.
+6. Add per-physical-port RLock common.get_pport_lock(pport) around
+   transceiver EEPROM I/O across SffManagerTask, SfpStateUpdateTask,
+   DBUtils/DOMDBUtils/StatusDBUtils/VDMDBUtils, and DomInfoUpdateTask.
 ---
- sonic-xcvrd/tests/test_sff_mgr_tx_disable.py  | 1284 +++++++++++++++++
+ sonic-xcvrd/tests/test_sff_mgr_tx_disable.py  | 1526 +++++++++++++++++
  sonic-xcvrd/tests/test_xcvrd.py               |    4 +
  sonic-xcvrd/xcvrd/dom/dom_mgr.py              |    6 +-
  sonic-xcvrd/xcvrd/dom/utilities/db/utils.py   |   13 +-
  .../dom/utilities/dom_sensor/db_utils.py      |    4 +-
  .../xcvrd/dom/utilities/status/db_utils.py    |    4 +-
  .../xcvrd/dom/utilities/vdm/db_utils.py       |    4 +-
- sonic-xcvrd/xcvrd/sff_mgr.py                  |  615 ++++++--
- sonic-xcvrd/xcvrd/xcvrd.py                    |   19 +-
+ sonic-xcvrd/xcvrd/sff_mgr.py                  |  842 ++++++++-
+ sonic-xcvrd/xcvrd/xcvrd.py                    |   21 +-
  sonic-xcvrd/xcvrd/xcvrd_utilities/common.py   |   20 +
- 10 files changed, 1865 insertions(+), 108 deletions(-)
+ 10 files changed, 2332 insertions(+), 112 deletions(-)
  create mode 100644 sonic-xcvrd/tests/test_sff_mgr_tx_disable.py
 
 diff --git a/sonic-xcvrd/tests/test_sff_mgr_tx_disable.py b/sonic-xcvrd/tests/test_sff_mgr_tx_disable.py
 new file mode 100644
-index 0000000..823ac12
+index 0000000..23fa933
 --- /dev/null
 +++ b/sonic-xcvrd/tests/test_sff_mgr_tx_disable.py
-@@ -0,0 +1,1284 @@
+@@ -0,0 +1,1526 @@
 +"""Unit tests for SFF byte-86 TX-disable read-back verification, retry, and
 +per-physical-port locking in xcvrd."""
 +
@@ -452,9 +447,15 @@ index 0000000..823ac12
 +
 +        # Exactly one direct full write of 0x00 to offset 86 (no RMW, no 0xf0 garbage).
 +        self.assertEqual(tx_writes, [(86, 1, b'\x00')])
-+        # Zero upper-page (>= 128) reads during the entire TX-disable phase.
-+        self.assertTrue(all(start == 86 and length == 1 for start, length, _ in tx_reads), tx_reads)
-+        self.assertEqual(len(tx_reads), 5)
++        # Power setup reads POWER_CLASS_FIELD (offset 129) once; the entire TX-disable
++        # phase issues only lower-page offset-86 reads (zero upper-page / byte-127 reads).
++        self.assertEqual(tx_reads[0], (129, 1, None))
++        byte86_phase_reads = tx_reads[1:]
++        self.assertTrue(
++            all(start == 86 and length == 1 for start, length, _ in byte86_phase_reads),
++            byte86_phase_reads,
++        )
++        self.assertEqual(len(byte86_phase_reads), 5)
 +        self.assertEqual(logger.log_warning.call_count, 3)
 +        logger.log_error.assert_not_called()
 +
@@ -920,6 +921,242 @@ index 0000000..823ac12
 +        self.assertEqual(api.byte86, 0x00)
 +        self.assertEqual(task.unverified_tx_ports, {})
 +        self.assertEqual(len(api.write_calls), 1)
++
++    def test_deferred_insertion_pass_runs_full_power_setup_and_tx_on_retry(self):
++        """Blocker 1 case 1: a port deferred on its insertion pass (e.g.
++        is_copper() returning None) must run the full power setup (high power
++        class + set_lpmode(False)) AND TX enable on the deferred retry pass."""
++        api = FakeSff8636Api(initial_byte86=0x0F)
++        api.is_copper = MagicMock(side_effect=[None, False])
++        api.get_power_class = MagicMock(return_value=5)
++        api.set_high_power_class = MagicMock(return_value=True)
++        api.set_lpmode = MagicMock(return_value=True)
++
++        sfp = MagicMock()
++        sfp.get_presence.return_value = True
++        sfp.get_xcvr_api.return_value = api
++        chassis = MagicMock()
++        chassis.get_sfp.return_value = sfp
++        logger = MagicMock()
++        observer = MagicMock()
++        observer.handle_port_update_event.side_effect = [True, False]
++
++        clock = [100.0]
++
++        def fake_monotonic():
++            val = clock[0]
++            clock[0] += 3.0
++            return val
++
++        with patch('xcvrd.sff_mgr.PortChangeObserver', return_value=observer), \
++             patch('xcvrd.sff_mgr.time.monotonic', side_effect=fake_monotonic), \
++             patch('xcvrd.sff_mgr.time.sleep'):
++            task = _make_task(chassis=chassis, logger=logger)
++            evt = PortChangeEvent(
++                'Ethernet112', 29, 0, PortChangeEvent.PORT_SET,
++                {
++                    'type': 'QSFP28 or later',
++                    'subport': '0',
++                    'lanes': '113,114,115,116',
++                    'admin_status': 'up',
++                    'host_tx_ready': 'true',
++                },
++            )
++            task.on_port_update_event(evt)
++            task.task_stopping_event.is_set = MagicMock(
++                side_effect=[False, False, False, False, True]
++            )
++            task.task_worker()
++
++        api.set_high_power_class.assert_called_once_with(5, True)
++        api.set_lpmode.assert_called_once_with(False)
++        self.assertEqual(api.byte86, 0x00)
++        self.assertEqual(task.power_setup_pending, set())
++        self.assertEqual(task.unverified_tx_ports, {})
++
++    def test_failed_set_lpmode_retried_and_deferred_until_verified(self):
++        """Blocker 1 case 2: set_lpmode(False) failing on the insertion pass
++        must defer the port (leaving power_setup_pending + unverified_tx_ports
++        set) and retry both LPMode and TX enable on the deferred pass."""
++        api = FakeSff8636Api(initial_byte86=0x0F)
++        # Fail all 3 attempts on insertion pass (1 + LPMODE_MAX_RETRIES=2), then succeed on pass 2.
++        api.set_lpmode = MagicMock(side_effect=[False, False, False, True])
++
++        sfp = MagicMock()
++        sfp.get_presence.return_value = True
++        sfp.get_xcvr_api.return_value = api
++        chassis = MagicMock()
++        chassis.get_sfp.return_value = sfp
++        logger = MagicMock()
++        observer = MagicMock()
++        observer.handle_port_update_event.side_effect = [True, False]
++
++        clock = [100.0]
++
++        def fake_monotonic():
++            val = clock[0]
++            clock[0] += 3.0
++            return val
++
++        with patch('xcvrd.sff_mgr.PortChangeObserver', return_value=observer), \
++             patch('xcvrd.sff_mgr.time.monotonic', side_effect=fake_monotonic), \
++             patch('xcvrd.sff_mgr.time.sleep'):
++            task = _make_task(chassis=chassis, logger=logger)
++            evt = PortChangeEvent(
++                'Ethernet112', 29, 0, PortChangeEvent.PORT_SET,
++                {
++                    'type': 'QSFP28 or later',
++                    'subport': '0',
++                    'lanes': '113,114,115,116',
++                    'admin_status': 'up',
++                    'host_tx_ready': 'true',
++                },
++            )
++            task.on_port_update_event(evt)
++            task.task_stopping_event.is_set = MagicMock(
++                side_effect=[False, False, False, False, True]
++            )
++            task.task_worker()
++
++        self.assertEqual(api.set_lpmode.call_count, 4)
++        self.assertEqual(api.byte86, 0x00)
++        self.assertEqual(task.power_setup_pending, set())
++        self.assertEqual(task.unverified_tx_ports, {})
++        self.assertTrue(
++            any('Failed to take module out of low power mode.' in str(c)
++                for c in logger.log_error.call_args_list),
++            logger.log_error.call_args_list,
++        )
++
++    def test_sff8636_power_class_read_none_defers_and_verifies_byte93_on_retry(self):
++        """On Sff8636Api, a failed POWER_CLASS_FIELD read (None) must defer
++        power setup instead of treating LPMode as unsupported; on retry, byte 93
++        is written and read-back verified before enabling byte 86."""
++        from sonic_platform_base.sonic_xcvr.api.public.sff8636 import Sff8636Api
++        from sonic_platform_base.sonic_xcvr.codes.public.sff8636 import Sff8636Codes
++        from sonic_platform_base.sonic_xcvr.mem_maps.public.sff8636 import Sff8636MemMap
++        from sonic_platform_base.sonic_xcvr.xcvr_eeprom import XcvrEeprom
++
++        eeprom = bytearray(256)
++        eeprom[86] = 0x0F
++        eeprom[93] = 0x02  # LPMode active (POWER_SET=1)
++        eeprom[129] = 0xC0  # Power Class 4 (supports LPMode)
++        state = {'fail_power_class': True}
++        writes = []
++
++        def reader(start, length):
++            if start == 129 and state['fail_power_class']:
++                return b''
++            return bytes(eeprom[start:start + length])
++
++        def writer(start, length, data):
++            writes.append((start, length, bytes(data)))
++            eeprom[start:start + length] = data
++            return True
++
++        api = Sff8636Api(XcvrEeprom(reader, writer, Sff8636MemMap(Sff8636Codes)))
++        api._is_copper = False
++        api.get_tx_disable_support = MagicMock(return_value=True)
++
++        sfp = MagicMock()
++        sfp.get_presence.return_value = True
++        sfp.get_xcvr_api.return_value = api
++        chassis = MagicMock()
++        chassis.get_sfp.return_value = sfp
++        logger = MagicMock()
++        observer = MagicMock()
++
++        pass_num = [0]
++
++        def fake_handle_event():
++            pass_num[0] += 1
++            if pass_num[0] == 1:
++                return True
++            state['fail_power_class'] = False
++            return False
++
++        observer.handle_port_update_event.side_effect = fake_handle_event
++
++        clock = [100.0]
++
++        def fake_monotonic():
++            val = clock[0]
++            clock[0] += 3.0
++            return val
++
++        with patch('xcvrd.sff_mgr.PortChangeObserver', return_value=observer), \
++             patch('xcvrd.sff_mgr.time.monotonic', side_effect=fake_monotonic), \
++             patch('xcvrd.sff_mgr.time.sleep'):
++            task = _make_task(chassis=chassis, logger=logger)
++            evt = PortChangeEvent(
++                'Ethernet112', 29, 0, PortChangeEvent.PORT_SET,
++                {
++                    'type': 'QSFP28 or later',
++                    'subport': '0',
++                    'lanes': '113,114,115,116',
++                    'admin_status': 'up',
++                    'host_tx_ready': 'true',
++                },
++            )
++            task.on_port_update_event(evt)
++            task.task_stopping_event.is_set = MagicMock(
++                side_effect=[False, False, False, False, True]
++            )
++            task.task_worker()
++
++        # Byte 93 cleared LPMode (POWER_OVERRIDE=1, POWER_SET=0) and byte 86 enabled all 4 lanes.
++        self.assertEqual(eeprom[93] & 0x03, 0x01)
++        self.assertEqual(eeprom[86], 0x00)
++        self.assertEqual(task.power_setup_pending, set())
++        self.assertEqual(task.unverified_tx_ports, {})
++        self.assertTrue(any(s == 93 for s, _, _ in writes), writes)
++        self.assertTrue(any(s == 86 for s, _, _ in writes), writes)
++
++    def test_no_change_needed_requires_two_consecutive_identical_valid_reads(self):
++        """A single spurious 0x00 read matching target enable must not skip
++        writing TX if the confirmation read reveals 0x0f."""
++        api = FakeSff8636Api(initial_byte86=0x0F)
++        # First pre-write read returns bogus 0x00, confirmation read returns true 0x0f,
++        # post-write read-back returns 0x00.
++        orig_read = api.get_tx_disable_channel
++        reads = [0]
++
++        def flaky_zero_first():
++            reads[0] += 1
++            if reads[0] == 1:
++                return 0x00
++            return orig_read()
++
++        api.get_tx_disable_channel = flaky_zero_first
++
++        sfp = MagicMock()
++        sfp.get_presence.return_value = True
++        sfp.get_xcvr_api.return_value = api
++        chassis = MagicMock()
++        chassis.get_sfp.return_value = sfp
++        logger = MagicMock()
++        observer = MagicMock()
++        observer.handle_port_update_event.return_value = True
++
++        with patch('xcvrd.sff_mgr.PortChangeObserver', return_value=observer), \
++             patch('xcvrd.sff_mgr.time.sleep'):
++            task = _make_task(chassis=chassis, logger=logger)
++            evt = PortChangeEvent(
++                'Ethernet112', 29, 0, PortChangeEvent.PORT_SET,
++                {
++                    'type': 'QSFP28 or later',
++                    'subport': '0',
++                    'lanes': '113,114,115,116',
++                    'admin_status': 'up',
++                    'host_tx_ready': 'true',
++                },
++            )
++            task.on_port_update_event(evt)
++            task.task_stopping_event.is_set = MagicMock(side_effect=[False, False, True])
++            task.task_worker()
++
++        self.assertEqual(api.byte86, 0x00)
++        self.assertEqual(api.write_calls, [(0x0F, False)])
 +
 +    def test_post_1x_tx_disable_half_second_0xff_window_tolerated(self):
 +        """Lab finding: module returns 0xff for ~0.5 s right after a parent 1x
@@ -1521,7 +1758,7 @@ index 5138f9c..9e181a5 100644
                      self.logger.log_error(f"Post port vdm thresholds or flags to db failed for {logical_port_name} "
                                                   "as no vdm values found with flag_data {flag_data}")
 diff --git a/sonic-xcvrd/xcvrd/sff_mgr.py b/sonic-xcvrd/xcvrd/sff_mgr.py
-index b966044..f236d9c 100644
+index b966044..11d0a36 100644
 --- a/sonic-xcvrd/xcvrd/sff_mgr.py
 +++ b/sonic-xcvrd/xcvrd/sff_mgr.py
 @@ -8,6 +8,7 @@ try:
@@ -1543,7 +1780,7 @@ index b966044..f236d9c 100644
  except ImportError as e:
      raise ImportError(str(e) + " - required module not found")
  
-@@ -69,6 +73,26 @@ class SffManagerTask(threading.Thread):
+@@ -69,6 +73,31 @@ class SffManagerTask(threading.Thread):
      # Default number of lanes per physical port for QSFP28/QSFP+ transceiver
      DEFAULT_NUM_LANES_PER_PPORT = 4
  
@@ -1559,6 +1796,7 @@ index b966044..f236d9c 100644
 +    TX_DISABLE_READ_RETRY_DELAY_SEC = 0.05
 +    TX_DISABLE_MAX_RETRIES = 4
 +    TX_DISABLE_RETRY_DELAY_SEC = 0.02
++    LPMODE_MAX_RETRIES = 2
 +    # Minimum backoff between deferred retries for ports marked "TX state
 +    # unverified" so persistently wedged modules never block sff_mgr's main loop.
 +    TX_DISABLE_UNVERIFIED_RETRY_INTERVAL_SEC = 2.0
@@ -1567,10 +1805,14 @@ index b966044..f236d9c 100644
 +    _READ_INVALID = 'invalid'
 +    _READ_UNSUPPORTED = 'unsupported'
 +
++    _LPMODE_SUPPORTED = 'supported'
++    _LPMODE_UNSUPPORTED = 'unsupported'
++    _LPMODE_UNKNOWN = 'unknown'
++
      # Subscribe to below tables in Redis DB
      PORT_TBL_MAP = [
          {
-@@ -101,6 +125,10 @@ class SffManagerTask(threading.Thread):
+@@ -101,6 +130,14 @@ class SffManagerTask(threading.Thread):
          self.port_dict = {}
          # port_dict snapshot captured in the previous event update loop
          self.port_dict_prev = {}
@@ -1578,26 +1820,32 @@ index b966044..f236d9c 100644
 +        # bounded attempts (e.g. sustained 0xff reads or lost identifier),
 +        # mapped to the earliest monotonic timestamp for the next retry pass.
 +        self.unverified_tx_ports = {}
++        # Logical ports that still need initial power setup (enable high power
++        # class + set_lpmode(False)) because insertion/admin-up was deferred or
++        # power setup failed on an earlier pass.
++        self.power_setup_pending = set()
          self.xcvr_table_helper = XcvrTableHelper(namespaces)
          self.namespaces = namespaces
  
-@@ -200,6 +228,7 @@ class SffManagerTask(threading.Thread):
+@@ -200,6 +237,8 @@ class SffManagerTask(threading.Thread):
              # Only when port is removed from CONFIG, we consider this entry as deleted.
              if lport in self.port_dict:
                  del self.port_dict[lport]
 +            self.unverified_tx_ports.pop(lport, None)
++            self.power_setup_pending.discard(lport)
          # STATE_DB TRANSCEIVER_INFO DEL case:
          elif port_change_event.table_name and \
                  port_change_event.table_name == 'TRANSCEIVER_INFO':
-@@ -208,6 +237,7 @@ class SffManagerTask(threading.Thread):
+@@ -208,6 +247,8 @@ class SffManagerTask(threading.Thread):
              # self.port_dict
              if lport in self.port_dict and self.XCVR_TYPE in self.port_dict[lport]:
                  del self.port_dict[lport][self.XCVR_TYPE]
 +            self.unverified_tx_ports.pop(lport, None)
++            self.power_setup_pending.discard(lport)
  
      def get_host_tx_status(self, lport, asic_index):
          host_tx_ready = 'false'
-@@ -292,6 +322,244 @@ class SffManagerTask(threading.Thread):
+@@ -292,6 +333,244 @@ class SffManagerTask(threading.Thread):
              mask += (1 << i if flag else 0)
          return mask
  
@@ -1653,7 +1901,7 @@ index b966044..f236d9c 100644
 +                return self._READ_UNSUPPORTED, None
 +            except Exception as e:
 +                observed = None
-+                if read_attempt == 1:
++                if read_attempt == 1 and retries > 0:
 +                    self.log_warning(
 +                        "{} (pport {}): exception reading TX-disable byte86: {!r}".format(
 +                            lport, pport, e
@@ -1842,16 +2090,207 @@ index b966044..f236d9c 100644
      def enable_high_power_class(self, xcvr_api, lport):
          """
          Enable high power class for the transceiver.
-@@ -324,6 +592,8 @@ class SffManagerTask(threading.Thread):
+@@ -299,12 +578,16 @@ class SffManagerTask(threading.Thread):
+         Args:
+             xcvr_api (XcvrApi): The XcvrApi instance for the transceiver.
+             lport (str): Logical port name.
++
++        Returns:
++            bool: True if high power class was enabled, not needed (< 5), or
++                  unsupported; False if reading power class or enabling failed.
+         """
+         try:
+             power_class = xcvr_api.get_power_class()
+             if power_class is None:
+                 self.log_error("{}: failed to get power class".format(lport))
+-                return
++                return False
+ 
+             # According to SFF-8636, section 6.2.6:
+             # In order to protect legacy host systems designed to support only
+@@ -315,15 +598,179 @@ class SffManagerTask(threading.Thread):
+             # control is not set. For power class < 5, there's no such power
+             # consumption limiting, so no need to enable high power class.
+             if power_class < 5:
+-                return
++                return True
+ 
+             if xcvr_api.set_high_power_class(power_class, True):
+                 self.log_notice("{}: done enabling high power class".format(lport))
++                return True
+             else:
+                 self.log_error("{}: failed to enable high power class".format(lport))
++                return False
  
          except (AttributeError, NotImplementedError):
-             pass
+-            pass
++            return True
 +        except Exception as e:
 +            self.log_error("{}: exception enabling high power class: {!r}".format(lport, e))
++            return False
++
++    def _check_lpmode_support(self, api):
++        """Distinguish LPMode supported, genuinely unsupported (Power Class 1),
++        and unknown (EEPROM read failure / exception).
++
++        On SFF-8636/8436, api.get_lpmode_support() returns False when reading
++        POWER_CLASS_FIELD fails (returns None), which would silently skip
++        taking the module out of low-power mode. Reading POWER_CLASS_FIELD
++        directly separates a read failure (None) from a valid Power Class 1.
++        """
++        if (isinstance(api, (Sff8636Api, Sff8436Api))
++                and getattr(api, 'xcvr_eeprom', None) is not None):
++            try:
++                power_class_str = api.xcvr_eeprom.read(xcvr_consts.POWER_CLASS_FIELD)
++            except (AttributeError, NotImplementedError):
++                return self._LPMODE_UNSUPPORTED
++            except Exception:
++                return self._LPMODE_UNKNOWN
++            if power_class_str is None:
++                return self._LPMODE_UNKNOWN
++            if "Power Class 1" in power_class_str:
++                return self._LPMODE_UNSUPPORTED
++            return self._LPMODE_SUPPORTED
++
++        try:
++            supported = api.get_lpmode_support()
++        except (AttributeError, NotImplementedError):
++            return self._LPMODE_UNSUPPORTED
++        except Exception:
++            return self._LPMODE_UNKNOWN
++        if supported is None:
++            return self._LPMODE_UNKNOWN
++        return self._LPMODE_SUPPORTED if supported else self._LPMODE_UNSUPPORTED
++
++    def _read_valid_power_ctrl_byte(self, api, lport, pport, max_retries=None):
++        """Read raw SFF-8636/8436 byte 93 (POWER_CTRL), rejecting reads with
++        reserved bits 4-7 set (e.g. 0xff) or read errors as invalid."""
++        retries = self.TX_DISABLE_READ_MAX_RETRIES if max_retries is None else max_retries
++        total_reads = 1 + retries
++        last_observed = None
++        field = api.xcvr_eeprom.mem_map.get_field(xcvr_consts.POWER_CTRL_FIELD)
++
++        for read_attempt in range(1, total_reads + 1):
++            try:
++                raw = api.xcvr_eeprom.read_raw(field.get_offset(), 1, return_raw=True)
++                observed = raw[0] if raw and len(raw) == 1 else None
++            except Exception:
++                observed = None
++
++            if (isinstance(observed, int) and not isinstance(observed, bool)
++                    and 0 <= observed <= 0xFF and (observed & 0xF0) == 0):
++                return self._READ_VALID, observed
++
++            last_observed = observed
++            if read_attempt < total_reads and self.TX_DISABLE_READ_RETRY_DELAY_SEC > 0:
++                time.sleep(self.TX_DISABLE_READ_RETRY_DELAY_SEC)
++
++        return self._READ_INVALID, last_observed
++
++    def _disable_lpmode_with_verify(self, sfp, api, lport, pport,
++                                    log_errors=True, max_retries=None):
++        """Take module out of low power mode with bounded retries and (for
++        SFF-8636/8436) raw byte-93 read-back verification."""
++        retries = self.LPMODE_MAX_RETRIES if max_retries is None else max_retries
++        total_attempts = 1 + retries
++        verify_byte93 = (
++            isinstance(api, (Sff8636Api, Sff8436Api))
++            and getattr(api, 'xcvr_eeprom', None) is not None
++        )
++        read_retries = 0 if retries == 0 else None
++
++        for attempt in range(1, total_attempts + 1):
++            try:
++                set_lp_success = (
++                    sfp.set_lpmode(False)
++                    if isinstance(api, Sff8472Api)
++                    else api.set_lpmode(False)
++                )
++            except Exception as e:
++                set_lp_success = False
++                if attempt < total_attempts:
++                    self.log_warning(
++                        "{} (pport {}): exception taking module out of low power mode "
++                        "({!r}, attempt {}/{}), retrying".format(
++                            lport, pport, e, attempt, total_attempts
++                        )
++                    )
++
++            if not set_lp_success:
++                if attempt < total_attempts:
++                    if self.TX_DISABLE_RETRY_DELAY_SEC > 0:
++                        time.sleep(self.TX_DISABLE_RETRY_DELAY_SEC)
++                continue
++
++            if not verify_byte93:
++                return True
++
++            if self.TX_DISABLE_SETTLE_TIME_SEC > 0:
++                time.sleep(self.TX_DISABLE_SETTLE_TIME_SEC)
++
++            status, b93 = self._read_valid_power_ctrl_byte(
++                api, lport, pport, max_retries=read_retries
++            )
++            if status != self._READ_VALID:
++                # Never rewrite from an invalid read; defer to a later pass.
++                if log_errors:
++                    self.log_error(
++                        "{}: Failed to take module out of low power mode.".format(lport)
++                    )
++                return False
++
++            # SFF-8636 byte 93: bit 0 = POWER_OVERRIDE (1), bit 1 = POWER_SET (0).
++            if (b93 & 0x03) == 0x01:
++                if attempt > 1:
++                    self.log_notice(
++                        "{} (pport {}): LPMode disabled verified after {} attempts "
++                        "(byte93={})".format(lport, pport, attempt, hex(b93))
++                    )
++                return True
++
++            if attempt < total_attempts:
++                self.log_warning(
++                    "{} (pport {}): set_lpmode(False) not applied on attempt {}/{} "
++                    "(valid read back byte93={}), retrying".format(
++                        lport, pport, attempt, total_attempts, hex(b93)
++                    )
++                )
++                if self.TX_DISABLE_RETRY_DELAY_SEC > 0:
++                    time.sleep(self.TX_DISABLE_RETRY_DELAY_SEC)
++
++        if log_errors:
++            self.log_error(
++                "{}: Failed to take module out of low power mode.".format(lport)
++            )
++        return False
++
++    def _run_power_setup(self, sfp, api, lport, pport,
++                         log_errors=True, max_lpmode_retries=None):
++        """Run high-power-class enable and LPMode disable; return True only
++        when power setup succeeded or a valid read confirmed LPMode is not
++        supported, False when a transient read/write failure requires retry."""
++        if not self.enable_high_power_class(api, lport):
++            return False
++
++        lpmode_state = self._check_lpmode_support(api)
++        if lpmode_state == self._LPMODE_UNKNOWN:
++            if log_errors:
++                self.log_error(
++                    "{} (pport {}): unable to determine lpmode support (read failure); "
++                    "TX state unverified, deferring retry".format(lport, pport)
++                )
++            return False
++        if lpmode_state == self._LPMODE_UNSUPPORTED:
++            return True
++
++        return self._disable_lpmode_with_verify(
++            sfp, api, lport, pport,
++            log_errors=log_errors, max_retries=max_lpmode_retries,
++        )
  
      def task_worker(self):
          '''
-@@ -360,10 +630,21 @@ class SffManagerTask(threading.Thread):
+@@ -360,10 +807,21 @@ class SffManagerTask(threading.Thread):
              # operation in the DB tables. Upon process restart, messages will be
              # replayed for all fields, no need to explictly query the DB tables
              # here.
@@ -1875,43 +2314,74 @@ index b966044..f236d9c 100644
              for lport in self.port_dict:
                  if self.task_stopping_event.is_set():
                      break
-@@ -386,24 +667,40 @@ class SffManagerTask(threading.Thread):
+@@ -385,25 +843,72 @@ class SffManagerTask(threading.Thread):
+                     # TRANSCEIVER_INFO table's XCVR_TYPE is not ready, meaning xcvr is not present
                      continue
  
-                 # double-check the HW presence before moving forward
+-                # double-check the HW presence before moving forward
 -                sfp = self.platform_chassis.get_sfp(pport)
 -                if not sfp.get_presence():
 -                    self.log_error("{}: module not present!".format(lport))
 -                    del self.port_dict[lport][self.XCVR_TYPE]
--                    continue
++                pre_xcvr_inserted = (
++                    lport not in self.port_dict_prev
++                    or self.XCVR_TYPE not in self.port_dict_prev[lport]
++                )
++                pre_host_changed = (
++                    self.HOST_TX_READY not in data
++                    or lport not in self.port_dict_prev
++                    or self.HOST_TX_READY not in self.port_dict_prev[lport]
++                    or self.port_dict_prev[lport][self.HOST_TX_READY] != data[self.HOST_TX_READY]
++                )
++                pre_admin_changed = (
++                    self.ADMIN_STATUS not in data
++                    or lport not in self.port_dict_prev
++                    or self.ADMIN_STATUS not in self.port_dict_prev[lport]
++                    or self.port_dict_prev[lport][self.ADMIN_STATUS] != data[self.ADMIN_STATUS]
++                )
++                unverified_retry = (
++                    lport in self.unverified_tx_ports
++                    and now >= self.unverified_tx_ports[lport]
++                )
++                pre_event_triggered = pre_xcvr_inserted or pre_host_changed or pre_admin_changed
++                if not pre_event_triggered and not unverified_retry:
+                     continue
 -                try:
 -                    # Skip if XcvrApi is not supported
 -                    api = sfp.get_xcvr_api()
 -                    if api is None:
 -                        self.log_error(
 -                            "{}: skipping sff_mgr since no xcvr api!".format(lport))
++
++                if pre_xcvr_inserted or (pre_admin_changed and data.get(self.ADMIN_STATUS) == "up"):
++                    self.power_setup_pending.add(lport)
++
++                # double-check the HW presence before moving forward
 +                with common.get_pport_lock(pport):
 +                    sfp = self.platform_chassis.get_sfp(pport)
 +                    if not sfp.get_presence():
 +                        self.log_error("{}: module not present!".format(lport))
 +                        del self.port_dict[lport][self.XCVR_TYPE]
 +                        self.unverified_tx_ports.pop(lport, None)
++                        self.power_setup_pending.discard(lport)
 +                        continue
 +                    try:
 +                        # Skip if XcvrApi is not supported
 +                        api = sfp.get_xcvr_api()
 +                        if api is None:
-+                            self.log_error(
-+                                "{}: skipping sff_mgr since no xcvr api!".format(lport))
++                            if pre_event_triggered or lport not in self.unverified_tx_ports:
++                                self.log_error(
++                                    "{}: skipping sff_mgr since no xcvr api!".format(lport))
 +                            self.unverified_tx_ports[lport] = (
 +                                time.monotonic() + self.TX_DISABLE_UNVERIFIED_RETRY_INTERVAL_SEC
 +                            )
 +                            continue
 +                    except (AttributeError, NotImplementedError):
 +                        # Skip if these essential routines are not available
++                        self.power_setup_pending.discard(lport)
 +                        continue
 +                    except Exception as e:
-+                        if lport not in self.unverified_tx_ports:
++                        if pre_event_triggered or lport not in self.unverified_tx_ports:
 +                            self.log_error(
 +                                "{} (pport {}): transient error getting xcvr api ({!r}); "
 +                                "TX state unverified, deferring retry".format(lport, pport, e)
@@ -1927,10 +2397,11 @@ index b966044..f236d9c 100644
                  # Proceed only for non-cmis transceiver
                  if common.is_cmis_api(api):
 +                    self.unverified_tx_ports.pop(lport, None)
++                    self.power_setup_pending.discard(lport)
                      continue
  
                  # Handle the case that host_tx_ready value in the local cache hasn't
-@@ -438,94 +735,232 @@ class SffManagerTask(threading.Thread):
+@@ -438,94 +943,243 @@ class SffManagerTask(threading.Thread):
                      self.ADMIN_STATUS not in self.port_dict_prev[lport] or
                      self.port_dict_prev[lport][self.ADMIN_STATUS] != data[self.ADMIN_STATUS]):
                      admin_status_changed = True
@@ -1938,10 +2409,8 @@ index b966044..f236d9c 100644
 +                event_triggered = (
 +                    xcvr_inserted or host_tx_ready_changed or admin_status_changed
 +                )
-+                unverified_retry = (
-+                    lport in self.unverified_tx_ports
-+                    and now >= self.unverified_tx_ports[lport]
-+                )
++                if xcvr_inserted or (admin_status_changed and data[self.ADMIN_STATUS] == "up"):
++                    self.power_setup_pending.add(lport)
                  # Skip if neither of below cases happens:
                  # 1) xcvr insertion
                  # 2) host_tx_ready getting changed
@@ -1999,6 +2468,7 @@ index b966044..f236d9c 100644
 +                            self.log_notice(
 +                                "{}: skipping sff_mgr for copper cable".format(lport))
 +                            self.unverified_tx_ports.pop(lport, None)
++                            self.power_setup_pending.discard(lport)
 +                            continue
 +
 +                        tx_disable_support = api.get_tx_disable_support()
@@ -2017,9 +2487,11 @@ index b966044..f236d9c 100644
 +                                "{}: skipping sff_mgr due to tx_disable not supported".format(
 +                                    lport))
 +                            self.unverified_tx_ports.pop(lport, None)
++                            self.power_setup_pending.discard(lport)
 +                            continue
 +                    except (AttributeError, NotImplementedError):
 +                        # Skip if these essential routines are not available
++                        self.power_setup_pending.discard(lport)
                          continue
 -
 -                    # Skip if tx_disable action is not supported for this xcvr
@@ -2045,48 +2517,28 @@ index b966044..f236d9c 100644
  
 -                if xcvr_inserted or (admin_status_changed and data[self.ADMIN_STATUS] == "up"):
 -                    self.enable_high_power_class(api, lport)
-+                    if xcvr_inserted or (admin_status_changed and data[self.ADMIN_STATUS] == "up"):
-+                        self.enable_high_power_class(api, lport)
- 
+-
 -                    if api.get_lpmode_support():
 -                        set_lp_success = (
 -                            sfp.set_lpmode(False)
 -                            if isinstance(api, Sff8472Api)
 -                            else api.set_lpmode(False)
--                        )
++                    if lport in self.power_setup_pending:
++                        power_ok = self._run_power_setup(
++                            sfp, api, lport, pport,
++                            log_errors=(event_triggered or lport not in self.unverified_tx_ports),
++                            max_lpmode_retries=(0 if (unverified_retry and not event_triggered) else None),
+                         )
 -                        if not set_lp_success:
-+                        try:
-+                            lpmode_supported = api.get_lpmode_support()
-+                        except (AttributeError, NotImplementedError):
-+                            lpmode_supported = False
-+                        except Exception as e:
-                             self.log_error(
+-                            self.log_error(
 -                                "{}: Failed to take module out of low power mode.".format(
 -                                    lport)
-+                                "{} (pport {}): error checking lpmode support: {!r}".format(
-+                                    lport, pport, e
-+                                )
++                        if not power_ok:
++                            self.unverified_tx_ports[lport] = (
++                                time.monotonic() + self.TX_DISABLE_UNVERIFIED_RETRY_INTERVAL_SEC
                              )
-+                            lpmode_supported = False
-+
-+                        if lpmode_supported:
-+                            try:
-+                                set_lp_success = (
-+                                    sfp.set_lpmode(False)
-+                                    if isinstance(api, Sff8472Api)
-+                                    else api.set_lpmode(False)
-+                                )
-+                            except Exception as e:
-+                                self.log_error(
-+                                    "{} (pport {}): exception taking module out of low "
-+                                    "power mode: {!r}".format(lport, pport, e)
-+                                )
-+                                set_lp_success = False
-+                            if not set_lp_success:
-+                                self.log_error(
-+                                    "{}: Failed to take module out of low power mode.".format(
-+                                        lport)
-+                                )
++                            continue
++                        self.power_setup_pending.discard(lport)
  
 -                if active_lanes is None:
 -                    active_lanes = self.get_active_lanes_for_lport(lport, subport_idx,
@@ -2201,15 +2653,46 @@ index b966044..f236d9c 100644
 +                    clear_mask = (cur_byte & ~expected_byte) & lane_mask
 +                    set_mask = (~cur_byte & expected_byte) & lane_mask
 +                    if clear_mask == 0 and set_mask == 0:
-+                        if self.unverified_tx_ports.pop(lport, None) is not None:
-+                            self.log_notice(
-+                                "{} (pport {}): TX state verified on retry (byte86={})".format(
-+                                    lport, pport, hex(cur_byte)
-+                                )
++                        if read_status == self._READ_VALID:
++                            # Require two consecutive identical valid reads before
++                            # accepting "No change is needed" so a single garbage
++                            # 0x00/0x0X read cannot silently skip enabling TX.
++                            confirm_status, confirm_byte = self._read_valid_tx_disable_byte(
++                                api, lport, pport, lane_mask, max_retries=0
 +                            )
-+                        else:
-+                            self.log_notice("{}: No change is needed for tx_disable value".format(lport))
-+                        continue
++                            if confirm_status == self._READ_INVALID:
++                                if event_triggered or lport not in self.unverified_tx_ports:
++                                    self.log_error(
++                                        "{} (pport {}): confirmation read of tx_disable "
++                                        "byte86 was invalid; TX state unverified, deferring retry".format(
++                                            lport, pport
++                                        )
++                                    )
++                                self.unverified_tx_ports[lport] = (
++                                    time.monotonic() + self.TX_DISABLE_UNVERIFIED_RETRY_INTERVAL_SEC
++                                )
++                                continue
++                            if confirm_status == self._READ_VALID and confirm_byte != cur_byte:
++                                cur_byte = confirm_byte
++                                expected_byte = (cur_byte & ~prev_mask) | (prev_val & prev_mask)
++                                if target_tx_disable_flag:
++                                    expected_byte |= active_mask
++                                else:
++                                    expected_byte &= ~active_mask
++                                expected_byte &= lane_mask
++                                clear_mask = (cur_byte & ~expected_byte) & lane_mask
++                                set_mask = (~cur_byte & expected_byte) & lane_mask
++
++                        if clear_mask == 0 and set_mask == 0:
++                            if self.unverified_tx_ports.pop(lport, None) is not None:
++                                self.log_notice(
++                                    "{} (pport {}): TX state verified on retry (byte86={})".format(
++                                        lport, pport, hex(cur_byte)
++                                    )
++                                )
++                            else:
++                                self.log_notice("{}: No change is needed for tx_disable value".format(lport))
++                            continue
 +
 +                    if target_tx_disable_flag and set_mask:
 +                        write_mask = set_mask
@@ -2238,10 +2721,19 @@ index b966044..f236d9c 100644
              # Take a snapshot for port_dict, this will be used to calculate diff
              # later in the while loop to determine if there's really a value
 diff --git a/sonic-xcvrd/xcvrd/xcvrd.py b/sonic-xcvrd/xcvrd/xcvrd.py
-index 4c5a63f..04c4ca9 100644
+index 4c5a63f..e991b20 100644
 --- a/sonic-xcvrd/xcvrd/xcvrd.py
 +++ b/sonic-xcvrd/xcvrd/xcvrd.py
-@@ -202,13 +202,15 @@ def post_port_sfp_info_to_db(logical_port_name, port_mapping, table, transceiver
+@@ -194,6 +194,8 @@ def post_port_sfp_info_to_db(logical_port_name, port_mapping, table, transceiver
+         if stop_event.is_set():
+             break
+ 
++        # Presence (and SFP error description) are read from platform CPLD/sysfs
++        # rather than transceiver EEPROM I2C, so they remain outside get_pport_lock.
+         if not common._wrapper_get_presence(physical_port):
+             helper_logger.log_notice("Transceiver not present in port {}".format(logical_port_name))
+             continue
+@@ -202,13 +204,15 @@ def post_port_sfp_info_to_db(logical_port_name, port_mapping, table, transceiver
          ganged_member_num += 1
  
          try:
@@ -2263,7 +2755,7 @@ index 4c5a63f..04c4ca9 100644
                  # if cmis is supported by the module
                  if 'cmis_rev' in port_info_dict:
                      fvs = swsscommon.FieldValuePairs(
-@@ -587,8 +589,9 @@ class SfpStateUpdateTask(threading.Thread):
+@@ -587,8 +591,9 @@ class SfpStateUpdateTask(threading.Thread):
                              elif value == sfp_status_helper.SFP_STATUS_REMOVED:
                                  # Remove the SFP API object for this physical port
                                  try:
