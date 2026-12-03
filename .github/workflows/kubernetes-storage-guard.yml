@@ -13,6 +13,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Shell syntax
-        run: bash -n tools/kubernetes/build.sh tools/kubernetes/check-storage.sh
-      - name: Storage guard regression checks (mocked, no builds)
+        run: bash -n tools/kubernetes/build.sh tools/kubernetes/check-storage.sh tools/kubernetes/render.sh
+      - name: Render manifests with repository variables
+        env:
+          SONIC_BUILD_NAMESPACE: ${{ vars.SONIC_BUILD_NAMESPACE }}
+          SONIC_BUILD_PVC: ${{ vars.SONIC_BUILD_PVC }}
+          SONIC_BUILD_STORAGE_CLASS: ${{ vars.SONIC_BUILD_STORAGE_CLASS }}
+          SONIC_BUILD_NODE: ${{ vars.SONIC_BUILD_NODE }}
+          SONIC_BUILD_WORKSPACE_GIB: ${{ vars.SONIC_BUILD_WORKSPACE_GIB }}
+        run: |
+          mkdir -p rendered
+          for manifest in builder ephemeral-builder preflight; do
+            tools/kubernetes/render.sh "tools/kubernetes/${manifest}.yaml" "rendered/${manifest}.yaml"
+            ! grep -q '\${SONIC_BUILD_' "rendered/${manifest}.yaml"
+          done
+      - name: Install manifest test dependency
+        run: python3 -m pip install --disable-pip-version-check PyYAML
+      - name: Render and storage guard regression checks (mocked, no builds)
         run: python3 -m unittest discover -s tools/kubernetes/tests -v

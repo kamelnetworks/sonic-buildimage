@@ -1,0 +1,416 @@
+From: Christian Svensson <blue@cmd.nu>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH] gNOI System.Ping: read-only, bounded, and MTU-aware
+
+Ping is read-only: authenticate with writeAccess=false so read-only accounts
+and deployments with gNMI writes disabled can use it.
+
+Bound every request: refuse count -1 and interval -1 (flood), cap count at
+100, require an interval of at least 100ms, cap wait at 60s, and cap the ICMP
+payload at 9168 bytes (a 9216 byte frame minus the IPv6 and ICMP headers).
+That still allows a 9100 byte MTU to be tested without exceeding a jumbo
+frame. Every bound violation returns InvalidArgument.
+
+Report a too-big packet clearly instead of as a generic failure or a silent
+zero-reply summary. The error is FailedPrecondition and carries the MTU from
+either ping's local "message too long, mtu=N" / "message too long, mtu: N"
+or the remote ICMP IPv4 "Frag needed" / IPv6 "Packet too big" line.
+
+Keep do_not_fragment and size for both IPv4 and IPv6. Both use ping -M do with
+-s; iputils maps that to IP_MTU_DISCOVER=IP_PMTUDISC_DO for IPv4 and
+IPV6_MTU_DISCOVER=IPV6_PMTUDISC_DO for IPv6, so neither family fragments
+locally. Interval has no separate upper bound; the 3-minute host command
+deadline added on top bounds it. Add unit tests for the bounds, read-only
+authentication, v4/v6 DF and size argument building, and the four too-big
+forms (v4/v6 local and remote).
+
+Co-Authored-By: DeepSeek v4.1 Flash <noreply@deepseek.com>
+---
+diff --git a/gnmi_server/gnoi_system.go b/gnmi_server/gnoi_system.go
+index e781bde..fdc48e1 100644
+--- a/gnmi_server/gnoi_system.go
++++ b/gnmi_server/gnoi_system.go
+@@ -298,10 +298,12 @@ func (srv *Server) CancelReboot(ctx context.Context, req *syspb.CancelRebootRequ
+ 	return resp.(*syspb.CancelRebootResponse), nil
+ }
+ 
+-// Ping runs ping on the host and streams the replies and summary.
++// Ping runs ping on the host and streams the replies and summary. It is
++// read-only: it works for read-only accounts and while gNMI writes are
++// disabled, because it does not change any configuration.
+ func (srv *Server) Ping(req *syspb.PingRequest, stream syspb.System_PingServer) error {
+ 	ctx := stream.Context()
+-	_, err := authenticate(srv.config, ctx, "gnoi", true)
++	_, err := authenticate(srv.config, ctx, "gnoi", false)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/gnmi_server/gnoi_system_ping_test.go b/gnmi_server/gnoi_system_ping_test.go
+new file mode 100644
+index 0000000..22beafd
+--- /dev/null
++++ b/gnmi_server/gnoi_system_ping_test.go
+@@ -0,0 +1,42 @@
++package gnmi
++
++import (
++	"context"
++	"testing"
++
++	"github.com/agiledragon/gomonkey/v2"
++	syspb "github.com/openconfig/gnoi/system"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++// TestPingUsesReadOnlyAuthentication checks that Ping authorizes as a
++// read-only RPC, so a read-only account can use it while gNMI writes are
++// disabled.
++func TestPingUsesReadOnlyAuthentication(t *testing.T) {
++	srv := &Server{config: &Config{}}
++	called := false
++	var target string
++	var writeAccess bool
++	patches := gomonkey.ApplyFunc(authenticate, func(_ *Config, ctx context.Context, gotTarget string, gotWriteAccess bool) (context.Context, error) {
++		called = true
++		target = gotTarget
++		writeAccess = gotWriteAccess
++		return ctx, status.Error(codes.PermissionDenied, "stop after checking the access mode")
++	})
++	defer patches.Reset()
++
++	err := srv.Ping(&syspb.PingRequest{Destination: "192.0.2.1"}, &MockPingServer{})
++	if !called {
++		t.Fatal("Ping did not call authenticate")
++	}
++	if target != "gnoi" {
++		t.Errorf("Ping authenticated target %q, want gnoi", target)
++	}
++	if writeAccess {
++		t.Error("Ping requested write access, want read-only access")
++	}
++	if status.Code(err) != codes.PermissionDenied {
++		t.Errorf("Ping error = %v, want the authenticate error", err)
++	}
++}
+diff --git a/pkg/gnoi/system/netdiag_test.go b/pkg/gnoi/system/netdiag_test.go
+index e6038e9..3019c58 100644
+--- a/pkg/gnoi/system/netdiag_test.go
++++ b/pkg/gnoi/system/netdiag_test.go
+@@ -121,16 +121,22 @@ func TestPingCommand(t *testing.T) {
+ 			wantArgs: []string{"vrf", "exec", "mgmt", "ping", "-n", "-6", "-c", "3", "-i", "0.5", "-W", "2", "-s", "1400", "-M", "do", "-I", "2001:db8::2", "2001:db8::1"},
+ 		},
+ 		{
+-			name:     "flood ping",
+-			req:      &syspb.PingRequest{Destination: "10.0.0.1", Count: 100, Interval: -1},
++			name:     "IPv4 DF and size",
++			req:      &syspb.PingRequest{Destination: "192.0.2.1", L3Protocol: types.L3Protocol_IPV4, Size: 9100, DoNotFragment: true},
+ 			wantName: "ping",
+-			wantArgs: []string{"-n", "-c", "100", "-f", "10.0.0.1"},
++			wantArgs: []string{"-n", "-4", "-c", "5", "-s", "9100", "-M", "do", "192.0.2.1"},
+ 		},
+ 		{
+-			name:     "count -1 pings until cancelled",
+-			req:      &syspb.PingRequest{Destination: "10.0.0.1", Count: -1, L3Protocol: types.L3Protocol_IPV4},
++			name:     "IPv6 DF and size",
++			req:      &syspb.PingRequest{Destination: "2001:db8::1", L3Protocol: types.L3Protocol_IPV6, Size: 9100, DoNotFragment: true},
+ 			wantName: "ping",
+-			wantArgs: []string{"-n", "-4", "10.0.0.1"},
++			wantArgs: []string{"-n", "-6", "-c", "5", "-s", "9100", "-M", "do", "2001:db8::1"},
++		},
++		{
++			name:     "count and size at the limit",
++			req:      &syspb.PingRequest{Destination: "192.0.2.1", Count: maxPingCount, Size: maxPingSize},
++			wantName: "ping",
++			wantArgs: []string{"-n", "-c", "100", "-s", "9168", "192.0.2.1"},
+ 		},
+ 	}
+ 	for _, tt := range tests {
+@@ -148,17 +154,21 @@ func TestPingCommand(t *testing.T) {
+ 
+ func TestPingCommandRejects(t *testing.T) {
+ 	for name, req := range map[string]*syspb.PingRequest{
+-		"no destination":     {},
+-		"option injection":   {Destination: "-f"},
+-		"bad source":         {Destination: "10.0.0.1", Source: "-I"},
+-		"negative count":     {Destination: "10.0.0.1", Count: -2},
+-		"short interval":     {Destination: "10.0.0.1", Interval: 1_000_000},
+-		"endless flood":      {Destination: "10.0.0.1", Interval: -1, Count: -1},
+-		"negative interval":  {Destination: "10.0.0.1", Interval: -2},
+-		"negative wait":      {Destination: "10.0.0.1", Wait: -1},
+-		"oversized packet":   {Destination: "10.0.0.1", Size: 70000},
+-		"bad network inst":   {Destination: "10.0.0.1", NetworkInstance: "a b"},
+-		"unknown l3protocol": {Destination: "10.0.0.1", L3Protocol: types.L3Protocol(9)},
++		"no destination":        {},
++		"option injection":      {Destination: "-f"},
++		"bad source":            {Destination: "10.0.0.1", Source: "-I"},
++		"negative count":        {Destination: "10.0.0.1", Count: -2},
++		"count until cancelled": {Destination: "10.0.0.1", Count: -1},
++		"count over maximum":    {Destination: "10.0.0.1", Count: maxPingCount + 1},
++		"short interval":        {Destination: "10.0.0.1", Interval: 1_000_000},
++		"flood interval":        {Destination: "10.0.0.1", Interval: -1},
++		"negative interval":     {Destination: "10.0.0.1", Interval: -2},
++		"negative wait":         {Destination: "10.0.0.1", Wait: -1},
++		"wait over maximum":     {Destination: "10.0.0.1", Wait: maxPingWait + 1},
++		"size over maximum":     {Destination: "10.0.0.1", Size: maxPingSize + 1},
++		"oversized packet":      {Destination: "10.0.0.1", Size: 70000},
++		"bad network inst":      {Destination: "10.0.0.1", NetworkInstance: "a b"},
++		"unknown l3protocol":    {Destination: "10.0.0.1", L3Protocol: types.L3Protocol(9)},
+ 	} {
+ 		if _, _, err := pingCommand(req); err == nil {
+ 			t.Errorf("%s: pingCommand() error = nil, want error", name)
+@@ -238,21 +248,13 @@ func TestHandlePingNoReplies(t *testing.T) {
+ 	}
+ }
+ 
+-func TestHandlePingFlood(t *testing.T) {
+-	useFakeHostRun(t, &fakeHostRun{lines: []string{
+-		"PING 198.51.100.1 (198.51.100.1) 56(84) bytes of data.",
+-		".\b \b.\b \b.\b \b",
+-		"--- 198.51.100.1 ping statistics ---",
+-		"3 packets transmitted, 3 received, 0% packet loss, time 5ms",
+-		"rtt min/avg/max/mdev = 0.227/0.245/0.290/0.014 ms, ipg/ewma 0.266/0.244 ms",
+-	}})
+-	stream := &fakePingStream{ctx: context.Background()}
+-	if err := HandlePing(&syspb.PingRequest{Destination: "198.51.100.1", Count: 3, Interval: -1}, stream); err != nil {
+-		t.Fatalf("HandlePing() error = %v", err)
+-	}
+-	want := &syspb.PingResponse{Sent: 3, Received: 3, Time: 5000000, MinTime: 227000, AvgTime: 245000, MaxTime: 290000, StdDev: 14000}
+-	if len(stream.sent) != 1 || !proto.Equal(stream.sent[0], want) {
+-		t.Errorf("responses = %v, want only the summary %v", stream.sent, want)
++func TestHandlePingRejectsFlood(t *testing.T) {
++	f := &fakeHostRun{}
++	useFakeHostRun(t, f)
++	err := HandlePing(&syspb.PingRequest{Destination: "198.51.100.1", Count: 3, Interval: -1}, &fakePingStream{ctx: context.Background()})
++	wantCode(t, err, codes.InvalidArgument)
++	if f.name != "" {
++		t.Errorf("ping command = %q, want it not to run", f.name)
+ 	}
+ }
+ 
+@@ -281,10 +283,84 @@ func TestHandlePingSendError(t *testing.T) {
+ 
+ func TestHandlePingCancelled(t *testing.T) {
+ 	useFakeHostRun(t, &fakeHostRun{err: context.Canceled})
+-	err := HandlePing(&syspb.PingRequest{Destination: "10.0.0.1", Count: -1}, &fakePingStream{ctx: context.Background()})
++	err := HandlePing(&syspb.PingRequest{Destination: "10.0.0.1", Count: 3}, &fakePingStream{ctx: context.Background()})
+ 	wantCode(t, err, codes.Canceled)
+ }
+ 
++func TestHandlePingTooBig(t *testing.T) {
++	tests := []struct {
++		name    string
++		req     *syspb.PingRequest
++		lines   []string
++		wantMtu string
++	}{
++		{
++			name: "local message too long IPv4",
++			req:  &syspb.PingRequest{Destination: "192.0.2.1", L3Protocol: types.L3Protocol_IPV4, Size: 9100, DoNotFragment: true},
++			lines: []string{
++				"PING 192.0.2.1 (192.0.2.1) 9100(9128) bytes of data.",
++				"ping: local error: message too long, mtu=9216",
++				"",
++				"--- 192.0.2.1 ping statistics ---",
++				"1 packets transmitted, 0 received, 100% packet loss, time 0ms",
++			},
++			wantMtu: "9216",
++		},
++		{
++			name: "local message too long IPv6",
++			req:  &syspb.PingRequest{Destination: "2001:db8::1", L3Protocol: types.L3Protocol_IPV6, Size: 9100, DoNotFragment: true},
++			lines: []string{
++				"PING 2001:db8::1 (2001:db8::1) 9100 data bytes",
++				"ping: local error: message too long, mtu: 9100",
++				"",
++				"--- 2001:db8::1 ping statistics ---",
++				"1 packets transmitted, 0 received, 100% packet loss, time 0ms",
++			},
++			wantMtu: "9100",
++		},
++		{
++			name: "remote IPv4 fragmentation needed",
++			req:  &syspb.PingRequest{Destination: "192.0.2.1", L3Protocol: types.L3Protocol_IPV4, Size: 9100, DoNotFragment: true},
++			lines: []string{
++				"PING 192.0.2.1 (192.0.2.1) 9100(9128) bytes of data.",
++				"From 192.0.2.1 icmp_seq=1 Frag needed and DF set (mtu = 1500)",
++				"",
++				"--- 192.0.2.1 ping statistics ---",
++				"1 packets transmitted, 0 received, 100% packet loss, time 0ms",
++			},
++			wantMtu: "1500",
++		},
++		{
++			name: "remote IPv6 packet too big",
++			req:  &syspb.PingRequest{Destination: "2001:db8::1", L3Protocol: types.L3Protocol_IPV6, Size: 9100, DoNotFragment: true},
++			lines: []string{
++				"PING 2001:db8::1 (2001:db8::1) 9100 data bytes",
++				"From 2001:db8::1 icmp_seq=1 Packet too big: mtu=1280",
++				"",
++				"--- 2001:db8::1 ping statistics ---",
++				"1 packets transmitted, 0 received, 100% packet loss, time 0ms",
++			},
++			wantMtu: "1280",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			useFakeHostRun(t, &fakeHostRun{exitCode: 1, lines: tt.lines})
++			stream := &fakePingStream{ctx: context.Background()}
++			err := HandlePing(tt.req, stream)
++			wantCode(t, err, codes.FailedPrecondition)
++			if !strings.Contains(err.Error(), "mtu = "+tt.wantMtu) {
++				t.Errorf("error = %v, want the MTU %s", err, tt.wantMtu)
++			}
++			for _, resp := range stream.sent {
++				if resp.GetSent() != 0 || resp.GetReceived() != 0 {
++					t.Errorf("sent a summary %v instead of reporting the MTU error", resp)
++				}
++			}
++		})
++	}
++}
++
+ func TestHandlePingStartFailure(t *testing.T) {
+ 	useFakeHostRun(t, &fakeHostRun{err: errors.New("nsenter: not found")})
+ 	err := HandlePing(&syspb.PingRequest{Destination: "10.0.0.1"}, &fakePingStream{ctx: context.Background()})
+diff --git a/pkg/gnoi/system/ping.go b/pkg/gnoi/system/ping.go
+index dc9f750..ab82f49 100644
+--- a/pkg/gnoi/system/ping.go
++++ b/pkg/gnoi/system/ping.go
+@@ -16,9 +16,15 @@ import (
+ 
+ const (
+ 	defaultPingCount = 5
++	maxPingCount     = 100
+ 	// Smallest interval accepted, to keep a client from flooding the network.
+-	minPingInterval = int64(10 * time.Millisecond)
+-	maxPingSize     = 65507
++	minPingInterval = int64(100 * time.Millisecond)
++	// Longest per-reply wait accepted.
++	maxPingWait = int64(60 * time.Second)
++	// Largest ICMP payload accepted. IPv6 adds a 40 byte header and ICMP adds
++	// 8, so this is the largest payload that fits in a 9216 byte frame. It is
++	// enough to test a 9100 byte MTU without exceeding a jumbo frame.
++	maxPingSize = 9216 - 40 - 8
+ )
+ 
+ var (
+@@ -26,6 +32,10 @@ var (
+ 	pingSentRe  = regexp.MustCompile(`^(\d+) packets transmitted, (\d+) received`)
+ 	pingTimeRe  = regexp.MustCompile(`, time (\d+)ms`)
+ 	pingRttRe   = regexp.MustCompile(`^(?:rtt|round-trip) min/avg/max/(?:mdev|stddev) = ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms`)
++	// pingTooBigRe matches both the local "message too long" error and the
++	// remote ICMP "fragmentation needed" (IPv4) or "packet too big" (IPv6).
++	pingTooBigRe = regexp.MustCompile(`(?i)message too long|frag(?:mentation)? needed|packet too big`)
++	pingMtuRe    = regexp.MustCompile(`(?i)mtu\s*[=:]\s*(\d+)`)
+ )
+ 
+ // pingCommand returns the host command for a Ping request.
+@@ -56,10 +66,10 @@ func pingCommand(req *syspb.PingRequest) (string, []string, error) {
+ 	switch count := req.GetCount(); {
+ 	case count == 0:
+ 		args = append(args, "-c", strconv.Itoa(defaultPingCount))
+-	case count == -1:
+-		// Ping until the client cancels the RPC.
+ 	case count < 0:
+-		return "", nil, fmt.Errorf("invalid count %d", count)
++		return "", nil, fmt.Errorf("count %d (ping until cancelled) is not allowed; maximum is %d", count, maxPingCount)
++	case count > maxPingCount:
++		return "", nil, fmt.Errorf("count %d exceeds the maximum of %d", count, maxPingCount)
+ 	default:
+ 		args = append(args, "-c", strconv.Itoa(int(count)))
+ 	}
+@@ -67,31 +77,31 @@ func pingCommand(req *syspb.PingRequest) (string, []string, error) {
+ 	switch interval := req.GetInterval(); {
+ 	case interval == 0:
+ 	case interval == -1:
+-		// A flood ping prints no per-reply lines, so only the summary is sent.
+-		// An endless flood is refused.
+-		if req.GetCount() == -1 {
+-			return "", nil, fmt.Errorf("a flood ping (interval -1) needs a count")
+-		}
+-		args = append(args, "-f")
++		return "", nil, fmt.Errorf("flood ping (interval -1) is not allowed")
++	case interval < minPingInterval:
++		return "", nil, fmt.Errorf("interval %dns is below the minimum of %dns", interval, minPingInterval)
+ 	default:
+-		if interval < minPingInterval {
+-			return "", nil, fmt.Errorf("interval %dns is below the minimum of %dns", interval, minPingInterval)
+-		}
+ 		args = append(args, "-i", nsToSeconds(interval))
+ 	}
+ 	if wait := req.GetWait(); wait != 0 {
+ 		if wait < 0 {
+ 			return "", nil, fmt.Errorf("invalid wait %d", wait)
+ 		}
++		if wait > maxPingWait {
++			return "", nil, fmt.Errorf("wait %dns exceeds the maximum of %dns", wait, maxPingWait)
++		}
+ 		args = append(args, "-W", nsToSeconds(wait))
+ 	}
+ 	if size := req.GetSize(); size != 0 {
+ 		if size < 0 || size > maxPingSize {
+-			return "", nil, fmt.Errorf("size %d is out of range 0-%d", size, maxPingSize)
++			return "", nil, fmt.Errorf("size %d is out of range 0-%d (9216 byte frames minus headers)", size, maxPingSize)
+ 		}
+ 		args = append(args, "-s", strconv.Itoa(int(size)))
+ 	}
+ 	if req.GetDoNotFragment() {
++		// iputils maps -M do to IP_MTU_DISCOVER=IP_PMTUDISC_DO for IPv4 and
++		// IPV6_MTU_DISCOVER=IPV6_PMTUDISC_DO for IPv6, so the same arguments
++		// prove the MTU for both.
+ 		args = append(args, "-M", "do")
+ 	}
+ 	if src := req.GetSource(); src != "" {
+@@ -109,6 +119,9 @@ func pingCommand(req *syspb.PingRequest) (string, []string, error) {
+ // pingParser turns ping output into PingResponses.
+ type pingParser struct {
+ 	summary *syspb.PingResponse
++	// A line reporting that the packet is too big for the path or the local
++	// interface, which is reported as an error instead of a zero-reply summary.
++	tooBig string
+ 	// Lines that are neither replies nor statistics, such as errors.
+ 	other []string
+ }
+@@ -155,8 +168,15 @@ func (p *pingParser) parse(line string) *syspb.PingResponse {
+ 		}
+ 		return nil
+ 	}
+-	if line = strings.TrimSpace(line); line != "" &&
+-		!strings.HasPrefix(line, "PING ") && !strings.HasPrefix(line, "--- ") {
++	line = strings.TrimSpace(line)
++	if line != "" && pingTooBigRe.MatchString(line) {
++		// Keep the first too-big report: later ones repeat the same MTU.
++		if p.tooBig == "" {
++			p.tooBig = line
++		}
++		return nil
++	}
++	if line != "" && !strings.HasPrefix(line, "PING ") && !strings.HasPrefix(line, "--- ") {
+ 		p.other = append(p.other, line)
+ 	}
+ 	return nil
+@@ -178,6 +198,9 @@ func HandlePing(req *syspb.PingRequest, stream syspb.System_PingServer) error {
+ 		}
+ 		return nil
+ 	})
++	if p.tooBig != "" {
++		return pingTooBigError(p.tooBig)
++	}
+ 	if err != nil {
+ 		return runError("ping", err)
+ 	}
+@@ -187,3 +210,12 @@ func HandlePing(req *syspb.PingRequest, stream syspb.System_PingServer) error {
+ 	}
+ 	return stream.Send(p.summary)
+ }
++
++// pingTooBigError reports a packet that did not fit, carrying the MTU from
++// ping's local error or from the remote ICMP message.
++func pingTooBigError(output string) error {
++	if m := pingMtuRe.FindStringSubmatch(output); m != nil {
++		return status.Errorf(codes.FailedPrecondition, "ping: packet too big for path, mtu = %s: %s", m[1], output)
++	}
++	return status.Errorf(codes.FailedPrecondition, "ping: packet too big for path: %s", output)
++}
