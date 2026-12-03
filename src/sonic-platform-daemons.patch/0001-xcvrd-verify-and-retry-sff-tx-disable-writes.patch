@@ -1,6 +1,6 @@
-From de255aedc3c0939c74bd163bed15a13066c1643b Mon Sep 17 00:00:00 2001
+From 2af4913e3ab29c38163b550780fef3db7af6c219 Mon Sep 17 00:00:00 2001
 From: Antigravity <noreply@google.com>
-Date: Thu, 3 Dec 2026 21:24:32 +0000
+Date: Thu, 3 Dec 2026 21:36:30 +0000
 Subject: [PATCH] xcvrd: verify and retry SFF TX-disable writes and serialize
  per-port I/O
 
@@ -9,14 +9,18 @@ Some SFF-8636 optical modules (e.g. Luxshare 100G AOC) apply byte-86
 write while returning I2C OK if another module access lands in that
 window (such as an optoe byte-127 page-select for a Page-3 DOM threshold
 read from SfpStateUpdateTask, or a back-to-back byte-93 lpmode write
-for the next breakout subport).
+for the next breakout subport). Forced repros can lose multiple lanes in
+a single 1x->4x DPB cycle (e.g. b86=0x08 or b86=0x03).
 
 1. In SffManagerTask, wrap api.tx_disable_channel() in
-   set_tx_disable_channel(), which sleeps briefly for the module to
-   apply byte 86 (10 ms), reads back byte 86 via
-   api.get_tx_disable_channel(), and retries up to 3 times (20 ms delay)
-   on write failure or read-back mismatch, logging a warning per retry
-   and an error if the write never sticks.
+   set_tx_disable_channel(), which sleeps 10 ms to settle, performs a
+   single light lower-page byte-86 read (direct TX_DISABLE_FIELD on
+   SFF-8636/8436 to avoid redundant upper-page offset-193 / byte-127
+   page-select accesses), verifies the whole TX-disable byte (including
+   desired bits from earlier sibling subports processed in the same
+   pass), and retries up to 3 times (20 ms delay) repairing all
+   mismatched lanes, logging a warning per retry and an error if it
+   never sticks.
 2. Add a per-physical-port reentrant lock common.get_pport_lock(pport)
    and hold it around transceiver I/O in SffManagerTask,
    post_port_sfp_info_to_db / SfpStateUpdateTask, DBUtils / DOMDBUtils /
@@ -24,25 +28,25 @@ for the next breakout subport).
    threads cannot interleave EEPROM page selects during the byte-86
    write + settle window.
 ---
- sonic-xcvrd/tests/test_sff_mgr_tx_disable.py  | 521 ++++++++++++++++++
+ sonic-xcvrd/tests/test_sff_mgr_tx_disable.py  | 639 ++++++++++++++++++
  sonic-xcvrd/tests/test_xcvrd.py               |   2 +
  sonic-xcvrd/xcvrd/dom/dom_mgr.py              |   6 +-
  sonic-xcvrd/xcvrd/dom/utilities/db/utils.py   |  13 +-
  .../dom/utilities/dom_sensor/db_utils.py      |   4 +-
  .../xcvrd/dom/utilities/status/db_utils.py    |   4 +-
  .../xcvrd/dom/utilities/vdm/db_utils.py       |   4 +-
- sonic-xcvrd/xcvrd/sff_mgr.py                  | 246 ++++++---
+ sonic-xcvrd/xcvrd/sff_mgr.py                  | 349 +++++++---
  sonic-xcvrd/xcvrd/xcvrd.py                    |  19 +-
  sonic-xcvrd/xcvrd/xcvrd_utilities/common.py   |  20 +
- 10 files changed, 745 insertions(+), 94 deletions(-)
+ 10 files changed, 965 insertions(+), 95 deletions(-)
  create mode 100644 sonic-xcvrd/tests/test_sff_mgr_tx_disable.py
 
 diff --git a/sonic-xcvrd/tests/test_sff_mgr_tx_disable.py b/sonic-xcvrd/tests/test_sff_mgr_tx_disable.py
 new file mode 100644
-index 0000000..3cdad9e
+index 0000000..15a74b1
 --- /dev/null
 +++ b/sonic-xcvrd/tests/test_sff_mgr_tx_disable.py
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,639 @@
 +"""Unit tests for SFF byte-86 TX-disable read-back verification, retry, and
 +per-physical-port locking in xcvrd."""
 +
@@ -340,6 +344,124 @@ index 0000000..3cdad9e
 +        self.assertEqual(len(api.write_calls), 6)
 +        self.assertEqual(logger.log_warning.call_count, 2)
 +        logger.log_error.assert_not_called()
++
++    def test_whole_byte_verify_catches_reverted_sibling_lane_and_repairs_both(self):
++        """Even if the bit just written looks right, a reverted sibling bit in
++        byte 86 must fail whole-byte verification and be repaired on retry."""
++        logger = MagicMock()
++        task = _make_task(logger=logger)
++
++        class RevertingSiblingApi(FakeSff8636Api):
++            def __init__(self):
++                super().__init__(initial_byte86=0x0E)  # lane 1 enabled, lanes 2-4 disabled
++                self._first = True
++
++            def tx_disable_channel(self, channel_mask, disable):
++                self.write_calls.append((channel_mask, disable))
++                if self._first:
++                    # Lane 2 enables (bit 1 -> 0), but lane 1 reverts (bit 0 -> 1):
++                    # byte 86 becomes 0x0D instead of 0x0C.
++                    self._first = False
++                    self.byte86 = 0x0D
++                    return True
++                if disable:
++                    self.byte86 |= (channel_mask & 0x0F)
++                else:
++                    self.byte86 &= ~(channel_mask & 0x0F)
++                return True
++
++        api = RevertingSiblingApi()
++        with patch('xcvrd.sff_mgr.time.sleep'):
++            ok = task.set_tx_disable_channel(
++                api, 'Ethernet113', 29, 0b0010, False,
++                expected_byte=0x0C, lane_mask=0x0F,
++            )
++
++        self.assertTrue(ok)
++        self.assertEqual(api.byte86, 0x0C)
++        # Attempt 1 wrote lane 2 (0b0010); attempt 2 saw 0x0D vs 0x0C and repaired lane 1 (0b0001).
++        self.assertEqual(api.write_calls, [(0b0010, False), (0b0001, False)])
++        self.assertEqual(logger.log_warning.call_count, 1)
++        logger.log_error.assert_not_called()
++
++    def test_task_worker_4x25g_breakout_recovers_multi_lane_loss(self):
++        """Reproduce multi-lane loss during 1x->4x DPB (e.g. sw2 repro losing
++        lanes 1+2 / lane 4): sibling drift via set_lpmode + dropped writes all
++        converge to byte 86 == 0x00."""
++        class MultiLaneDropApi(FakeSff8636Api):
++            def __init__(self):
++                super().__init__(initial_byte86=0x0F, drop_counts_by_mask={0b1000: 1})
++                self.lpmode_calls = 0
++
++            def set_lpmode(self, lpmode):
++                self.lpmode_calls += 1
++                # When subport 3 writes byte 93 (lpmode), simulate lanes 1+2
++                # reverting to disabled (b86 |= 0x03).
++                if self.lpmode_calls == 3:
++                    self.byte86 |= 0x03
++                return True
++
++        api = MultiLaneDropApi()
++        sfp = MagicMock()
++        sfp.get_presence.return_value = True
++        sfp.get_xcvr_api.return_value = api
++        chassis = MagicMock()
++        chassis.get_sfp.return_value = sfp
++        logger = MagicMock()
++        observer = MagicMock()
++        observer.handle_port_update_event.return_value = True
++
++        with patch('xcvrd.sff_mgr.PortChangeObserver', return_value=observer), \
++             patch('xcvrd.sff_mgr.time.sleep'):
++            task = _make_task(chassis=chassis, logger=logger)
++            for idx in range(4):
++                lport = f'Ethernet{112 + idx}'
++                evt = PortChangeEvent(
++                    lport, 29, 0, PortChangeEvent.PORT_SET,
++                    {
++                        'type': 'QSFP28 or later',
++                        'subport': str(idx + 1),
++                        'lanes': str(113 + idx),
++                        'admin_status': 'up',
++                        'host_tx_ready': 'true',
++                    },
++                )
++                task.on_port_update_event(evt)
++
++            task.task_stopping_event.is_set = MagicMock(
++                side_effect=[False, False, False, False, False, True]
++            )
++            task.task_worker()
++
++        self.assertEqual(api.byte86, 0x00)
++        # Subport 3 repaired reverted lanes 1+2 together with lane 3 (mask 0b0111),
++        # and subport 4 retried its dropped lane-4 write (mask 0b1000).
++        self.assertIn((0b0111, False), api.write_calls)
++        self.assertEqual(logger.log_warning.call_count, 1)
++        logger.log_error.assert_not_called()
++
++    def test_sff8636_light_readback_avoids_upper_page_reads(self):
++        """Read-back on Sff8636Api must issue a single lower-page byte-86 read
++        with zero upper-page (>= 128) / page-select accesses."""
++        from sonic_platform_base.sonic_xcvr.api.public.sff8636 import Sff8636Api
++        from sonic_platform_base.sonic_xcvr.codes.public.sff8636 import Sff8636Codes
++        from sonic_platform_base.sonic_xcvr.mem_maps.public.sff8636 import Sff8636MemMap
++        from sonic_platform_base.sonic_xcvr.xcvr_eeprom import XcvrEeprom
++
++        eeprom = bytearray(256)
++        eeprom[86] = 0x0C
++        reads = []
++
++        def reader(start, length):
++            reads.append((start, length))
++            return bytes(eeprom[start:start + length])
++
++        api = Sff8636Api(XcvrEeprom(reader, lambda *a: True, Sff8636MemMap(Sff8636Codes)))
++        task = _make_task()
++
++        val = task._read_tx_disable_byte(api)
++        self.assertEqual(val, 0x0C)
++        self.assertEqual(reads, [(86, 1)])
 +
 +
 +class TestPerPortLockSerialization(unittest.TestCase):
@@ -710,7 +832,7 @@ index 5138f9c..9e181a5 100644
                      self.logger.log_error(f"Post port vdm thresholds or flags to db failed for {logical_port_name} "
                                                   "as no vdm values found with flag_data {flag_data}")
 diff --git a/sonic-xcvrd/xcvrd/sff_mgr.py b/sonic-xcvrd/xcvrd/sff_mgr.py
-index b966044..08b48d8 100644
+index b966044..023038c 100644
 --- a/sonic-xcvrd/xcvrd/sff_mgr.py
 +++ b/sonic-xcvrd/xcvrd/sff_mgr.py
 @@ -8,6 +8,7 @@ try:
@@ -721,7 +843,18 @@ index b966044..08b48d8 100644
      import traceback
  
      from swsscommon import swsscommon
-@@ -69,6 +70,13 @@ class SffManagerTask(threading.Thread):
+@@ -15,7 +16,10 @@ try:
+     from .xcvrd_utilities.port_event_helper import PortChangeObserver
+     from .xcvrd_utilities.xcvr_table_helper import XcvrTableHelper
+     from .xcvrd_utilities import common
++    from sonic_platform_base.sonic_xcvr.api.public.sff8436 import Sff8436Api
+     from sonic_platform_base.sonic_xcvr.api.public.sff8472 import Sff8472Api
++    from sonic_platform_base.sonic_xcvr.api.public.sff8636 import Sff8636Api
++    from sonic_platform_base.sonic_xcvr.fields import consts as xcvr_consts
+ except ImportError as e:
+     raise ImportError(str(e) + " - required module not found")
+ 
+@@ -69,6 +73,13 @@ class SffManagerTask(threading.Thread):
      # Default number of lanes per physical port for QSFP28/QSFP+ transceiver
      DEFAULT_NUM_LANES_PER_PPORT = 4
  
@@ -735,32 +868,84 @@ index b966044..08b48d8 100644
      # Subscribe to below tables in Redis DB
      PORT_TBL_MAP = [
          {
-@@ -292,6 +300,93 @@ class SffManagerTask(threading.Thread):
+@@ -292,6 +303,145 @@ class SffManagerTask(threading.Thread):
              mask += (1 << i if flag else 0)
          return mask
  
-+    def set_tx_disable_channel(self, api, lport, pport, mask, disable):
-+        """Write TX disable for the lane mask, verify byte 86, and retry if needed.
++    def _read_tx_disable_byte(self, api):
++        """Read the raw TX-disable bitmask with minimal I2C traffic.
++
++        On SFF-8636/8436 modules, api.get_tx_disable_channel() re-reads offset
++        193 (upper page 00h, causing optoe to write page-select byte 127) on
++        every call even though TX-disable support was already verified. Reading
++        TX_DISABLE_FIELD directly performs a single lower-page byte-86 read.
++        """
++        if (isinstance(api, (Sff8636Api, Sff8436Api))
++                and getattr(api, 'xcvr_eeprom', None) is not None):
++            return api.xcvr_eeprom.read(xcvr_consts.TX_DISABLE_FIELD)
++        return api.get_tx_disable_channel()
++
++    def _apply_tx_disable_masks(self, api, clear_mask, set_mask):
++        """Apply enable (clear_mask) and/or disable (set_mask) writes."""
++        if clear_mask:
++            if not api.tx_disable_channel(clear_mask, False):
++                return False
++            if set_mask and self.TX_DISABLE_SETTLE_TIME_SEC > 0:
++                time.sleep(self.TX_DISABLE_SETTLE_TIME_SEC)
++        if set_mask:
++            if not api.tx_disable_channel(set_mask, True):
++                return False
++        return True
++
++    def set_tx_disable_channel(self, api, lport, pport, mask, disable,
++                               expected_byte=None, lane_mask=None):
++        """Write TX disable, verify the full byte 86, and retry if needed.
 +
 +        Args:
 +            api (XcvrApi): The XcvrApi instance for the transceiver.
 +            lport (str): Logical port name.
 +            pport (int): Physical port index.
-+            mask (int): Bitmask of lanes to modify.
++            mask (int): Bitmask of lanes to modify on the initial write.
 +            disable (bool): True to disable TX, False to enable TX.
++            expected_byte (int, optional): Expected full TX-disable bitmask
++                across all lanes after the write. When provided, verification
++                checks the whole byte (masked by lane_mask) so dropped or
++                reverted sibling lanes are also caught and repaired on retry.
++            lane_mask (int, optional): Bitmask of valid lanes for expected_byte
++                (defaults to all DEFAULT_NUM_LANES_PER_PPORT lanes).
 +
 +        Returns:
 +            bool: True if the write succeeded and read-back matched (or read-back
 +                  is unsupported), False if it failed after all retries.
 +        """
 +        action = "disable" if disable else "enable"
-+        expected_bits = mask if disable else 0
++        if expected_byte is not None:
++            check_mask = (
++                lane_mask if lane_mask is not None
++                else (1 << self.DEFAULT_NUM_LANES_PER_PPORT) - 1
++            )
++            check_expected = expected_byte & check_mask
++        else:
++            check_mask = mask
++            check_expected = mask if disable else 0
++
 +        total_attempts = 1 + self.TX_DISABLE_MAX_RETRIES
 +        last_observed = None
 +        last_write_ok = False
 +
 +        for attempt in range(1, total_attempts + 1):
-+            last_write_ok = bool(api.tx_disable_channel(mask, disable))
++            if (attempt > 1 and expected_byte is not None
++                    and isinstance(last_observed, int)
++                    and not isinstance(last_observed, bool)):
++                clear_mask = (last_observed & ~check_expected) & check_mask
++                set_mask = (~last_observed & check_expected) & check_mask
++                if clear_mask or set_mask:
++                    last_write_ok = self._apply_tx_disable_masks(api, clear_mask, set_mask)
++                else:
++                    last_write_ok = bool(api.tx_disable_channel(mask, disable))
++            else:
++                last_write_ok = bool(api.tx_disable_channel(mask, disable))
++
 +            if not last_write_ok:
 +                if attempt < total_attempts:
 +                    self.log_warning(
@@ -777,7 +962,7 @@ index b966044..08b48d8 100644
 +                time.sleep(self.TX_DISABLE_SETTLE_TIME_SEC)
 +
 +            try:
-+                observed = api.get_tx_disable_channel()
++                observed = self._read_tx_disable_byte(api)
 +            except (AttributeError, NotImplementedError):
 +                return True
 +
@@ -786,7 +971,7 @@ index b966044..08b48d8 100644
 +
 +            last_observed = observed
 +            if (isinstance(observed, int) and not isinstance(observed, bool)
-+                    and (observed & mask) == expected_bits):
++                    and (observed & check_mask) == check_expected):
 +                return True
 +
 +            if attempt < total_attempts:
@@ -797,9 +982,9 @@ index b966044..08b48d8 100644
 +                )
 +                self.log_warning(
 +                    "{} (pport {}): TX {} verification mismatch for lanes mask {} "
-+                    "(expected bits {}, got byte86={}, attempt {}/{}), retrying".format(
-+                        lport, pport, action, bin(mask), hex(expected_bits),
-+                        obs_str, attempt, total_attempts
++                    "(expected byte86={}, got byte86={}, check_mask={}, attempt {}/{}), retrying".format(
++                        lport, pport, action, bin(mask), hex(check_expected),
++                        obs_str, hex(check_mask), attempt, total_attempts
 +                    )
 +                )
 +                if self.TX_DISABLE_RETRY_DELAY_SEC > 0:
@@ -819,9 +1004,9 @@ index b966044..08b48d8 100644
 +            )
 +            self.log_error(
 +                "{} (pport {}): TX {} with lanes mask: {} did not stick after {} attempts "
-+                "(expected bits {}, last byte86={})".format(
++                "(expected byte86={}, last byte86={}, check_mask={})".format(
 +                    lport, pport, action, bin(mask), total_attempts,
-+                    hex(expected_bits), obs_str
++                    hex(check_expected), obs_str, hex(check_mask)
 +                )
 +            )
 +        return False
@@ -829,7 +1014,19 @@ index b966044..08b48d8 100644
      def enable_high_power_class(self, xcvr_api, lport):
          """
          Enable high power class for the transceiver.
-@@ -386,21 +481,22 @@ class SffManagerTask(threading.Thread):
+@@ -364,6 +514,11 @@ class SffManagerTask(threading.Thread):
+                 # In the case of no real update, go back to the beginning of the loop
+                 continue
+ 
++            # Track desired TX-disable bits per physical port across logical
++            # ports processed in this pass so whole-byte verification also
++            # catches and repairs any earlier sibling lane that drifted.
++            pport_desired = {}
++
+             for lport in self.port_dict:
+                 if self.task_stopping_event.is_set():
+                     break
+@@ -386,21 +541,22 @@ class SffManagerTask(threading.Thread):
                      continue
  
                  # double-check the HW presence before moving forward
@@ -866,7 +1063,7 @@ index b966044..08b48d8 100644
  
                  # Proceed only for non-cmis transceiver
                  if common.is_cmis_api(api):
-@@ -457,75 +553,73 @@ class SffManagerTask(threading.Thread):
+@@ -457,75 +613,114 @@ class SffManagerTask(threading.Thread):
                      data[self.HOST_TX_READY], host_tx_ready_changed,
                      data[self.ADMIN_STATUS], admin_status_changed))
  
@@ -902,12 +1099,12 @@ index b966044..08b48d8 100644
 -                except (AttributeError, NotImplementedError):
 -                    # Skip if these essential routines are not available
 -                    continue
--
--                if xcvr_inserted or (admin_status_changed and data[self.ADMIN_STATUS] == "up"):
--                    self.enable_high_power_class(api, lport)
 +                    if xcvr_inserted or (admin_status_changed and data[self.ADMIN_STATUS] == "up"):
 +                        self.enable_high_power_class(api, lport)
  
+-                if xcvr_inserted or (admin_status_changed and data[self.ADMIN_STATUS] == "up"):
+-                    self.enable_high_power_class(api, lport)
+-
 -                    if api.get_lpmode_support():
 -                        set_lp_success = (
 -                            sfp.set_lpmode(False)
@@ -937,36 +1134,7 @@ index b966044..08b48d8 100644
                      if active_lanes is None:
 -                        self.log_error("{}: skipping sff_mgr due to "
 -                                       "failing to get active lanes".format(lport))
-+                        active_lanes = self.get_active_lanes_for_lport(lport, subport_idx,
-+                                                                   len(lanes_list),
-+                                                                   self.DEFAULT_NUM_LANES_PER_PPORT)
-+                        if active_lanes is None:
-+                            self.log_error("{}: skipping sff_mgr due to "
-+                                           "failing to get active lanes".format(lport))
-+                            continue
-+                        # Save active_lanes in self.port_dict
-+                        self.port_dict[lport]['active_lanes'] = active_lanes
-+
-+                    # Only turn on TX if both host_tx_ready is true and admin_status is up
-+                    target_tx_disable_flag = not (data[self.HOST_TX_READY] == 'true'
-+                                                  and data[self.ADMIN_STATUS] == 'up')
-+                    # get_tx_disable API returns an array of bool, with tx_disable flag on each lane.
-+                    # True means tx disabled; False means tx enabled.
-+                    cur_tx_disable_array = api.get_tx_disable()
-+                    if cur_tx_disable_array is None:
-+                        self.log_error("{}: Failed to get current tx_disable value".format(lport))
-+                        # If reading current tx_disable/enable value failed (could be due to
-+                        # read error), then set this variable to the opposite value of
-+                        # target_tx_disable_flag, to let detla array to be True on
-+                        # all the interested lanes, to try best-effort TX disable/enable.
-+                        cur_tx_disable_array = [not target_tx_disable_flag] * self.DEFAULT_NUM_LANES_PER_PPORT
-+                    # Get an array of bool, where it's True only on the lanes that need change.
-+                    delta_array = self.calculate_tx_disable_delta_array(cur_tx_disable_array,
-+                                                                        target_tx_disable_flag, active_lanes)
-+                    mask = self.convert_bool_array_to_bit_mask(delta_array)
-+                    if mask == 0:
-+                        self.log_notice("{}: No change is needed for tx_disable value".format(lport))
-                         continue
+-                        continue
 -                    # Save active_lanes in self.port_dict
 -                    self.port_dict[lport]['active_lanes'] = active_lanes
 -
@@ -996,9 +1164,80 @@ index b966044..08b48d8 100644
 -                else:
 -                    self.log_error("{}: Failed to {} TX with lanes mask: {}".format(
 -                        lport, "disable" if target_tx_disable_flag else "enable", bin(mask)))
-+                    if self.set_tx_disable_channel(api, lport, pport, mask, target_tx_disable_flag):
-+                        self.log_notice("{}: TX was {} with lanes mask: {}".format(
-+                            lport, "disabled" if target_tx_disable_flag else "enabled", bin(mask)))
++                        active_lanes = self.get_active_lanes_for_lport(lport, subport_idx,
++                                                                   len(lanes_list),
++                                                                   self.DEFAULT_NUM_LANES_PER_PPORT)
++                        if active_lanes is None:
++                            self.log_error("{}: skipping sff_mgr due to "
++                                           "failing to get active lanes".format(lport))
++                            continue
++                        # Save active_lanes in self.port_dict
++                        self.port_dict[lport]['active_lanes'] = active_lanes
++
++                    # Only turn on TX if both host_tx_ready is true and admin_status is up
++                    target_tx_disable_flag = not (data[self.HOST_TX_READY] == 'true'
++                                                  and data[self.ADMIN_STATUS] == 'up')
++                    # get_tx_disable API returns an array of bool, with tx_disable flag on each lane.
++                    # True means tx disabled; False means tx enabled.
++                    cur_tx_disable_array = api.get_tx_disable()
++                    if cur_tx_disable_array is None:
++                        self.log_error("{}: Failed to get current tx_disable value".format(lport))
++                        # If reading current tx_disable/enable value failed (could be due to
++                        # read error), then set this variable to the opposite value of
++                        # target_tx_disable_flag, to let detla array to be True on
++                        # all the interested lanes, to try best-effort TX disable/enable.
++                        cur_tx_disable_array = [not target_tx_disable_flag] * self.DEFAULT_NUM_LANES_PER_PPORT
++                        delta_array = self.calculate_tx_disable_delta_array(cur_tx_disable_array,
++                                                                            target_tx_disable_flag, active_lanes)
++                        mask = self.convert_bool_array_to_bit_mask(delta_array)
++                        if mask == 0:
++                            self.log_notice("{}: No change is needed for tx_disable value".format(lport))
++                            continue
++                        if self.set_tx_disable_channel(api, lport, pport, mask, target_tx_disable_flag):
++                            self.log_notice("{}: TX was {} with lanes mask: {}".format(
++                                lport, "disabled" if target_tx_disable_flag else "enabled", bin(mask)))
++                    else:
++                        lane_mask = (1 << len(cur_tx_disable_array)) - 1
++                        cur_byte = self.convert_bool_array_to_bit_mask(cur_tx_disable_array) & lane_mask
++                        active_mask = self.convert_bool_array_to_bit_mask(active_lanes) & lane_mask
++
++                        prev_mask, prev_val = pport_desired.get(pport, (0, 0))
++                        prev_mask &= lane_mask
++                        expected_byte = (cur_byte & ~prev_mask) | (prev_val & prev_mask)
++                        if target_tx_disable_flag:
++                            expected_byte |= active_mask
++                        else:
++                            expected_byte &= ~active_mask
++                        expected_byte &= lane_mask
++
++                        new_mask = prev_mask | active_mask
++                        new_val = (prev_val & ~active_mask) | (active_mask if target_tx_disable_flag else 0)
++                        pport_desired[pport] = (new_mask, new_val & lane_mask)
++
++                        clear_mask = (cur_byte & ~expected_byte) & lane_mask
++                        set_mask = (~cur_byte & expected_byte) & lane_mask
++                        if clear_mask == 0 and set_mask == 0:
++                            self.log_notice("{}: No change is needed for tx_disable value".format(lport))
++                            continue
++
++                        if target_tx_disable_flag and set_mask:
++                            write_mask = set_mask
++                            write_disable = True
++                        elif (not target_tx_disable_flag) and clear_mask:
++                            write_mask = clear_mask
++                            write_disable = False
++                        elif clear_mask:
++                            write_mask = clear_mask
++                            write_disable = False
++                        else:
++                            write_mask = set_mask
++                            write_disable = True
++
++                        if self.set_tx_disable_channel(
++                                api, lport, pport, write_mask, write_disable,
++                                expected_byte=expected_byte, lane_mask=lane_mask):
++                            self.log_notice("{}: TX was {} with lanes mask: {}".format(
++                                lport, "disabled" if write_disable else "enabled", bin(write_mask)))
  
              # Take a snapshot for port_dict, this will be used to calculate diff
              # later in the while loop to determine if there's really a value
