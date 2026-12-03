@@ -167,6 +167,7 @@ list :
 include $(RULES_PATH)/config
 -include $(RULES_PATH)/config.organization
 -include $(RULES_PATH)/config.user
+include $(RULES_PATH)/low-memory-profile.mk
 
 ifneq ($(strip $(SONIC_EXTRA_EXPORT_VARS)),)
 export $(SONIC_EXTRA_EXPORT_VARS)
