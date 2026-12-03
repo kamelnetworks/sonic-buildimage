@@ -1,6 +1,6 @@
-From ff264434dc942a8f406148e6620ef51ba8881fae Mon Sep 17 00:00:00 2001
+From 6fcf898870e2800345868d25521d6df6c36125cb Mon Sep 17 00:00:00 2001
 From: Antigravity <noreply@google.com>
-Date: Thu, 3 Dec 2026 21:44:54 +0000
+Date: Thu, 3 Dec 2026 21:46:40 +0000
 Subject: [PATCH] xcvrd: verify and retry SFF TX-disable writes and serialize
  per-port I/O
 
@@ -12,51 +12,53 @@ restart:
   (e.g. optoe byte-127 page-select for a Page-3 DOM threshold read from
   SfpStateUpdateTask, or a back-to-back byte-93 lpmode write). Multiple
   lanes can be lost in one 1x->4x DPB cycle (e.g. b86=0x08 or 0x03).
-- Byte-86 reads can transiently return 0xff (reserved bits 4-7 set).
-  Sff8636Api.get_tx_disable() / xcvr_eeprom.read(TX_DISABLE_FIELD) mask
-  away bits 4-7 (turning 0xff into 0x0f / [True]*4), and
-  Sff8636Api.tx_disable_channel() performs a read-modify-write from that
-  read, writing garbage-derived values.
+- Byte-86 reads return 0xff (reserved bits 4-7 set) transiently and for
+  ~0.5 s right after a parent 1x TX disable. Sff8636Api.get_tx_disable()
+  / xcvr_eeprom.read(TX_DISABLE_FIELD) mask away bits 4-7 (turning 0xff
+  into 0x0f / [True]*4), and Sff8636Api.tx_disable_channel() performs a
+  read-modify-write from that read, writing garbage-derived values.
 
 1. Read raw 8-bit byte 86 directly via xcvr_eeprom.read_raw() on
    Sff8636Api/Sff8436Api (single lower-page read, preserving bits 4-7,
    avoiding upper-page offset-193 / byte-127 page selects).
 2. Treat any read with reserved bits set (bits 4-7 on SFF-8636, e.g.
    0xff / 0xf0) or a read error (None / short read) as INVALID: re-read
-   with bounded delay (4 retries x 25 ms) and NEVER write from an
-   invalid read.
-3. Write the intended full byte-86 value directly via
-   xcvr_eeprom.write(TX_DISABLE_FIELD, expected_byte & lane_mask) on
-   Sff8636Api/Sff8436Api instead of doing a read-modify-write from a
+   with bounded delay (up to 20 reads spaced 50 ms apart, ~0.95 s window
+   to tolerate the ~0.5 s post-1x-TX-disable 0xff period while keeping
+   I2C reads light) and NEVER write from an invalid read.
+3. Write the intended full byte-86 value (modifying only the active-lane
+   bits from the last valid read plus already-committed sibling bits)
+   directly via xcvr_eeprom.write(TX_DISABLE_FIELD, ...) on
+   Sff8636Api/Sff8436Api instead of a read-modify-write from a
    possibly-invalid read.
-4. After settling (10 ms), verify the whole TX-disable byte (including
-   desired bits from earlier sibling subports processed in the same
-   pass) and only re-write (up to 3 retries x 20 ms) when a VALID read
-   shows wrong bits, logging warnings on retry and an error on failure.
+4. After settling (10 ms), verify the whole TX-disable byte with a valid
+   read and only re-write (max 5 writes: 1 + 4 retries, 20 ms delay)
+   when a valid read shows wrong bits, logging warnings on retry,
+   notice when verified after retries, and error on failure.
 5. Add per-physical-port RLock common.get_pport_lock(pport) around
    transceiver I/O in SffManagerTask, post_port_sfp_info_to_db /
    SfpStateUpdateTask, DBUtils / DOMDBUtils / StatusDBUtils / VDMDBUtils,
    and DomInfoUpdateTask to serialize concurrent module accesses.
 ---
- sonic-xcvrd/tests/test_sff_mgr_tx_disable.py  | 842 ++++++++++++++++++
+ sonic-xcvrd/tests/test_sff_mgr_tx_disable.py  | 876 ++++++++++++++++++
  sonic-xcvrd/tests/test_xcvrd.py               |   4 +
  sonic-xcvrd/xcvrd/dom/dom_mgr.py              |   6 +-
  sonic-xcvrd/xcvrd/dom/utilities/db/utils.py   |  13 +-
  .../dom/utilities/dom_sensor/db_utils.py      |   4 +-
  .../xcvrd/dom/utilities/status/db_utils.py    |   4 +-
  .../xcvrd/dom/utilities/vdm/db_utils.py       |   4 +-
- sonic-xcvrd/xcvrd/sff_mgr.py                  | 436 +++++++--
+ sonic-xcvrd/xcvrd/sff_mgr.py                  | 445 +++++++--
  sonic-xcvrd/xcvrd/xcvrd.py                    |  19 +-
  sonic-xcvrd/xcvrd/xcvrd_utilities/common.py   |  20 +
- 10 files changed, 1258 insertions(+), 94 deletions(-)
+ 10 files changed, 1301 insertions(+), 94 deletions(-)
  create mode 100644 sonic-xcvrd/tests/test_sff_mgr_tx_disable.py
 
 diff --git a/sonic-xcvrd/tests/test_sff_mgr_tx_disable.py b/sonic-xcvrd/tests/test_sff_mgr_tx_disable.py
 new file mode 100644
-index 0000000..51a7dbf
+index 0000000..d9d3185
 --- /dev/null
 +++ b/sonic-xcvrd/tests/test_sff_mgr_tx_disable.py
-@@ -0,0 +1,842 @@
+@@ -0,0 +1,876 @@
 +"""Unit tests for SFF byte-86 TX-disable read-back verification, retry, and
 +per-physical-port locking in xcvrd."""
 +
@@ -218,8 +220,10 @@ index 0000000..51a7dbf
 +            msg = call.args[0]
 +            self.assertIn('Ethernet113', msg)
 +            self.assertIn('pport 29', msg)
-+            self.assertIn('mismatch', msg)
++            self.assertIn('not applied', msg)
 +        logger.log_error.assert_not_called()
++        logger.log_notice.assert_called_once()
++        self.assertIn('verified after 3 attempts', logger.log_notice.call_args.args[0])
 +        # 3 settle sleeps + 2 retry delays
 +        self.assertEqual(mock_sleep.call_count, 5)
 +
@@ -492,6 +496,38 @@ index 0000000..51a7dbf
 +        self.assertEqual(tx_writes, [])
 +        logger.log_error.assert_called_once()
 +        self.assertIn('skipping write', logger.log_error.call_args.args[0])
++
++    def test_post_1x_tx_disable_half_second_0xff_window_tolerated(self):
++        """Lab finding: module returns 0xff for ~0.5 s right after a parent 1x
++        TX disable; validity window must tolerate > 0.5 s and max 5 writes."""
++        logger = MagicMock()
++        task = _make_task(logger=logger)
++
++        # Verify timing bounds explicitly: > 0.5 s read validity window, max 5 writes.
++        read_window = task.TX_DISABLE_READ_MAX_RETRIES * task.TX_DISABLE_READ_RETRY_DELAY_SEC
++        self.assertGreaterEqual(read_window, 0.75)
++        self.assertEqual(1 + task.TX_DISABLE_MAX_RETRIES, 5)
++
++        # Simulate ~0.6 s of 0xff (12 invalid reads at 50 ms) followed by valid 0x0e,
++        # then a natural drop (valid read back 0x0e -> retry -> valid 0x0c).
++        api = MagicMock()
++        api.tx_disable_channel.return_value = True
++        api.get_tx_disable_channel.side_effect = [0xFF] * 12 + [0x0E, 0x0C]
++
++        with patch('xcvrd.sff_mgr.time.sleep'):
++            ok = task.set_tx_disable_channel(
++                api, 'Ethernet113', 29, 0b0010, False,
++                expected_byte=0x0C, lane_mask=0x0F,
++            )
++
++        self.assertTrue(ok)
++        # Attempt 1 saw 12x 0xff (re-reads only) then valid 0x0e (mismatch) ->
++        # attempt 2 wrote and read back valid 0x0c.
++        self.assertEqual(api.tx_disable_channel.call_count, 2)
++        self.assertEqual(api.get_tx_disable_channel.call_count, 14)
++        logger.log_error.assert_not_called()
++        logger.log_notice.assert_called_once()
++        self.assertIn('verified after 2 attempts', logger.log_notice.call_args.args[0])
 +
 +    def test_readback_unsupported_accepts_write_without_retry(self):
 +        for behavior in (
@@ -1061,7 +1097,7 @@ index 5138f9c..9e181a5 100644
                      self.logger.log_error(f"Post port vdm thresholds or flags to db failed for {logical_port_name} "
                                                   "as no vdm values found with flag_data {flag_data}")
 diff --git a/sonic-xcvrd/xcvrd/sff_mgr.py b/sonic-xcvrd/xcvrd/sff_mgr.py
-index b966044..a23809c 100644
+index b966044..d44a021 100644
 --- a/sonic-xcvrd/xcvrd/sff_mgr.py
 +++ b/sonic-xcvrd/xcvrd/sff_mgr.py
 @@ -8,6 +8,7 @@ try:
@@ -1083,18 +1119,21 @@ index b966044..a23809c 100644
  except ImportError as e:
      raise ImportError(str(e) + " - required module not found")
  
-@@ -69,6 +73,20 @@ class SffManagerTask(threading.Thread):
+@@ -69,6 +73,23 @@ class SffManagerTask(threading.Thread):
      # Default number of lanes per physical port for QSFP28/QSFP+ transceiver
      DEFAULT_NUM_LANES_PER_PPORT = 4
  
 +    # SFF-8636 byte-86 (TX disable) read-back verification and retry tuning.
 +    # Some optical modules apply byte-86 writes 1-3 ms asynchronously and
 +    # silently drop the pending write if another I2C access lands in that window,
-+    # and may transiently return 0xff (reserved bits 4-7 set) on byte-86 reads.
++    # and may return 0xff (reserved bits 4-7 set) for ~0.5 s after a parent 1x
++    # TX disable. Up to 20 reads spaced 50 ms apart (~0.95 s window) tolerates
++    # that 0xff period while keeping I2C traffic light; max 5 writes (1 + 4
++    # retries) recovers from dropped writes once valid reads resume.
 +    TX_DISABLE_SETTLE_TIME_SEC = 0.01
-+    TX_DISABLE_READ_MAX_RETRIES = 4
-+    TX_DISABLE_READ_RETRY_DELAY_SEC = 0.025
-+    TX_DISABLE_MAX_RETRIES = 3
++    TX_DISABLE_READ_MAX_RETRIES = 19
++    TX_DISABLE_READ_RETRY_DELAY_SEC = 0.05
++    TX_DISABLE_MAX_RETRIES = 4
 +    TX_DISABLE_RETRY_DELAY_SEC = 0.02
 +
 +    _READ_VALID = 'valid'
@@ -1104,7 +1143,7 @@ index b966044..a23809c 100644
      # Subscribe to below tables in Redis DB
      PORT_TBL_MAP = [
          {
-@@ -292,6 +310,218 @@ class SffManagerTask(threading.Thread):
+@@ -292,6 +313,224 @@ class SffManagerTask(threading.Thread):
              mask += (1 << i if flag else 0)
          return mask
  
@@ -1290,15 +1329,21 @@ index b966044..a23809c 100644
 +
 +            last_valid_observed = observed
 +            if (observed & check_mask) == check_expected:
++                if attempt > 1:
++                    self.log_notice(
++                        "{} (pport {}): TX {} lanes mask {} verified after {} attempts "
++                        "(byte86={})".format(
++                            lport, pport, action, bin(mask), attempt, hex(observed)
++                        )
++                    )
 +                return True
 +
 +            if attempt < total_attempts:
 +                self.log_warning(
-+                    "{} (pport {}): TX {} verification mismatch for lanes mask {} "
-+                    "(expected byte86={}, got valid byte86={}, check_mask={}, "
-+                    "attempt {}/{}), retrying".format(
-+                        lport, pport, action, bin(mask), hex(check_expected),
-+                        hex(observed), hex(check_mask), attempt, total_attempts
++                    "{} (pport {}): TX {} lanes mask {} not applied on attempt {}/{} "
++                    "(expected byte86={}, valid read back {}, check_mask={}), retrying".format(
++                        lport, pport, action, bin(mask), attempt, total_attempts,
++                        hex(check_expected), hex(observed), hex(check_mask)
 +                    )
 +                )
 +                if self.TX_DISABLE_RETRY_DELAY_SEC > 0:
@@ -1323,7 +1368,7 @@ index b966044..a23809c 100644
      def enable_high_power_class(self, xcvr_api, lport):
          """
          Enable high power class for the transceiver.
-@@ -364,6 +594,11 @@ class SffManagerTask(threading.Thread):
+@@ -364,6 +603,11 @@ class SffManagerTask(threading.Thread):
                  # In the case of no real update, go back to the beginning of the loop
                  continue
  
@@ -1335,7 +1380,7 @@ index b966044..a23809c 100644
              for lport in self.port_dict:
                  if self.task_stopping_event.is_set():
                      break
-@@ -386,21 +621,22 @@ class SffManagerTask(threading.Thread):
+@@ -386,21 +630,22 @@ class SffManagerTask(threading.Thread):
                      continue
  
                  # double-check the HW presence before moving forward
@@ -1372,7 +1417,7 @@ index b966044..a23809c 100644
  
                  # Proceed only for non-cmis transceiver
                  if common.is_cmis_api(api):
-@@ -457,75 +693,123 @@ class SffManagerTask(threading.Thread):
+@@ -457,75 +702,123 @@ class SffManagerTask(threading.Thread):
                      data[self.HOST_TX_READY], host_tx_ready_changed,
                      data[self.ADMIN_STATUS], admin_status_changed))
  
