@@ -1,0 +1,8 @@
+Patches applied to src/sonic-platform-daemons during the sonic-xcvrd wheel build
+(wired via $(SONIC_XCVRD_PY*)_PATCH_ROOT in rules/sonic-xcvrd.mk and slave.mk).
+
+0001-xcvrd-verify-and-retry-sff-tx-disable-writes.patch
+  Verify SFF-8636 byte-86 (TX disable) writes in xcvrd's SffManagerTask by
+  waiting briefly and reading back via api.get_tx_disable_channel(), retrying
+  with warning/error logging if a write does not stick, and serialize
+  per-physical-port transceiver I/O across xcvrd threads (#237).
