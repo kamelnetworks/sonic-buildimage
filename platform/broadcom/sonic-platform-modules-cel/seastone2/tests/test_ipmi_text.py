@@ -206,7 +206,7 @@ class _FakeStdout:
         if transaction is None:
             transaction = getattr(self._owner, 'scan_line_delay', 0.0)
         if (clock is not None and transaction and self._exec_delay and
-                not line.startswith('seastone2-sensor-')):
+                not line.startswith('seastone2-')):
             clock.advance(transaction)
         return line
 
@@ -238,6 +238,7 @@ def ipmi():
     helper.clear_cache()
     with patch.object(subprocess, 'getstatusoutput', fake), \
             patch.object(subprocess, 'Popen', fake.popen), \
+            patch.object(helper, '_direct_ipmi', None), \
             patch.object(helper, 'CACHE_TTLS', ()):
         yield fake
 
