@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Thu, 3 Dec 2026 07:20:00 +0000
+Subject: [PATCH] config interface breakout: verify the ports it deletes and adds
+
+A port the SAI refused never gets an ASIC OID. The deletion check looked
+such a port up in COUNTERS_PORT_NAME_MAP, raised KeyError, and treated it
+as still present, so a corrective breakout waited 60 s and then left
+CONFIG_DB without the old rows or the new one (#234). Treat a port with no
+OID as already deleted.
+
+After writing the added ports nothing checked that they reached ASIC_DB,
+so the CLI returned 0 when the SAI refused children (#236). Wait, bounded,
+until every added port has an ASIC OID or STATE_DB PORT_TABLE
+create_status=failed, and fail the breakout naming the refused ports.
+
+Fixes kamelnetworks/sonic-buildimage#234
+Fixes kamelnetworks/sonic-buildimage#236
+---
+ config/config_mgmt.py           | 100 +++++++++++++++++++++++++
+ tests/config_dpb_asicdb_test.py | 159 ++++++++++++++++++++++++++++++++++++++++
+ tests/config_dpb_test.py        |   1 +
+ tests/config_mgmt_test.py       |   1 +
+ 4 files changed, 261 insertions(+)
+diff --git a/config/config_mgmt.py b/config/config_mgmt.py
+index b8139c8..3002e93 100644
+--- a/config/config_mgmt.py
++++ b/config/config_mgmt.py
+@@ -364,6 +364,15 @@ class ConfigMgmtDPB(ConfigMgmt):
+             # connect to ASIC DB,
+             db.connect(db.ASIC_DB)
+             for port in ports:
++                if port not in portMap:
++                    # A port that never got an ASIC OID (for example because
++                    # the SAI refused it and sonic-swss marked it
++                    # create_status=failed) cannot be in ASIC DB, so it is
++                    # already deleted (#234). Do not treat the missing map
++                    # entry as a wait/failure.
++                    self.sysLog(msg='Port {} has no ASIC OID, '\
++                        'treat as deleted'.format(port))
++                    continue
+                 key = self.oidKey + portMap[port]
+                 if self._checkKeyinAsicDB(key, db) == True:
+                     return False
+@@ -411,6 +420,93 @@ class ConfigMgmtDPB(ConfigMgmt):
+ 
+         return True
+ 
++    def _checkAddedPortsInAsicDb(self, db, ports, portMap):
++        '''
++        Check ASIC and STATE DB for the ports that were just added.
++
++        A port is settled once it has an ASIC OID, or once sonic-swss marked
++        it refused with STATE_DB PORT_TABLE create_status=failed (#236). A
++        refused port has no ASIC OID.
++
++        Parameters:
++            db (SonicV2Connector): database.
++            ports (list): added ports.
++            portMap (dict): port to OID map.
++
++        Returns:
++            (done, failed, pending) (tuple)[bool, list, list]: all ports
++            settled, ports refused by the SAI, and ports still missing.
++        '''
++        failed = list()
++        pending = list()
++        try:
++            db.connect(db.STATE_DB)
++            for port in ports:
++                if port in portMap:
++                    continue
++                createStatus = db.get(db.STATE_DB, \
++                    'PORT_TABLE|{}'.format(port), 'create_status')
++                if createStatus == 'failed':
++                    failed.append(port)
++                else:
++                    pending.append(port)
++        except Exception as e:
++            self.sysLog(doPrint=True, logLevel=syslog.LOG_ERR, msg=str(e))
++            raise e
++
++        return not pending, failed, pending
++
++    def _verifyAddedPortsInAsicDb(self, db, ports, timeout):
++        '''
++        Verify in ASIC DB that the added ports were created, Keep on trying
++        till timeout period. A port the SAI refused never gets an ASIC OID;
++        sonic-swss marks it STATE_DB PORT_TABLE create_status=failed, which
++        also settles the wait. Such a port fails the breakout and is named in
++        the error (#236).
++
++        Parameters:
++            db (SonicV2Connector): database.
++            ports (list): added ports to check in ASIC DB.
++            timeout (int): timeout period
++
++        Returns:
++            (bool)
++        '''
++        self.sysLog(doPrint=True, msg="Verify Port Addition in Asic DB, Wait...")
++        failed = list()
++        pending = list(ports)
++        try:
++            for waitTime in range(timeout):
++                self.sysLog(logLevel=syslog.LOG_DEBUG, msg='Check Asic DB: {} \
++                    try'.format(waitTime+1))
++                # Re-read the OID map: the added ports get their OIDs while
++                # this waits, not before writeConfigDB().
++                portMap, _ = port_util.get_interface_oid_map(db)
++                done, failed, pending = self._checkAddedPortsInAsicDb( \
++                    db, ports, portMap)
++                if done:
++                    break
++                tsleep(1)
++
++            if failed or pending:
++                msg = "Ports not created in ASIC DB after {} secs".format( \
++                    timeout)
++                if failed:
++                    msg += ", refused by the SAI (create_status=failed): {}"\
++                        .format(', '.join(failed))
++                if pending:
++                    msg += ", no ASIC OID or create_status: {}".format( \
++                        ', '.join(pending))
++                self.sysLog(syslog.LOG_CRIT, "!!!  Critical Failure, Ports \
++                    are not Added in ASIC DB, Bail Out  !!!", doPrint=True)
++                raise Exception(msg)
++
++        except Exception as e:
++            self.sysLog(doPrint=True, logLevel=syslog.LOG_ERR, msg=str(e))
++            raise e
++
++        return True
++
+     def breakOutPort(self, delPorts=list(), portJson=dict(), force=False, \
+             loadDefConfig=True):
+         '''
+@@ -462,6 +558,10 @@ class ConfigMgmtDPB(ConfigMgmt):
+             self._verifyAsicDB(db=dataBase, ports=delPorts, portMap=if_name_map, \
+                 timeout=MAX_WAIT)
+             self.writeConfigDB(addConfigtoLoad)
++            # Verify in Asic DB that every added port was created, or that
++            # sonic-swss marked it refused (STATE_DB create_status=failed).
++            self._verifyAddedPortsInAsicDb(db=dataBase, \
++                ports=list(portJson['PORT'].keys()), timeout=MAX_WAIT)
+ 
+         except Exception as e:
+             self.sysLog(doPrint=True, logLevel=syslog.LOG_ERR, msg=str(e))
+diff --git a/tests/config_dpb_asicdb_test.py b/tests/config_dpb_asicdb_test.py
+new file mode 100644
+index 0000000..43bcbb1
+--- /dev/null
++++ b/tests/config_dpb_asicdb_test.py
+@@ -0,0 +1,159 @@
++'''
++Dynamic Port Breakout: verify the ports that breakOutPort() deletes and adds.
++
++The old ports are deleted before the new ones are written. A port the SAI
++refused never got an ASIC OID, so it must count as deleted instead of making
++the deletion wait fail (#234). After adding the new ports, each one must get
++an ASIC OID or be marked STATE_DB PORT_TABLE create_status=failed; a refused
++port must fail the breakout and be named in the error (#236).
++'''
++import os
++from unittest import mock
++
++import pytest
++from utilities_common.general import load_module_from_source
++
++config_mgmt_py_path = os.path.join(os.path.dirname(__file__), '..', 'config', 'config_mgmt.py')
++config_mgmt = load_module_from_source('config_mgmt_dpb_asicdb', config_mgmt_py_path)
++
++OID = '0000000000000001'
++
++
++class MockDb(object):
++    ASIC_DB = 'ASIC_DB'
++    STATE_DB = 'STATE_DB'
++
++    def __init__(self, asicKeys=(), createStatus=None):
++        self.asicKeys = set(asicKeys)
++        self.createStatus = createStatus or {}
++        self.connected = list()
++
++    def connect(self, db, retry_on=True):
++        self.connected.append(db)
++
++    def exists(self, db, key):
++        assert db == self.ASIC_DB
++        return key in self.asicKeys
++
++    def get(self, db, key, field):
++        assert db == self.STATE_DB
++        return self.createStatus.get((key, field))
++
++
++def dpb():
++    '''ConfigMgmtDPB without loading the YANG models and config DB.'''
++    cmdpb = object.__new__(config_mgmt.ConfigMgmtDPB)
++    cmdpb.oidKey = 'ASIC_STATE:SAI_OBJECT_TYPE_PORT:oid:0x'
++    cmdpb.sysLog = mock.MagicMock()
++    return cmdpb
++
++
++class TestDeletePortsVerification(object):
++    def test_port_without_oid_is_already_deleted(self):
++        db = MockDb()
++        assert dpb()._checkNoPortsInAsicDb(
++            db, ['Ethernet0', 'Ethernet2'], {}) is True
++        assert db.connected == ['ASIC_DB']
++
++    def test_port_with_oid_still_waits(self):
++        key = 'ASIC_STATE:SAI_OBJECT_TYPE_PORT:oid:0x' + OID
++        db = MockDb(asicKeys=[key])
++        cmdpb = dpb()
++
++        assert cmdpb._checkNoPortsInAsicDb(
++            db, ['Ethernet0'], {'Ethernet0': OID}) is False
++        # A missing OID is skipped, not treated as still present.
++        assert cmdpb._checkNoPortsInAsicDb(
++            db, ['Ethernet0', 'Ethernet2'],
++            {'Ethernet2': '0000000000000002'}) is True
++
++
++class TestAddedPortsVerification(object):
++    def test_oid_or_create_failed_settles_each_port(self):
++        db = MockDb(createStatus={
++            ('PORT_TABLE|Ethernet2', 'create_status'): 'failed'})
++        cmdpb = dpb()
++
++        done, failed, pending = cmdpb._checkAddedPortsInAsicDb(
++            db, ['Ethernet0', 'Ethernet2'], {'Ethernet0': OID})
++        assert done is True
++        assert failed == ['Ethernet2']
++        assert pending == []
++
++        done, failed, pending = cmdpb._checkAddedPortsInAsicDb(
++            db, ['Ethernet0', 'Ethernet2'], {})
++        assert done is False
++        assert failed == ['Ethernet2']
++        assert pending == ['Ethernet0']
++
++    def test_verify_succeeds_when_all_added_ports_have_oids(self):
++        cmdpb = dpb()
++        db = MockDb()
++        with mock.patch.object(config_mgmt.port_util, 'get_interface_oid_map',
++                               return_value=({'Ethernet0': OID}, {})), \
++                mock.patch.object(config_mgmt, 'tsleep') as sleep:
++            assert cmdpb._verifyAddedPortsInAsicDb(
++                db, ['Ethernet0'], 30) is True
++        sleep.assert_not_called()
++
++    def test_verify_fails_naming_refused_ports(self):
++        cmdpb = dpb()
++        db = MockDb(createStatus={
++            ('PORT_TABLE|Ethernet2', 'create_status'): 'failed'})
++        # Ethernet0 gets its OID while Ethernet2 is refused: the wait ends
++        # without the full timeout and the error names only the refused port.
++        portMaps = [({}, {}), ({'Ethernet0': OID}, {})]
++        with mock.patch.object(config_mgmt.port_util, 'get_interface_oid_map',
++                               side_effect=portMaps), \
++                mock.patch.object(config_mgmt, 'tsleep') as sleep:
++            with pytest.raises(Exception) as error:
++                cmdpb._verifyAddedPortsInAsicDb(
++                    db, ['Ethernet0', 'Ethernet2'], 30)
++        message = str(error.value)
++        assert 'Ethernet2' in message
++        assert 'create_status=failed' in message
++        assert 'Ethernet0' not in message
++        assert sleep.call_count == 1
++
++    def test_verify_times_out_naming_missing_and_refused_ports(self):
++        cmdpb = dpb()
++        db = MockDb(createStatus={
++            ('PORT_TABLE|Ethernet2', 'create_status'): 'failed'})
++        with mock.patch.object(config_mgmt.port_util, 'get_interface_oid_map',
++                               return_value=({}, {})), \
++                mock.patch.object(config_mgmt, 'tsleep') as sleep:
++            with pytest.raises(Exception) as error:
++                cmdpb._verifyAddedPortsInAsicDb(
++                    db, ['Ethernet0', 'Ethernet2'], 2)
++        message = str(error.value)
++        assert 'Ethernet0' in message
++        assert 'no ASIC OID or create_status' in message
++        assert 'Ethernet2' in message
++        assert 'create_status=failed' in message
++        assert sleep.call_count == 2
++
++    def test_breakout_verifies_after_writing_added_ports(self):
++        cmdpb = dpb()
++        portJson = {'PORT': {'Ethernet0': {'speed': '100000'}}}
++        cmdpb._inheritPortAttrs = lambda delPorts, portJson: portJson
++        cmdpb._deletePorts = mock.MagicMock(
++            return_value=({'PORT': {'Ethernet0': None}}, None, True))
++        cmdpb._addPorts = mock.MagicMock(
++            return_value=({'PORT': {'Ethernet0': {'speed': '100000'}}}, True))
++        cmdpb._shutdownIntf = mock.MagicMock()
++        cmdpb.writeConfigDB = mock.MagicMock()
++        cmdpb._verifyAsicDB = mock.MagicMock(return_value=True)
++        cmdpb._verifyAddedPortsInAsicDb = mock.MagicMock(return_value=True)
++
++        with mock.patch.object(config_mgmt, 'SonicV2Connector'), \
++                mock.patch.object(config_mgmt.port_util,
++                                  'get_interface_oid_map',
++                                  return_value=({}, {})):
++            deps, ret = cmdpb.breakOutPort(
++                delPorts=['Ethernet0'], portJson=portJson, force=True)
++
++        assert deps is None and ret is True
++        assert cmdpb.writeConfigDB.call_count == 2
++        args, kwargs = cmdpb._verifyAddedPortsInAsicDb.call_args
++        assert kwargs['ports'] == ['Ethernet0']
++        assert kwargs['timeout'] == 60
+diff --git a/tests/config_dpb_test.py b/tests/config_dpb_test.py
+index df75e96..6583b7b 100644
+--- a/tests/config_dpb_test.py
++++ b/tests/config_dpb_test.py
+@@ -175,6 +175,7 @@ def config_mgmt_dpb(cfgdb):
+     # mock funcs
+     cmdpb.writeConfigDB = mock.MagicMock(return_value=True)
+     cmdpb._verifyAsicDB = mock.MagicMock(return_value=True)
++    cmdpb._verifyAddedPortsInAsicDb = mock.MagicMock(return_value=True)
+     return cmdpb
+ 
+ def _generate_args(portIdx, laneIdx, mode):
+diff --git a/tests/config_mgmt_test.py b/tests/config_mgmt_test.py
+index 84d072f..1d0d8a5 100644
+--- a/tests/config_mgmt_test.py
++++ b/tests/config_mgmt_test.py
+@@ -233,6 +233,7 @@ class TestConfigMgmt(TestCase):
+         # mock funcs
+         cmdpb.writeConfigDB = mock.MagicMock(return_value=True)
+         cmdpb._verifyAsicDB = mock.MagicMock(return_value=True)
++        cmdpb._verifyAddedPortsInAsicDb = mock.MagicMock(return_value=True)
+         from .mock_tables import dbconnector
+         return cmdpb
+ 

@@ -18,6 +18,11 @@ checks the behaviour the patches add:
     --force, and the 10-lacp partner fast-rate check (#229). The patched hook
     runner, fast-reboot option parser/wiring, and 10-lacp hook are exercised
     via the patch's tests/reboot_hooks_test.py suite.
+  - 0008: 'config interface breakout' treats a deleted port with no ASIC OID
+    as already deleted (#234), and verifies after the add that every new port
+    has an ASIC OID or STATE_DB create_status=failed, failing with the refused
+    ports named (#236). ConfigMgmtDPB's verification methods are run here
+    against mock ASIC/STATE DBs.
 
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
@@ -28,6 +33,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import syslog
 import tempfile
 import unittest
 from pathlib import Path
@@ -210,6 +216,130 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
             out = run({'Ethernet0': {'lanes': '73,74,75,76', 'speed': '100000',
                                      'mtu': '9000', 'fec': old_fec}}, one_g)
             self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9000', 'none')})
+
+    def test_breakout_verifies_after_adding_ports(self):
+        main = self.patched('config/config_mgmt.py')
+        start = main.index('    def breakOutPort(')
+        body = main[start:main.index('\n    def ', start + 1)]
+        added = body.index('self.writeConfigDB(addConfigtoLoad)')
+        verified = body.index('self._verifyAddedPortsInAsicDb(')
+        self.assertLess(added, verified, 'added ports are verified only after they are written')
+        patch_name = '0008-config-interface-breakout-verify-ports-in-asic-db.patch'
+        self.assertIn(patch_name, self.touched)
+        self.assertIn('tests/config_dpb_asicdb_test.py', self.touched[patch_name])
+
+    def test_deleted_port_without_oid_is_already_deleted(self):
+        check = self.extract_method('config/config_mgmt.py', 'ConfigMgmtDPB',
+                                    '_checkNoPortsInAsicDb')
+
+        class Db:
+            ASIC_DB = 'ASIC_DB'
+
+            def __init__(self, keys=()):
+                self.keys = set(keys)
+                self.connected = []
+
+            def connect(self, db, retry_on=True):
+                self.connected.append(db)
+
+            def exists(self, db, key):
+                return key in self.keys
+
+        class Dpb:
+            oidKey = 'ASIC_STATE:SAI_OBJECT_TYPE_PORT:oid:0x'
+
+            def sysLog(self, *args, **kwargs):
+                pass
+
+            def _checkKeyinAsicDB(self, key, db):
+                return db.exists(db.ASIC_DB, key)
+
+        dpb = Dpb()
+        # Neither port has an OID: both are already deleted, no KeyError.
+        self.assertTrue(check(dpb, Db(), ['Ethernet0', 'Ethernet2'], {}))
+        key = dpb.oidKey + '1'
+        self.assertFalse(check(dpb, Db([key]), ['Ethernet0'], {'Ethernet0': '1'}))
+        # Ethernet0 has no OID (skipped), Ethernet2 is still present.
+        self.assertFalse(check(dpb, Db([dpb.oidKey + '2']), ['Ethernet0', 'Ethernet2'],
+                               {'Ethernet2': '2'}))
+
+    def test_added_ports_wait_for_oid_or_refusal(self):
+        check = self.extract_method('config/config_mgmt.py', 'ConfigMgmtDPB',
+                                    '_checkAddedPortsInAsicDb')
+        verify = self.extract_method('config/config_mgmt.py', 'ConfigMgmtDPB',
+                                     '_verifyAddedPortsInAsicDb')
+
+        class Db:
+            ASIC_DB = 'ASIC_DB'
+            STATE_DB = 'STATE_DB'
+
+            def __init__(self, refused=()):
+                self.refused = set(refused)
+                self.connected = []
+
+            def connect(self, db, retry_on=True):
+                self.connected.append(db)
+
+            def get(self, db, key, field):
+                port = key.split('|', 1)[1]
+                if field == 'create_status' and port in self.refused:
+                    return 'failed'
+                return None
+
+        class PortUtil:
+            def __init__(self, maps):
+                self.maps = list(maps)
+
+            def get_interface_oid_map(self, db):
+                if len(self.maps) > 1:
+                    return self.maps.pop(0)
+                return self.maps[0]
+
+        class Dpb:
+            def sysLog(self, *args, **kwargs):
+                pass
+
+        dpb = Dpb()
+        dpb._checkAddedPortsInAsicDb = lambda db, ports, portMap: check(
+            dpb, db, ports, portMap)
+        sleeps = []
+        verify.__globals__.update({
+            'syslog': syslog,
+            'tsleep': lambda seconds: sleeps.append(seconds),
+        })
+        db = Db(refused=['Ethernet2'])
+
+        # An OID settles a port; failed settles a refused one.
+        done, failed, pending = check(dpb, db, ['Ethernet0', 'Ethernet2'],
+                                      {'Ethernet0': '1'})
+        self.assertTrue(done)
+        self.assertEqual(failed, ['Ethernet2'])
+        self.assertEqual(pending, [])
+
+        # Ethernet0 gets its OID on the second poll, Ethernet2 is refused.
+        # The wait ends then, and the error names only the refused port.
+        verify.__globals__['port_util'] = PortUtil(
+            [({}, {}), ({'Ethernet0': '1'}, {})])
+        with self.assertRaises(Exception) as error:
+            verify(dpb, db, ['Ethernet0', 'Ethernet2'], 30)
+        message = str(error.exception)
+        self.assertIn('Ethernet2', message)
+        self.assertIn('create_status=failed', message)
+        self.assertNotIn('Ethernet0', message)
+        self.assertEqual(sleeps, [1])
+
+        # Bounded wait: at the timeout both the missing and refused ports
+        # are named.
+        sleeps.clear()
+        verify.__globals__['port_util'] = PortUtil([({}, {})])
+        with self.assertRaises(Exception) as error:
+            verify(dpb, db, ['Ethernet0', 'Ethernet2'], 2)
+        message = str(error.exception)
+        self.assertIn('Ethernet0', message)
+        self.assertIn('no ASIC OID or create_status', message)
+        self.assertIn('Ethernet2', message)
+        self.assertIn('create_status=failed', message)
+        self.assertEqual(sleeps, [1, 1])
 
     def test_ntp_add_uses_hostname_validation(self):
         main = self.patched('config/main.py')
