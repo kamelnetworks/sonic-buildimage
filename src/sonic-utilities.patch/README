@@ -51,3 +51,22 @@ symlinking to /dev/null masks a built-in hook). --force bypasses hook
 objections while keeping the existing -f meaning (ignore Orchagent
 RESTARTCHECK failure). Written without fork-specific paths so it can be
 offered upstream. Keep it after the other patches when resolving conflicts.
+
+0008 makes 'config interface breakout' verify both halves of its ASIC_DB
+update (#234, #236). The deletion wait treats a port with no ASIC OID (for
+example one the SAI refused and sonic-swss marked STATE_DB
+create_status=failed) as deleted only once orchagent processed the DEL and
+cleared that create_status, instead of raising KeyError and waiting 60 s.
+After writing the added ports it waits, bounded, until every one has an ASIC
+OID or is marked create_status=failed, and fails naming the refused ports
+instead of returning success; because the target PORT rows were already
+written, the failure also points BREAKOUT_CFG at the target mode before the
+CLI exits non-zero, so a corrective breakout can still delete them. A port
+that never settles (no OID and no create_status, for example after an
+orchagent parse failure) costs the full 60 s and is named as 'no ASIC OID or
+create_status'; that is the intended trade-off rather than returning a false
+success. The carried tests/config_dpb_asicdb_test.py covers missing OIDs,
+refused ports, the corrective breakout that reuses a refused parent name,
+the add-failure error type, the bounded wait and the breakOutPort call order
+with mock DBs. Keep it after the other patches when resolving series
+conflicts.
