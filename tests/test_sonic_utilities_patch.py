@@ -19,14 +19,18 @@ checks the behaviour the patches add:
     runner, fast-reboot option parser/wiring, and 10-lacp hook are exercised
     via the patch's tests/reboot_hooks_test.py suite.
   - 0008: 'config interface breakout' treats a deleted port with no ASIC OID
-    as already deleted (#234), and verifies after the add that every new port
-    has an ASIC OID or STATE_DB create_status=failed, failing with the refused
-    ports named (#236). ConfigMgmtDPB's verification methods are run here
-    against mock ASIC/STATE DBs.
+    as already deleted only once orchagent cleared its STATE_DB
+    create_status, and verifies after the add that every new port has an ASIC
+    OID or STATE_DB create_status=failed, failing with the refused ports
+    named (#234, #236). That failure sets BREAKOUT_CFG to the target mode and
+    still exits non-zero, so a corrective breakout can delete the rows that
+    were written. ConfigMgmtDPB's verification methods and the patched
+    'config interface breakout' command are run here against mock DBs.
 
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
 import ast
+import json
 import os
 import re
 import shutil
@@ -115,13 +119,17 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
     def patched(self, path):
         return (self.tmp / path).read_text()
 
-    def extract_function(self, path, name):
+    def extract_function(self, path, name, undecorated=False):
         """Compile one top-level function of a patched file, without importing it."""
         module = ast.parse(self.patched(path))
         nodes = [n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == name]
         self.assertEqual(len(nodes), 1, f'{name} not found once in {path}')
+        node = nodes[0]
+        if undecorated:
+            # click decorators would need the whole command tree to execute.
+            node.decorator_list = []
         namespace = {}
-        exec(compile(ast.Module(body=nodes, type_ignores=[]), path, 'exec'), namespace)
+        exec(compile(ast.Module(body=[node], type_ignores=[]), path, 'exec'), namespace)
         return namespace[name]
 
     def extract_method(self, path, cls, name):
@@ -234,9 +242,11 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
 
         class Db:
             ASIC_DB = 'ASIC_DB'
+            STATE_DB = 'STATE_DB'
 
-            def __init__(self, keys=()):
+            def __init__(self, keys=(), createStatus=None):
                 self.keys = set(keys)
+                self.createStatus = dict(createStatus or {})
                 self.connected = []
 
             def connect(self, db, retry_on=True):
@@ -244,6 +254,9 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
 
             def exists(self, db, key):
                 return key in self.keys
+
+            def get(self, db, key, field):
+                return self.createStatus.get((key, field))
 
         class Dpb:
             oidKey = 'ASIC_STATE:SAI_OBJECT_TYPE_PORT:oid:0x'
@@ -262,6 +275,64 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         # Ethernet0 has no OID (skipped), Ethernet2 is still present.
         self.assertFalse(check(dpb, Db([dpb.oidKey + '2']), ['Ethernet0', 'Ethernet2'],
                                {'Ethernet2': '2'}))
+        # A refused port has no OID but still carries create_status=failed:
+        # orchagent has not processed its DEL yet, so it is not deleted.
+        status = ('PORT_TABLE|Ethernet0', 'create_status')
+        db = Db(createStatus={status: 'failed'})
+        self.assertFalse(check(dpb, db, ['Ethernet0'], {}))
+        del db.createStatus[status]
+        self.assertTrue(check(dpb, db, ['Ethernet0'], {}))
+
+    def test_refused_parent_reused_as_added_port(self):
+        # The corrective-breakout sequence from the review: a deleted, refused
+        # port (no ASIC OID, create_status=failed) is reused as an added port.
+        checkDel = self.extract_method('config/config_mgmt.py', 'ConfigMgmtDPB',
+                                       '_checkNoPortsInAsicDb')
+        checkAdd = self.extract_method('config/config_mgmt.py', 'ConfigMgmtDPB',
+                                       '_checkAddedPortsInAsicDb')
+
+        class Db:
+            ASIC_DB = 'ASIC_DB'
+            STATE_DB = 'STATE_DB'
+
+            def __init__(self, createStatus=None):
+                self.createStatus = dict(createStatus or {})
+
+            def connect(self, db, retry_on=True):
+                pass
+
+            def exists(self, db, key):
+                return False
+
+            def get(self, db, key, field):
+                return self.createStatus.get((key, field))
+
+        class Dpb:
+            oidKey = 'ASIC_STATE:SAI_OBJECT_TYPE_PORT:oid:0x'
+
+            def sysLog(self, *args, **kwargs):
+                pass
+
+            def _checkKeyinAsicDB(self, key, db):
+                return db.exists(db.ASIC_DB, key)
+
+        dpb = Dpb()
+        status = ('PORT_TABLE|Ethernet0', 'create_status')
+        db = Db(createStatus={status: 'failed'})
+        # Delete phase: no OID, but the stale status means the DEL is not done.
+        self.assertFalse(checkDel(dpb, db, ['Ethernet0'], {}))
+        # orchagent processed the DEL and cleared the status.
+        del db.createStatus[status]
+        self.assertTrue(checkDel(dpb, db, ['Ethernet0'], {}))
+        # Add phase: the reused name must be pending, not refused.
+        done, failed, pending = checkAdd(dpb, db, ['Ethernet0'], {})
+        self.assertFalse(done)
+        self.assertEqual(failed, [])
+        self.assertEqual(pending, ['Ethernet0'])
+        # The new Ethernet0 gets its OID one poll later.
+        done, failed, pending = checkAdd(dpb, db, ['Ethernet0'], {'Ethernet0': '1'})
+        self.assertTrue(done)
+        self.assertEqual(failed, [])
 
     def test_added_ports_wait_for_oid_or_refusal(self):
         check = self.extract_method('config/config_mgmt.py', 'ConfigMgmtDPB',
@@ -303,9 +374,14 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         dpb._checkAddedPortsInAsicDb = lambda db, ports, portMap: check(
             dpb, db, ports, portMap)
         sleeps = []
+
+        class PortsNotCreatedInAsicDb(Exception):
+            pass
+
         verify.__globals__.update({
             'syslog': syslog,
             'tsleep': lambda seconds: sleeps.append(seconds),
+            'PortsNotCreatedInAsicDb': PortsNotCreatedInAsicDb,
         })
         db = Db(refused=['Ethernet2'])
 
@@ -340,6 +416,103 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         self.assertIn('Ethernet2', message)
         self.assertIn('create_status=failed', message)
         self.assertEqual(sleeps, [1, 1])
+
+    def test_add_failure_sets_breakout_cfg_and_exits_nonzero(self):
+        # A refused add must be a distinct error after the target PORT rows
+        # were written, so the CLI can point BREAKOUT_CFG at them and still
+        # fail naming the refused ports (#236).
+        mgmt = self.patched('config/config_mgmt.py')
+        self.assertIn('class PortsNotCreatedInAsicDb(Exception):', mgmt)
+        self.assertIn('raise PortsNotCreatedInAsicDb(msg)', mgmt)
+        start = mgmt.index('    def breakOutPort(')
+        body = mgmt[start:mgmt.index('\n    def ', start + 1)]
+        self.assertIn('except PortsNotCreatedInAsicDb as e:', body)
+        self.assertLess(body.index('self.writeConfigDB(addConfigtoLoad)'),
+                        body.index('except PortsNotCreatedInAsicDb as e:'))
+
+        breakout = self.extract_function('config/main.py', 'breakout', undecorated=True)
+        (self.tmp / 'platform.json').write_text('{}')
+        setEntries = []
+        messages = []
+
+        class ConfigDb:
+            def get_table(self, name):
+                return {'Ethernet0': {'brkout_mode': '2x50G'}}
+
+            def get_keys(self, name):
+                return ['Ethernet0']
+
+            def set_entry(self, table, key, entry):
+                setEntries.append((table, key, entry))
+
+        cfgdb = ConfigDb()
+
+        class Click:
+            class Abort(Exception):
+                pass
+
+            @staticmethod
+            def echo(*args, **kwargs):
+                pass
+
+            @staticmethod
+            def secho(*args, **kwargs):
+                messages.append(args[0] if args else '')
+
+        class Ctx:
+            obj = {'config_db': object()}
+
+        class PortFile:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def write(self, text):
+                pass
+
+        class DeviceInfo:
+            @staticmethod
+            def get_path_to_port_config_file():
+                return str(self.tmp / 'platform.json')
+
+        class PortsNotCreatedInAsicDb(Exception):
+            pass
+
+        def get_child_ports(interface, mode, cfg):
+            speed = '100000' if mode == '1x100G' else '50000'
+            return {'Ethernet0': {'speed': speed}}
+
+        def refused_breakout_Ports(*args, **kwargs):
+            raise PortsNotCreatedInAsicDb(
+                'Ports not created in ASIC DB after 60 secs, refused by the SAI '
+                '(create_status=failed): Ethernet0')
+
+        breakout.__globals__.update({
+            'click': Click,
+            'device_info': DeviceInfo,
+            'json': json,
+            'os': os,
+            'sys': sys,
+            'open': lambda *a, **k: PortFile(),
+            'ValidatedConfigDBConnector': lambda conn: cfgdb,
+            '_validate_interface_mode': lambda *a, **k: True,
+            'get_child_ports': get_child_ports,
+            'interface_name_is_valid': lambda *a, **k: True,
+            'load_ConfigMgmt': lambda verbose: object(),
+            'breakout_warnUser_extraTables': lambda *a, **k: None,
+            'breakout_Ports': refused_breakout_Ports,
+            'PortsNotCreatedInAsicDb': PortsNotCreatedInAsicDb,
+        })
+
+        with self.assertRaises(SystemExit) as exit:
+            breakout(Ctx(), 'Ethernet0', '1x100G', False, False, False)
+        self.assertEqual(exit.exception.code, 1, 'the refused breakout exited 0')
+        self.assertIn(('BREAKOUT_CFG', 'Ethernet0', {'brkout_mode': '1x100G'}),
+                      setEntries)
+        self.assertTrue(any('Ethernet0' in m and 'refused' in m for m in messages),
+                        messages)
 
     def test_ntp_add_uses_hostname_validation(self):
         main = self.patched('config/main.py')
