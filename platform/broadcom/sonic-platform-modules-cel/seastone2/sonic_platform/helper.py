@@ -11,6 +11,7 @@ import time
 from collections import namedtuple
 from mmap import *
 from sonic_py_common.device_info import get_platform_and_hwsku
+from . import ipmi_dev
 
 SCALE = 16
 BIN_BITS = 8
@@ -670,9 +671,24 @@ def _cache_key_and_ttl(cmd):
     return key, None if key.startswith('ipmitool ') else 0
 
 
+# Direct /dev/ipmi0 client (#214): handles `ipmitool raw ...` and
+# `ipmitool fru list|print <id>` over one persistent OpenIPMI file descriptor
+# per daemon without forking `ipmitool`. Falls back to the #215 batched
+# `ipmitool` path whenever `/dev/ipmi0` is unavailable.
+_direct_ipmi = ipmi_dev.create_default_device()
+
+
+def _run_direct_ipmi(cmd):
+    device = _direct_ipmi
+    if device is None:
+        return None
+    return ipmi_dev.run_command(device, cmd)
+
+
 def run_ipmitool(cmd):
     """
-    Runs an ipmitool command line through the cache.
+    Runs an ipmitool command line through the cache, preferring direct
+    `/dev/ipmi0` ioctl over forking `ipmitool`.
     Returns:
         (exit status, output) as subprocess.getstatusoutput does.
     """
@@ -702,18 +718,30 @@ def run_ipmitool(cmd):
     # unrelated readings forces another set of serialized BMC requests.
     # LED reads themselves are uncached, so no stale LED state survives.
     if not ttl:
+        direct = _run_direct_ipmi(cmd)
+        if direct is not None:
+            return direct
         return subprocess.getstatusoutput(cmd)
 
     now = time.monotonic()
     sensor_id = _sensor_read_id(key)
+    entry = _cache.get(key)
+    if entry is not None and entry[0] > now:
+        return entry[1]
+
+    direct = _run_direct_ipmi(cmd)
+    if direct is not None:
+        ret, data = direct
+        _observe_presence(key, (ret, data.strip()))
+        if ret != 0:
+            ttl = min(ttl, CACHE_TTL_READ)
+        _cache[key] = (now + ttl, (ret, data))
+        return ret, data
+
     if sensor_id is not None:
         reply = _snapshot_reply(sensor_id, now, allow_refresh=False)
         if reply is not None:
             return reply
-    entry = _cache.get(key)
-    if entry is not None and entry[0] > now:
-        return entry[1]
-    if sensor_id is not None:
         reply = _snapshot_reply(sensor_id, now, allow_refresh=True)
         if reply is not None:
             return reply

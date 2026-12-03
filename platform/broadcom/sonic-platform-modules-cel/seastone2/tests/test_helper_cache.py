@@ -46,6 +46,7 @@ def bmc():
     with patch.object(subprocess, 'getstatusoutput', fake), \
             patch.object(subprocess, 'Popen', fake.popen), \
             patch.object(helper.time, 'monotonic', fake.clock), \
+            patch.object(helper, '_direct_ipmi', None), \
             patch.object(helper, '_sensor_executor', lambda worker: worker()):
         yield fake
     reset_sensor_state()

@@ -238,6 +238,7 @@ def ipmi():
     helper.clear_cache()
     with patch.object(subprocess, 'getstatusoutput', fake), \
             patch.object(subprocess, 'Popen', fake.popen), \
+            patch.object(helper, '_direct_ipmi', None), \
             patch.object(helper, 'CACHE_TTLS', ()):
         yield fake
 
