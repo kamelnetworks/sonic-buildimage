@@ -647,9 +647,11 @@ def test_thermalctld_cycles_including_fru_refresh_zero_ipmitool_forks(direct_bmc
     chassis._api_helper = helper.APIHelper()
 
     # Run cycles across the 300 s static TTL boundary so FRU refresh also runs.
+    steady_cycle_requests = None
     for step in (0, 60, 120, 305):
         if step:
             kern.clock.advance(step)
+        req_start = len(kern.requests)
         for t in thermals:
             assert t.get_temperature() > 0
             assert t.get_high_threshold() == 75.0
@@ -668,10 +670,26 @@ def test_thermalctld_cycles_including_fru_refresh_zero_ipmitool_forks(direct_bmc
             assert d.set_status_led(d.STATUS_LED_COLOR_GREEN) is True
         assert chassis.get_status_led() == 'green'
         assert chassis.set_status_led('green') is True
+        if step == 60:
+            steady_cycle_requests = kern.requests[req_start:]
 
     # Zero ipmitool forks across all 4 thermalctld cycles (including FRU TTL expiry).
     assert fallback.calls == []
     assert len(kern.opened) == 1
+    # On steady-state cycle 2 (60 s):
+    # - 8 fan LED reads deduplicate to 4 (one per drawer),
+    # - 4 fan direction CPLD reads stay cached (0 ioctls),
+    # - 6 FRU records stay cached (0 FRU ioctls).
+    fan_led_reads = [r for r in steady_cycle_requests if r[:2] == (0x3A, 0x0B)]
+    dir_reads = [
+        r for r in steady_cycle_requests
+        if r[:2] == (0x3A, 0x0C) and len(r[2]) == 3 and r[2][1] == 0x02
+        and r[2][2] in (0x41, 0x45, 0x4D, 0x51)
+    ]
+    fru_reads = [r for r in steady_cycle_requests if r[:2] in ((0x0A, 0x10), (0x0A, 0x11))]
+    assert len(fan_led_reads) == 4
+    assert dir_reads == []
+    assert fru_reads == []
 
 
 def test_unavailable_dev_ipmi_falls_back_to_ipmitool_transparently():
