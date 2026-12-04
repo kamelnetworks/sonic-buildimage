@@ -473,6 +473,26 @@ def test_fru_direct_decoding_ascii_6bit_bcd_and_short_chunks():
     assert ' Product Serial        : SN987654' in text
 
 
+def test_fru_8k_fan_area_is_read_directly_without_ipmitool(direct_bmc):
+    kern, dev, fallback = direct_bmc
+    image = build_fru_image(board_fields=[
+        _encode_type_len(3, b'Celestica'),
+        _encode_type_len(3, b'Fan Tray 1'),
+        _encode_type_len(3, b'FAN-SER-8K'),
+        _encode_type_len(3, b'R1241-F0001-01'),
+    ])
+    kern.frus[5] = image + b'\x00' * (0x2000 - len(image))
+
+    ret, text = ipmi_dev.run_command(dev, 'ipmitool fru list 5')
+    assert ret == 0
+    assert ' Board Serial          : FAN-SER-8K' in text
+    assert ' Board Part Number     : R1241-F0001-01' in text
+    assert fallback.calls == []
+    # Only the declared header/board areas are read, not all 8192 bytes.
+    fru_reads = [r for r in kern.requests if r[:2] == (0x0A, 0x11)]
+    assert 0 < len(fru_reads) < 32
+
+
 def test_fru_absent_returns_error_without_fallback(direct_bmc):
     kern, dev, fallback = direct_bmc
     # FRU 3 absent -> BMC answers 0xCB -> no ipmitool subprocess fallback.
@@ -574,12 +594,15 @@ def _populate_full_seastone2_bmc(kern):
         _encode_type_len(3, b'PSU2-SER-002'),
     ])
     for fru_id in range(5, 9):
-        kern.frus[fru_id] = build_fru_image(board_fields=[
+        # Seastone 2 fan FRUs report an 8 KiB area even though only the first
+        # few hundred bytes are used; the direct reader must not fall back.
+        image = build_fru_image(board_fields=[
             _encode_type_len(3, b'Celestica'),
             _encode_type_len(3, b'Fan Tray'),
             _encode_type_len(3, 'FAN-SER-{}'.format(fru_id).encode()),
             _encode_type_len(3, b'R1241-F0001-01'),
         ])
+        kern.frus[fru_id] = image + b'\x00' * (0x2000 - len(image))
 
 
 def test_psud_steady_state_zero_ipmitool_forks_and_fru_swap(direct_bmc):
@@ -673,7 +696,8 @@ def test_thermalctld_cycles_including_fru_refresh_zero_ipmitool_forks(direct_bmc
         if step == 60:
             steady_cycle_requests = kern.requests[req_start:]
 
-    # Zero ipmitool forks across all 4 thermalctld cycles (including FRU TTL expiry).
+    # Zero ipmitool forks across all 4 thermalctld cycles (including the 8 KiB
+    # fan FRU refresh at the static TTL boundary).
     assert fallback.calls == []
     assert len(kern.opened) == 1
     # On steady-state cycle 2 (60 s):

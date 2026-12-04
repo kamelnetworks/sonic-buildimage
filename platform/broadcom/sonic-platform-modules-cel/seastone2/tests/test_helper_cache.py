@@ -365,6 +365,51 @@ def test_fru_fields_share_one_record_without_extending_freshness(bmc):
     assert bmc.calls == [record, record]
 
 
+def test_fallback_fru_refresh_spreads_fan_frus_across_cycles(bmc):
+    """Without /dev/ipmi0, the 300 s expiry of four fan FRUs must not fork four
+    ipmitool processes inside one thermalctld cycle (#214 1 s peak)."""
+    frus = ['ipmitool fru list {}'.format(fru_id) for fru_id in range(5, 9)]
+    for fru in frus:
+        bmc.responses[fru] = ' Board Serial : ' + fru.rsplit(' ', 1)[1]
+
+    # Cold start: every record is read once.
+    for fru in frus:
+        assert api().run_command(fru) == (True, bmc.responses[fru])
+    assert [c for c in bmc.calls if c.startswith('ipmitool fru ')] == frus
+
+    # After the static TTL, each 60 s thermalctld cycle refreshes exactly one
+    # fan FRU. The other expired records are served stale for one more cycle.
+    refreshed = []
+    for cycle in range(4):
+        bmc.clock.advance(helper.CACHE_TTL_STATIC if cycle == 0 else 60)
+        bmc.calls.clear()
+        for fru in frus:
+            assert api().run_command(fru) == (True, bmc.responses[fru])
+        calls = [c for c in bmc.calls if c.startswith('ipmitool fru ')]
+        assert len(calls) == 1
+        refreshed.append(calls[0])
+    assert refreshed == frus
+
+
+def test_presence_change_bypasses_fru_refresh_spread(bmc):
+    presence = PRESENCE_CMD.format(1)
+    first = 'ipmitool fru list 5'
+    second = 'ipmitool fru list 6'
+    bmc.responses.update({presence: ' 00', first: ' Board Serial : A',
+                          second: ' Board Serial : B'})
+    assert api().run_command(presence) == (True, ' 00')
+    assert api().run_command(first) == (True, ' Board Serial : A')
+    assert api().run_command(second) == (True, ' Board Serial : B')
+
+    # Fan 6's presence changes, deleting its record; the spread gate is fresh
+    # from fan 5's read but a swap must still be read immediately.
+    bmc.clock.advance(helper.CACHE_TTL_READ)
+    bmc.responses[presence] = ' 01'
+    bmc.responses[second] = ' Board Serial : B-NEW'
+    assert api().run_command(presence) == (True, ' 01')
+    assert api().run_command(second) == (True, ' Board Serial : B-NEW')
+
+
 def test_missing_fru_field_does_not_hide_other_fields(bmc):
     bmc.responses['ipmitool fru list 5'] = ' Board Serial : SERIAL-A'
     fan = fan_module.Fan(0, 0)

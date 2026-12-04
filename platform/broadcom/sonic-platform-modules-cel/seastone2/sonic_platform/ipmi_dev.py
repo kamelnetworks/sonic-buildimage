@@ -115,7 +115,11 @@ IPMI_NETFN_STORAGE = 0x0A
 IPMI_CMD_GET_FRU_AREA_INFO = 0x10
 IPMI_CMD_READ_FRU_DATA = 0x11
 FRU_READ_CHUNK_SIZE = 16
-FRU_MAX_AREA_SIZE = 4096
+# Seastone 2 fan FRUs (ids 5-8) report an 8 KiB inventory area (0x2000) even
+# though only the header and board/product areas are populated. Reading those
+# declared areas directly costs a handful of ioctls; `ipmitool fru list` reads
+# the whole device and was the remaining fork/CPU peak (#214).
+FRU_MAX_AREA_SIZE = 0x2000
 
 _RAW_CMD = re.compile(
     r'^\s*ipmitool\s+raw\s+((?:(?:0x[0-9a-f]+|[0-9]+)\s+)+(?:0x[0-9a-f]+|[0-9]+))\s*$',

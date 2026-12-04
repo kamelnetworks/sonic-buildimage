@@ -194,12 +194,26 @@ _FRU_FIELD_COMMAND = re.compile(
 _FAN_LED_WRITE = re.compile(r'^ipmitool raw 0x3a 0x0a [4-7] [0-2]$')
 _SYSTEM_LED_WRITE = re.compile(
     r'^ipmitool raw 0x3a 0x0c 0x00 0x03 0x62 (?:0x10|0x11|0x20|0x33)$')
+# Spread `ipmitool` FRU refreshes (#214)
+#
+# FRU records are static identity data cached for CACHE_TTL_STATIC, so the four
+# fan FRUs expire together and the 300 s refresh used to fork four `ipmitool`
+# processes inside one thermalctld cycle. The direct /dev/ipmi0 path refreshes
+# them with ioctls, but when that path is unavailable (fallback) at most one
+# FRU record is refreshed per FRU_REFRESH_SPREAD seconds: later records keep
+# serving their expired value for another cycle instead of forking. A presence
+# change deletes the record, so a replaced fan/PSU is still read immediately.
+FRU_REFRESH_SPREAD = 10.0
+_FRU_RECORD = re.compile(r'^ipmitool fru (?:list|print) [0-9]+$')
+_fru_fallback_refreshed_at = 0.0
 
 
 def clear_cache():
     """Forgets every cached ipmitool reply."""
+    global _fru_fallback_refreshed_at
     _cache.clear()
     _presence_replies.clear()
+    _fru_fallback_refreshed_at = 0.0
     _drop_sensor_snapshot()
     _drop_raw3a_state()
 
@@ -880,6 +894,7 @@ def run_ipmitool(cmd):
     Returns:
         (exit status, output) as subprocess.getstatusoutput does.
     """
+    global _fru_fallback_refreshed_at
     # Inventory and airflow consumers select different fields from the same
     # FRU. Cache the record, not each grep pipeline: otherwise model/serial
     # alone read a drawer twice, pushing the rear fan past the freshness TTL.
@@ -928,6 +943,12 @@ def run_ipmitool(cmd):
         _cache[key] = (now + ttl, (ret, data))
         return ret, data
 
+    if entry is not None and _FRU_RECORD.fullmatch(key):
+        # An expired FRU record may be served once more rather than forking
+        # together with the other FRUs that share its 300 s expiry.
+        if now < _fru_fallback_refreshed_at + FRU_REFRESH_SPREAD:
+            return entry[1]
+
     if sensor_id is not None:
         reply = _snapshot_reply(sensor_id, now, allow_refresh=False)
         if reply is not None:
@@ -941,6 +962,10 @@ def run_ipmitool(cmd):
         return raw3a_reply
 
     ret, data = subprocess.getstatusoutput(cmd)
+    if ret == 0 and _FRU_RECORD.fullmatch(key):
+        # Timestamp after the fork so a slow FRU read does not let the next
+        # fan FRU in the same cycle fork too.
+        _fru_fallback_refreshed_at = time.monotonic()
     if sensor_id is not None and ret == 0:
         # An actual raw reply is the only proof of a sensor's conversion.
         _remember_sensor_raw(sensor_id, data)
