@@ -15,7 +15,7 @@ changes, and drop the cache on reset.
 Refs: kamelnetworks/sonic-buildimage#228
 ---
 diff --git a/sonic_platform_base/sfp_base.py b/sonic_platform_base/sfp_base.py
-index 84295a7..fd81968 100644
+index 84295a7..5468baf 100644
 --- a/sonic_platform_base/sfp_base.py
 +++ b/sonic_platform_base/sfp_base.py
 @@ -79,6 +79,7 @@ class SfpBase(device_base.DeviceBase, EepromReadWriteMixin):
@@ -42,18 +42,22 @@ index 84295a7..fd81968 100644
  
      def get_xcvr_api(self):
          """
-@@ -459,7 +467,9 @@ class SfpBase(device_base.DeviceBase, EepromReadWriteMixin):
+@@ -459,8 +467,14 @@ class SfpBase(device_base.DeviceBase, EepromReadWriteMixin):
          Returns:
              An object derived from XcvrApi that corresponds to the SFP
          """
--        if self._xcvr_api is None:
 +        current_id = self._xcvr_api_factory.read_stable_id()
-+        if self._xcvr_api is None or current_id is None or \
-+                current_id != self._xcvr_api_id:
+         if self._xcvr_api is None:
              self.refresh_xcvr_api()
++        elif current_id is not None and current_id != self._xcvr_api_id:
++            self.refresh_xcvr_api()
++        # An unstable/unreadable identifier is a transient read problem.  Keep
++        # serving the cached API rather than dropping it in the middle of a
++        # garbage window (xcvrd validates the data it publishes).
          return self._xcvr_api
  
-@@ -468,3 +478,4 @@ class SfpBase(device_base.DeviceBase, EepromReadWriteMixin):
+     def remove_xcvr_api(self):
+@@ -468,3 +482,4 @@ class SfpBase(device_base.DeviceBase, EepromReadWriteMixin):
          Removes the cached XcvrApi so that the next get_xcvr_api() call will refresh it.
          """
          self._xcvr_api = None
@@ -120,10 +124,10 @@ index 4bc1cf7..f56065d 100644
          id_mapping = {
 diff --git a/tests/sonic_xcvr/test_issue228_identifier_stability.py b/tests/sonic_xcvr/test_issue228_identifier_stability.py
 new file mode 100644
-index 0000000..b7ae40c
+index 0000000..f6f4d69
 --- /dev/null
 +++ b/tests/sonic_xcvr/test_issue228_identifier_stability.py
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,117 @@
 +"""Regression tests for kamelnetworks/sonic-buildimage#228.
 +
 +A transceiver that is resetting can return a garbage or unstable identifier
@@ -186,6 +190,21 @@ index 0000000..b7ae40c
 +
 +    def write_eeprom(self, offset, num_bytes, write_buffer):
 +        return True
++
++
++def test_sfp_keeps_cached_api_when_identifier_is_unstable():
++    sfp = SfpBase()
++    cached = object()
++    sfp._xcvr_api = cached
++    sfp._xcvr_api_id = 0x11
++    factory = MagicMock()
++    factory.read_stable_id.return_value = None
++    sfp._xcvr_api_factory = factory
++
++    # One disagreeing read pair during a reset/page-select window must not
++    # throw away a good cached API.
++    assert sfp.get_xcvr_api() is cached
++    factory.create_xcvr_api.assert_not_called()
 +
 +
 +def test_sfp_refreshes_api_after_identifier_change():
