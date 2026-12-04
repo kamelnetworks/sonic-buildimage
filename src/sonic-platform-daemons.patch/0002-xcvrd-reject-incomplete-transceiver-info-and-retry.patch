@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Fri, 4 Dec 2026 00:00:00 +0000
+Subject: [PATCH] xcvrd: reject incomplete transceiver info and retry
+
+A partial/garbage EEPROM read decodes to a syntactically valid dict with
+type "Unknown" and blank manufacturer/model strings.  post_port_sfp_info_to_db
+accepted any non-None dict, wrote it to STATE_DB and never re-read the static
+info, so the bad values stayed until another xcvrd restart.
+
+Reject such a dict, drop the possibly wrong cached XcvrApi, and return the
+existing SFP_EEPROM_NOT_READY result so the port enters retry_eeprom_set and
+is re-read after 60 seconds.  A previously good STATE_DB entry is left alone
+during the bad-read window.
+
+Refs: kamelnetworks/sonic-buildimage#228
+---
+diff --git a/sonic-xcvrd/tests/test_xcvrd.py b/sonic-xcvrd/tests/test_xcvrd.py
+index 0d3bbfd..99b4b2b 100644
+--- a/sonic-xcvrd/tests/test_xcvrd.py
++++ b/sonic-xcvrd/tests/test_xcvrd.py
+@@ -6117,22 +6117,26 @@ class TestXcvrdScript(object):
+         mock_chassis.get_sfp = MagicMock(side_effect=NotImplementedError)
+         assert not _wrapper_is_replaceable(1)
+ 
++    @patch('xcvrd.xcvrd.helper_logger.log_warning', MagicMock())
++    @patch('xcvrd.xcvrd.helper_logger.log_error', MagicMock())
++    @patch('xcvrd.xcvrd.common.log_exception_traceback', MagicMock())
+     @patch('xcvrd.xcvrd.platform_chassis')
+     @patch('xcvrd.xcvrd.platform_sfputil')
+     def test_wrapper_get_transceiver_info(self, mock_sfputil, mock_chassis):
++        valid_info = {'type': 'QSFP28', 'manufacturer': 'INNOLIGHT', 'model': 'T-DL8CNT-NCI'}
+         mock_object = MagicMock()
+-        mock_object.get_transceiver_info = MagicMock(return_value=True)
++        mock_object.get_transceiver_info = MagicMock(return_value=valid_info)
+         mock_chassis.get_sfp = MagicMock(return_value=mock_object)
+         from xcvrd.xcvrd import _wrapper_get_transceiver_info
+-        assert _wrapper_get_transceiver_info(1)
++        assert _wrapper_get_transceiver_info(1) == valid_info
+ 
+         mock_object.get_transceiver_info = MagicMock(return_value=False)
+         assert not _wrapper_get_transceiver_info(1)
+ 
+         mock_chassis.get_sfp = MagicMock(side_effect=NotImplementedError)
+-        mock_sfputil.get_transceiver_info_dict = MagicMock(return_value=True)
++        mock_sfputil.get_transceiver_info_dict = MagicMock(return_value=valid_info)
+ 
+-        assert _wrapper_get_transceiver_info(1)
++        assert _wrapper_get_transceiver_info(1) == valid_info
+ 
+         mock_sfputil.get_transceiver_info_dict = MagicMock(return_value=False)
+         assert not _wrapper_get_transceiver_info(1)
+diff --git a/sonic-xcvrd/tests/test_xcvrd_issue228.py b/sonic-xcvrd/tests/test_xcvrd_issue228.py
+new file mode 100644
+index 0000000..41adf90
+--- /dev/null
++++ b/sonic-xcvrd/tests/test_xcvrd_issue228.py
+@@ -0,0 +1,102 @@
++"""Regression tests for kamelnetworks/sonic-buildimage#228.
++
++A partial/garbage EEPROM read decodes to a dict with type "Unknown" and blank
++vendor/model strings.  xcvrd must not publish that dict: post_port_sfp_info_to_db
++returns SFP_EEPROM_NOT_READY, the port stays in the existing retry set, and the
++cached XcvrApi is dropped so the retry re-probes the module.
++"""
++
++import sys
++import types
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++try:
++    from swsscommon import swsscommon  # noqa: F401
++except ImportError:
++    # The upstream daemon tests run after a SONiC build.  In the fork unit-test
++    # job only the Python tree is available, so provide the symbols xcvrd uses.
++    package = types.ModuleType('swsscommon')
++    module = types.ModuleType('swsscommon.swsscommon')
++    module.CFG_PORT_TABLE_NAME = 'PORT'
++    module.APP_PORT_TABLE_NAME = 'PORT_TABLE'
++    module.STATE_PORT_TABLE_NAME = 'PORT_TABLE'
++    module.DEL_COMMAND = 'DEL_COMMAND'
++    module.SET_COMMAND = 'SET_COMMAND'
++    module.FieldValuePairs = lambda pairs: list(pairs)
++    module.Table = MagicMock()
++    module.ProducerStateTable = MagicMock()
++    module.SubscriberStateTable = MagicMock()
++    module.Select = MagicMock()
++    module.SonicDBConfig = MagicMock()
++    module.SonicV2Connector = MagicMock()
++    module.DBConnector = MagicMock()
++    module.ConfigDBConnector = MagicMock()
++    package.swsscommon = module
++    sys.modules['swsscommon'] = package
++    sys.modules['swsscommon.swsscommon'] = module
++
++from tests.mock_swsscommon import Table
++from xcvrd.xcvrd import (
++    SFP_EEPROM_NOT_READY,
++    _is_valid_xcvr_info,
++    post_port_sfp_info_to_db,
++)
++from xcvrd.xcvrd_utilities.port_event_helper import PortMapping
++from xcvrd.xcvrd_utilities.xcvr_table_helper import TRANSCEIVER_INFO_TABLE
++
++
++def _valid_info():
++    return {
++        'type': 'QSFP28',
++        'manufacturer': 'INNOLIGHT',
++        'model': 'T-DL8CNT-NCI',
++        'cmis_rev': '5.0',
++    }
++
++
++@pytest.mark.parametrize('port_info_dict', [
++    {'type': 'Unknown', 'manufacturer': 'INNOLIGHT', 'model': 'T-DL8CNT-NCI'},
++    {'type': 'QSFP28', 'manufacturer': '', 'model': 'T-DL8CNT-NCI'},
++    {'type': 'QSFP28', 'manufacturer': 'INNOLIGHT', 'model': ' \x00 '},
++    {'type': '  ', 'manufacturer': 'INNOLIGHT', 'model': 'T-DL8CNT-NCI'},
++    {},
++    None,
++])
++def test_is_valid_xcvr_info_rejects_incomplete_dicts(port_info_dict):
++    assert _is_valid_xcvr_info(port_info_dict) is False
++
++
++def test_is_valid_xcvr_info_accepts_real_module():
++    assert _is_valid_xcvr_info(_valid_info()) is True
++
++
++@patch('xcvrd.xcvrd_utilities.port_event_helper.PortMapping.logical_port_name_to_physical_port_list',
++       MagicMock(return_value=[0]))
++@patch('xcvrd.xcvrd.helper_logger.log_warning', MagicMock())
++@patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
++@patch('xcvrd.xcvrd.platform_chassis')
++def test_blank_vendor_dict_is_not_published_and_retry_succeeds(mock_chassis):
++    bad_info = {'type': 'Unknown', 'manufacturer': '', 'model': '', 'cmis_rev': '5.0'}
++    sfp = MagicMock()
++    sfp.is_replaceable.return_value = True
++    sfp.get_transceiver_info.side_effect = [bad_info, _valid_info()]
++    mock_chassis.get_sfp.return_value = sfp
++
++    port_mapping = PortMapping()
++    table = Table('STATE_DB', TRANSCEIVER_INFO_TABLE)
++    transceiver_dict = {}
++
++    rc = post_port_sfp_info_to_db('Ethernet0', port_mapping, table,
++                                  transceiver_dict)
++    assert rc == SFP_EEPROM_NOT_READY
++    assert table.get_size() == 0
++    assert transceiver_dict == {0: None}
++    sfp.remove_xcvr_api.assert_called_once_with()
++
++    # retry_eeprom_reading() starts with a fresh transceiver_dict.
++    rc = post_port_sfp_info_to_db('Ethernet0', port_mapping, table, {})
++    assert rc is None
++    assert table.get_size_for_key('Ethernet0') > 0
++    assert sfp.get_transceiver_info.call_count == 2
+diff --git a/sonic-xcvrd/xcvrd/xcvrd.py b/sonic-xcvrd/xcvrd/xcvrd.py
+index 4c5a63f..ba96bbc 100644
+--- a/sonic-xcvrd/xcvrd/xcvrd.py
++++ b/sonic-xcvrd/xcvrd/xcvrd.py
+@@ -113,17 +113,64 @@ def _wrapper_is_replaceable(physical_port):
+     return False
+ 
+ 
++def _is_valid_xcvr_info(port_info_dict):
++    """Reject a transceiver-info dict produced from a partial/garbage EEPROM read."""
++    if not isinstance(port_info_dict, dict):
++        return False
++
++    xcvr_type = str(port_info_dict.get('type', '')).strip()
++    if xcvr_type in ('', 'Unknown', 'Unknown or unspecified'):
++        return False
++
++    # A real pluggable has these strings; 0x00/0xff reads decode to empty
++    # strings (StringRegField uses errors='ignore').
++    for field in ('manufacturer', 'model'):
++        value = port_info_dict.get(field)
++        if not isinstance(value, str) or not value.strip('\x00 \t\r\n'):
++            return False
++
++    return True
++
++
++def _drop_cached_xcvr_api(physical_port):
++    if platform_chassis is None:
++        return
++    try:
++        platform_chassis.get_sfp(physical_port).remove_xcvr_api()
++    except Exception:
++        # Cache invalidation is best effort; never mask the invalid read.
++        pass
++
++
+ def _wrapper_get_transceiver_info(physical_port):
+     if platform_chassis is not None:
+         try:
+-            return platform_chassis.get_sfp(physical_port).get_transceiver_info()
++            port_info_dict = platform_chassis.get_sfp(physical_port).get_transceiver_info()
+         except NotImplementedError:
+             pass
+         except Exception as e:
+             helper_logger.log_error("Failed to get transceiver info for physical port {}. Exception: {}".format(physical_port, e))
+             common.log_exception_traceback()
++            _drop_cached_xcvr_api(physical_port)
+             return None
+-    return platform_sfputil.get_transceiver_info_dict(physical_port)
++        else:
++            if not _is_valid_xcvr_info(port_info_dict):
++                # The cached XcvrApi may have been built from a bad identifier
++                # byte. Drop it so the retry re-probes the module.
++                _drop_cached_xcvr_api(physical_port)
++                helper_logger.log_warning(
++                    "Ignoring incomplete transceiver info for physical port {}: "
++                    "type={!r} manufacturer={!r} model={!r}".format(
++                        physical_port,
++                        port_info_dict.get('type') if isinstance(port_info_dict, dict) else None,
++                        port_info_dict.get('manufacturer') if isinstance(port_info_dict, dict) else None,
++                        port_info_dict.get('model') if isinstance(port_info_dict, dict) else None))
++                return None
++            return port_info_dict
++    port_info_dict = platform_sfputil.get_transceiver_info_dict(physical_port)
++    if not _is_valid_xcvr_info(port_info_dict):
++        return None
++    return port_info_dict
+ 
+ # Soak SFP insert event until management init completes
+ def _wrapper_soak_sfp_insert_event(sfp_insert_events, port_dict):
