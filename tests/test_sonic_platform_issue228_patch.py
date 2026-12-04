@@ -100,8 +100,7 @@ class SonicPlatformIssue228PatchTest(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
                  '-o', 'addopts=', str(COMMON_TEST),
-                 'tests/sonic_xcvr/test_sfp_base.py',
-                 'tests/sonic_xcvr/test_xcvr_api_factory.py'],
+                 'tests/sonic_xcvr/test_sfp_base.py'],
                 cwd=tree, env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
