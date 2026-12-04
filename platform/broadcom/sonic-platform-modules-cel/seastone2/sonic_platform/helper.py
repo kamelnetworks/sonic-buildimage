@@ -11,6 +11,7 @@ import time
 from collections import namedtuple
 from mmap import *
 from sonic_py_common.device_info import get_platform_and_hwsku
+from . import ipmi_dev
 
 SCALE = 16
 BIN_BITS = 8
@@ -27,14 +28,17 @@ HOST_CHK_CMD = "docker > /dev/null 2>&1"
 # the BMC was saturated and a thermalctld cycle took 45-50 s.
 #
 # Cache duplicate reads only within psud's existing 3-second poll interval.
-# FRU data is static hardware inventory (and PSU fan airflow): cache it for
-# CACHE_TTL_STATIC and invalidate immediately whenever a presence/status read
-# observes a change, so steady-state polls never fork ipmitool for FRU while
-# swaps still refresh on presence change (and expire even if a swap completes
-# between presence polls). LED reads bypass the cache so changes made by
-# another process are visible. Thresholds describe BMC sensors. LED writes
-# leave unrelated readings intact. Other writes invalidate this process's
-# cache only, not other daemon processes.
+# FRU data and fan drawer direction CPLD registers are static hardware
+# identity: cache them for CACHE_TTL_STATIC and invalidate immediately whenever
+# a presence/status read observes a change, so steady-state polls never re-read
+# FRU or direction while swaps still refresh on presence change (and expire
+# even if a swap completes between presence polls). Fan LED reads are cached
+# for CACHE_TTL_READ so the two fans and drawer in one thermalctld cycle share
+# one read, and any fan LED write immediately invalidates that drawer's cached
+# LED read while leaving unrelated readings intact. System LED reads bypass the
+# cache so changes made by another process are visible immediately. Thresholds
+# describe BMC sensors. Other writes invalidate this process's cache only, not
+# other daemon processes.
 CACHE_TTL_READ = 3
 CACHE_TTL_STATIC = 300
 # (lower-cased command prefix, TTL)
@@ -42,12 +46,46 @@ CACHE_TTLS = (
     ("ipmitool raw 0x04 0x2d ", CACHE_TTL_READ),         # Get Sensor Reading
     ("ipmitool raw 0x04 0x27 ", CACHE_TTL_STATIC),       # Get Sensor Threshold
     ("ipmitool raw 0x3a 0x03 0x03 ", CACHE_TTL_READ),    # fan / PSU presence
-    ("ipmitool raw 0x3a 0x0c 0x00 0x02 0x62", 0),    # system LED
+    ("ipmitool raw 0x3a 0x0c 0x00 0x02 0x62", 0),        # system LED
     ("ipmitool raw 0x3a 0x0c 0x00 0x02 ", CACHE_TTL_READ),  # CPLD register read
-    ("ipmitool raw 0x3a 0x0b ", 0),         # fan LED
+    ("ipmitool raw 0x3a 0x0b ", CACHE_TTL_READ),         # fan LED
     ("ipmitool fru list ", CACHE_TTL_STATIC),
     ("ipmitool fru print ", CACHE_TTL_STATIC),
 )
+
+# Fan drawer CPLD direction registers (0x41, 0x45, 0x4d, 0x51) -> presence
+# offset (0..3). Airflow direction is fixed per installed fan drawer.
+_FAN_DIR_REG_TO_DRAWER = {0x41: 0, 0x45: 1, 0x4d: 2, 0x51: 3}
+_DRAWER_TO_FAN_DIR_REG = {
+    drawer: reg for reg, drawer in _FAN_DIR_REG_TO_DRAWER.items()
+}
+
+# Fallback batch for `0x3a` LED/CPLD/presence reads when `/dev/ipmi0` is
+# unavailable (#214): thermalctld issues up to 18 distinct `0x3a` commands per
+# cycle; batching them into one `ipmitool exec` cuts 13-18 forks down to 1.
+RAW3A_BATCH_MARKER = 'seastone2-raw3a-'
+RAW3A_BATCH_CMDS = (
+    ("ipmitool raw 0x3a 0x03 0x03 0", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x03 0x03 1", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x03 0x03 2", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x03 0x03 3", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x03 0x03 4", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x03 0x03 5", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x0c 0x00 0x02 64", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x0c 0x00 0x02 68", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x0c 0x00 0x02 76", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x0c 0x00 0x02 80", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x0c 0x00 0x02 65", CACHE_TTL_STATIC),
+    ("ipmitool raw 0x3a 0x0c 0x00 0x02 69", CACHE_TTL_STATIC),
+    ("ipmitool raw 0x3a 0x0c 0x00 0x02 77", CACHE_TTL_STATIC),
+    ("ipmitool raw 0x3a 0x0c 0x00 0x02 81", CACHE_TTL_STATIC),
+    ("ipmitool raw 0x3a 0x0b 4", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x0b 5", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x0b 6", CACHE_TTL_READ),
+    ("ipmitool raw 0x3a 0x0b 7", CACHE_TTL_READ),
+)
+_RAW3A_BATCH_KEYS = frozenset(cmd for cmd, _ in RAW3A_BATCH_CMDS)
+_RAW3A_BURST_THRESHOLD = 4
 # Bulk sensor snapshot (kamelnetworks/sonic-buildimage#214)
 #
 # #163 removed duplicate reads, but every remaining distinct sensor read was
@@ -147,19 +185,44 @@ _sensor_observations = {}
 # Tests replace this with a synchronous or queued runner; None starts a
 # background thread, so callers never wait for the scan.
 _sensor_executor = None
+_raw3a_burst = {}
+_raw3a_proven = False
+_raw3a_next_scan = 0.0
 _FRU_FIELD_COMMAND = re.compile(
     r"^(ipmitool fru (?:list|print) [0-9]+) \| grep "
     r"'(Board Part Number|Board Serial|Product Name|Product Serial)'\s*$")
 _FAN_LED_WRITE = re.compile(r'^ipmitool raw 0x3a 0x0a [4-7] [0-2]$')
 _SYSTEM_LED_WRITE = re.compile(
     r'^ipmitool raw 0x3a 0x0c 0x00 0x03 0x62 (?:0x10|0x11|0x20|0x33)$')
+# Spread `ipmitool` FRU refreshes (#214)
+#
+# FRU records are static identity data cached for CACHE_TTL_STATIC, so the four
+# fan FRUs expire together and the 300 s refresh used to fork four `ipmitool`
+# processes inside one thermalctld cycle. The direct /dev/ipmi0 path refreshes
+# them with ioctls, but when that path is unavailable (fallback) at most one
+# FRU record is refreshed per FRU_REFRESH_SPREAD seconds: later records keep
+# serving their expired value for another cycle instead of forking. A presence
+# change deletes the record, so a replaced fan/PSU is still read immediately.
+FRU_REFRESH_SPREAD = 10.0
+_FRU_RECORD = re.compile(r'^ipmitool fru (?:list|print) [0-9]+$')
+_fru_fallback_refreshed_at = 0.0
 
 
 def clear_cache():
     """Forgets every cached ipmitool reply."""
+    global _fru_fallback_refreshed_at
     _cache.clear()
     _presence_replies.clear()
+    _fru_fallback_refreshed_at = 0.0
     _drop_sensor_snapshot()
+    _drop_raw3a_state()
+
+
+def _drop_raw3a_state():
+    global _raw3a_proven, _raw3a_next_scan
+    _raw3a_burst.clear()
+    _raw3a_proven = False
+    _raw3a_next_scan = 0.0
 
 
 def _drop_sensor_snapshot():
@@ -619,6 +682,33 @@ def _snapshot_reply(sensor_id, now, allow_refresh=True):
     return None
 
 
+def _cpld_reg_number(key):
+    """Register number of a `raw 0x3a 0x0c 0x00 0x02 <reg>` read, or None."""
+    if not key.startswith("ipmitool raw 0x3a 0x0c 0x00 0x02 "):
+        return None
+    parts = key.split()
+    if len(parts) != 7:
+        return None
+    try:
+        return int(parts[6], 0)
+    except ValueError:
+        return None
+
+
+def _fan_drawer_for_presence_key(key):
+    """Returns fan drawer index (0..3) for a drawer presence read, or None."""
+    if not key.startswith("ipmitool raw 0x3a 0x03 0x03 "):
+        return None
+    parts = key.split()
+    if len(parts) != 6:
+        return None
+    try:
+        offset = int(parts[5], 0)
+    except ValueError:
+        return None
+    return offset if 0 <= offset <= 3 else None
+
+
 def _fru_id_for_presence_key(key):
     """Returns the FRU id associated with a presence/status command, or None."""
     if key == "ipmitool raw 0x04 0x2d 0x72":
@@ -649,12 +739,119 @@ def _observe_presence(key, result):
     if previous is not None and previous != result:
         fru_id = _fru_id_for_presence_key(key)
         suffix = ' {}'.format(fru_id) if fru_id is not None else None
+        drawer = _fan_drawer_for_presence_key(key)
+        dir_reg = _DRAWER_TO_FAN_DIR_REG.get(drawer)
         for cached_key in list(_cache):
-            if not cached_key.startswith("ipmitool fru "):
-                continue
-            if suffix is None or cached_key.endswith(suffix):
+            if cached_key.startswith("ipmitool fru "):
+                if suffix is None or cached_key.endswith(suffix):
+                    del _cache[cached_key]
+            elif dir_reg is not None and _cpld_reg_number(cached_key) == dir_reg:
                 del _cache[cached_key]
     _presence_replies[key] = result
+
+
+def _parse_raw3a_batch(records, todo):
+    """Parses marker-delimited raw 0x3a replies from one `ipmitool exec`."""
+    results = {}
+    current = None
+    for line, stamp in records:
+        text = line.strip()
+        if text.startswith(RAW3A_BATCH_MARKER):
+            try:
+                idx = int(text[len(RAW3A_BATCH_MARKER):])
+                current = todo[idx] if 0 <= idx < len(todo) else None
+            except ValueError:
+                current = None
+            continue
+        if current is None:
+            continue
+        parts = text.split()
+        try:
+            for part in parts:
+                val = int(part, 16)
+                if not (0 <= val <= 0xFF):
+                    raise ValueError(part)
+        except ValueError:
+            current = None
+            continue
+        if parts:
+            cmd_key, cmd_ttl = current
+            results[cmd_key] = (cmd_ttl, ' ' + ' '.join(parts), stamp)
+        current = None
+    return results
+
+
+def _read_raw3a_batch(todo, scan_started):
+    """Runs all expired 0x3a LED/CPLD/presence reads in one `ipmitool exec`."""
+    path = None
+    try:
+        fd, path = tempfile.mkstemp(
+            prefix='seastone2-raw3a-', suffix='.txt')
+        with os.fdopen(fd, 'w') as script:
+            for idx, (cmd_key, _) in enumerate(todo):
+                script.write('echo {}{}\n'.format(RAW3A_BATCH_MARKER, idx))
+                script.write(cmd_key[len('ipmitool '):] + '\n')
+        quoted = shlex.quote(path)
+        ret, records = _read_sdr_elist('stdbuf -oL ipmitool exec ' + quoted)
+        if ret == 127:
+            ret, records = _read_sdr_elist(
+                'ipmitool exec ' + quoted, fixed_stamp=scan_started)
+        return ret, _parse_raw3a_batch(records, todo)
+    except Exception:
+        return 1, {}
+    finally:
+        if path is not None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _raw3a_batch_reply(key, now):
+    """Fallback batch for `0x3a` LED/CPLD/presence bursts without `/dev/ipmi0`.
+
+    Single-fan or lone reads stay individual raw commands; once a daemon emits
+    a burst of `_RAW3A_BURST_THRESHOLD` distinct `0x3a` reads (as thermalctld
+    does), one `ipmitool exec` fetches all expired `0x3a` commands and proves
+    the batch so subsequent cycles refresh on the first expired `0x3a` read.
+    """
+    global _raw3a_proven, _raw3a_next_scan
+    if key not in _RAW3A_BATCH_KEYS:
+        return None
+    for k in list(_raw3a_burst):
+        if _raw3a_burst[k] <= now:
+            del _raw3a_burst[k]
+    if now < _raw3a_next_scan:
+        return None
+    if not _raw3a_proven:
+        _raw3a_burst[key] = now + CACHE_TTL_READ
+        if len(_raw3a_burst) < _RAW3A_BURST_THRESHOLD:
+            return None
+
+    todo = [
+        (cmd_key, cmd_ttl) for cmd_key, cmd_ttl in RAW3A_BATCH_CMDS
+        if not (_cache.get(cmd_key) is not None and _cache[cmd_key][0] > now)
+    ]
+    if not todo:
+        return None
+
+    scan_started = now
+    ret, parsed = _read_raw3a_batch(todo, scan_started)
+    after = time.monotonic()
+    if parsed:
+        for cmd_key, (cmd_ttl, reply, stamp) in parsed.items():
+            _observe_presence(cmd_key, (0, reply.strip()))
+            _cache[cmd_key] = (stamp + cmd_ttl, (0, reply))
+        _raw3a_proven = True
+        _raw3a_burst.clear()
+        _raw3a_next_scan = scan_started + CACHE_TTL_READ
+        entry = _cache.get(key)
+        if entry is not None and entry[0] > after:
+            return entry[1]
+        return None
+
+    _raw3a_next_scan = after + CACHE_TTL_READ
+    return None
 
 
 def _cache_key_and_ttl(cmd):
@@ -666,16 +863,38 @@ def _cache_key_and_ttl(cmd):
     key = ' '.join(cmd.split()).lower()
     for prefix, ttl in CACHE_TTLS:
         if key.startswith(prefix):
+            if prefix == "ipmitool raw 0x3a 0x0c 0x00 0x02 ":
+                reg = _cpld_reg_number(key)
+                if reg == 0x62:
+                    return key, 0
+                if reg in _FAN_DIR_REG_TO_DRAWER:
+                    return key, CACHE_TTL_STATIC
             return key, ttl
     return key, None if key.startswith('ipmitool ') else 0
 
 
+# Direct /dev/ipmi0 client (#214): handles `ipmitool raw ...` and
+# `ipmitool fru list|print <id>` over one persistent OpenIPMI file descriptor
+# per daemon without forking `ipmitool`. Falls back to the #215 batched
+# `ipmitool` path whenever `/dev/ipmi0` is unavailable.
+_direct_ipmi = ipmi_dev.create_default_device()
+
+
+def _run_direct_ipmi(cmd):
+    device = _direct_ipmi
+    if device is None:
+        return None
+    return ipmi_dev.run_command(device, cmd)
+
+
 def run_ipmitool(cmd):
     """
-    Runs an ipmitool command line through the cache.
+    Runs an ipmitool command line through the cache, preferring direct
+    `/dev/ipmi0` ioctl over forking `ipmitool`.
     Returns:
         (exit status, output) as subprocess.getstatusoutput does.
     """
+    global _fru_fallback_refreshed_at
     # Inventory and airflow consumers select different fields from the same
     # FRU. Cache the record, not each grep pipeline: otherwise model/serial
     # alone read a drawer twice, pushing the rear fan past the freshness TTL.
@@ -691,34 +910,62 @@ def run_ipmitool(cmd):
         return (0, selected) if selected else (1, '')
 
     key, ttl = _cache_key_and_ttl(cmd)
-    if ttl is None and not (_FAN_LED_WRITE.fullmatch(key) or
-                            _SYSTEM_LED_WRITE.fullmatch(key)):
+    if _FAN_LED_WRITE.fullmatch(key):
+        # Fan LED write only changes that drawer's LED register; drop its
+        # cached `0x3a 0x0b <offset>` read without invalidating unrelated
+        # sensor or FRU readings.
+        offset = key.split()[4]
+        _cache.pop('ipmitool raw 0x3a 0x0b {}'.format(offset), None)
+    elif ttl is None and not _SYSTEM_LED_WRITE.fullmatch(key):
         # A threshold/power write or an unknown ipmitool command:
         # whatever is cached may describe the state before it.
         _cache.clear()
         _drop_sensor_snapshot()
-    # Known LED-only writes do not change sensors or FRU records. In
-    # particular, cold thermalctld sets each drawer LED twice; clearing these
-    # unrelated readings forces another set of serialized BMC requests.
-    # LED reads themselves are uncached, so no stale LED state survives.
+        _drop_raw3a_state()
     if not ttl:
+        direct = _run_direct_ipmi(cmd)
+        if direct is not None:
+            return direct
         return subprocess.getstatusoutput(cmd)
 
     now = time.monotonic()
     sensor_id = _sensor_read_id(key)
+    entry = _cache.get(key)
+    if entry is not None and entry[0] > now:
+        return entry[1]
+
+    direct = _run_direct_ipmi(cmd)
+    if direct is not None:
+        ret, data = direct
+        _observe_presence(key, (ret, data.strip()))
+        if ret != 0:
+            ttl = min(ttl, CACHE_TTL_READ)
+        _cache[key] = (now + ttl, (ret, data))
+        return ret, data
+
+    if entry is not None and _FRU_RECORD.fullmatch(key):
+        # An expired FRU record may be served once more rather than forking
+        # together with the other FRUs that share its 300 s expiry.
+        if now < _fru_fallback_refreshed_at + FRU_REFRESH_SPREAD:
+            return entry[1]
+
     if sensor_id is not None:
         reply = _snapshot_reply(sensor_id, now, allow_refresh=False)
         if reply is not None:
             return reply
-    entry = _cache.get(key)
-    if entry is not None and entry[0] > now:
-        return entry[1]
-    if sensor_id is not None:
         reply = _snapshot_reply(sensor_id, now, allow_refresh=True)
         if reply is not None:
             return reply
 
+    raw3a_reply = _raw3a_batch_reply(key, now)
+    if raw3a_reply is not None:
+        return raw3a_reply
+
     ret, data = subprocess.getstatusoutput(cmd)
+    if ret == 0 and _FRU_RECORD.fullmatch(key):
+        # Timestamp after the fork so a slow FRU read does not let the next
+        # fan FRU in the same cycle fork too.
+        _fru_fallback_refreshed_at = time.monotonic()
     if sensor_id is not None and ret == 0:
         # An actual raw reply is the only proof of a sensor's conversion.
         _remember_sensor_raw(sensor_id, data)
