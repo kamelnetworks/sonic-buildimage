@@ -1,0 +1,29 @@
+Patches applied to src/sonic-platform-daemons during the sonic-xcvrd wheel build
+(wired via $(SONIC_XCVRD_PY*)_PATCH_ROOT in rules/sonic-xcvrd.mk and slave.mk).
+
+0001-xcvrd-verify-and-retry-sff-tx-disable-writes.patch
+  Harden xcvrd's SffManagerTask against SFF-8636 byte-86/byte-93 dropped writes,
+  transient 0xff / reserved-bit reads, and capability-check read failures (#237):
+  - Read raw 8-bit byte 86 directly via xcvr_eeprom.read_raw() on Sff8636Api /
+    Sff8436Api (single lower-page read preserving bits 4-7, zero upper-page /
+    byte-127 page selects), falling back to get_tx_disable_channel() elsewhere.
+  - Treat reserved bits (bits 4-7 on SFF-8636, e.g. 0xff / 0xf0) or read errors
+    as INVALID; re-read up to 20 times x 50 ms (~0.95 s window, capped across
+    all ports in an event pass by TX_DISABLE_EVENT_PASS_BUDGET_SEC = 1.5 s)
+    without writing.
+  - Write the intended full byte-86 value directly (no read-modify-write from a
+    possibly-invalid read), settle 10 ms, verify the whole byte (including
+    sibling breakout lanes), require two consecutive identical valid reads
+    before taking the "no change needed" branch, and retry up to 5 total writes
+    only when a valid read shows wrong bits.
+  - Perform the same validated pre-read + direct full-byte write_raw (no
+    RegBitField RMW that could write byte-93 bit 7 Software Reset on a 0xff
+    read) + read-back verify for SFF-8636/8436 byte 93 (folding LPMode off and
+    high-power-class enable into one write, skipping if already correct, and
+    reading POWER_CLASS_FIELD directly to distinguish None from Power Class 1).
+  - Treat None / read exceptions in get_xcvr_api(), is_copper(),
+    get_tx_disable_support(), and power setup as deferral ("TX state unverified"
+    + power_setup_pending), retrying non-blockingly every 2 s on later
+    task_worker() passes.
+  - Serialize per-physical-port transceiver EEPROM I/O across xcvrd threads via
+    common.get_pport_lock(physical_port).

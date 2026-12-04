@@ -1188,9 +1188,10 @@ $(addprefix $(PYTHON_WHEELS_PATH)/, $(SONIC_PYTHON_WHEELS)) : $(PYTHON_WHEELS_PA
 	# Skip building the target if it is already loaded from cache
 	if [ -z '$($*_CACHE_LOADED)' ] ; then
 
+		# apply series of patches if exist (at _PATCH_ROOT when a wheel lives in a submodule subdir)
+		if [ -f $(patsubst %/,%,$(or $($*_PATCH_ROOT),$($*_SRC_PATH))).patch/series ]; then exec 9>"$(PYTHON_WHEELS_PATH)/quilt_$(notdir $(patsubst %/,%,$(or $($*_PATCH_ROOT),$($*_SRC_PATH)))).lk" && flock 9; fi
+		if [ -f $(patsubst %/,%,$(or $($*_PATCH_ROOT),$($*_SRC_PATH))).patch/series ]; then pushd $(patsubst %/,%,$(or $($*_PATCH_ROOT),$($*_SRC_PATH))) && ( quilt pop -a -f 1>/dev/null 2>&1 || true ) && QUILT_PATCHES=../$(notdir $(patsubst %/,%,$(or $($*_PATCH_ROOT),$($*_SRC_PATH)))).patch quilt push -a && popd; fi $(LOG)
 		pushd $($*_SRC_PATH) $(LOG_SIMPLE)
-		# apply series of patches if exist
-		if [ -f ../$(notdir $($*_SRC_PATH)).patch/series ]; then ( quilt pop -a -f 1>/dev/null 2>&1 || true ) && QUILT_PATCHES=../$(notdir $($*_SRC_PATH)).patch quilt push -a; fi $(LOG)
 ifneq ($(CROSS_BUILD_ENVIRON),y)
 		# Use pip instead of later setup.py to install dependencies into user home, but uninstall self
 		{ pip$($*_PYTHON_VERSION) install . &&
@@ -1225,10 +1226,9 @@ endif
 		# Archive patched source for static analysis (patches still applied)
 		popd $(LOG_SIMPLE)
 		$(call ARCHIVE_PATCHED_SOURCE,$*)
-		pushd $($*_SRC_PATH) $(LOG_SIMPLE)
 		# clean up
-		if [ -f ../$(notdir $($*_SRC_PATH)).patch/series ]; then quilt pop -a -f; [ -d .pc ] && rm -rf .pc; fi $(LOG)
-		popd $(LOG_SIMPLE)
+		if [ -f $(patsubst %/,%,$(or $($*_PATCH_ROOT),$($*_SRC_PATH))).patch/series ]; then pushd $(patsubst %/,%,$(or $($*_PATCH_ROOT),$($*_SRC_PATH))) && quilt pop -a -f && rm -rf .pc && popd; fi $(LOG)
+		if [ -f $(patsubst %/,%,$(or $($*_PATCH_ROOT),$($*_SRC_PATH))).patch/series ]; then exec 9>&-; fi
 		if [ -f $($*_SRC_PATH)/dist/$* ]; then mv -f $($*_SRC_PATH)/dist/$* $(PYTHON_WHEELS_PATH) $(LOG); else built=$$(ls -t $($*_SRC_PATH)/dist/*.whl 2>/dev/null | head -1); if [ -n "$$built" ]; then echo "Renaming built wheel $$built to the expected name $* (source version machinery differs)" $(LOG); mv -f "$$built" "$(PYTHON_WHEELS_PATH)/$*" $(LOG); else echo "no wheel built in $($*_SRC_PATH)/dist" >&2; exit 1; fi; fi
 
 		# Save the target deb into DPKG cache
