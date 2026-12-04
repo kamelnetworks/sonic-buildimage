@@ -15,7 +15,7 @@ changes, and drop the cache on reset.
 Refs: kamelnetworks/sonic-buildimage#228
 ---
 diff --git a/sonic_platform_base/sfp_base.py b/sonic_platform_base/sfp_base.py
-index 84295a7..5468baf 100644
+index 84295a7..9d32973 100644
 --- a/sonic_platform_base/sfp_base.py
 +++ b/sonic_platform_base/sfp_base.py
 @@ -79,6 +79,7 @@ class SfpBase(device_base.DeviceBase, EepromReadWriteMixin):
@@ -42,22 +42,24 @@ index 84295a7..5468baf 100644
  
      def get_xcvr_api(self):
          """
-@@ -459,8 +467,14 @@ class SfpBase(device_base.DeviceBase, EepromReadWriteMixin):
+@@ -459,8 +467,16 @@ class SfpBase(device_base.DeviceBase, EepromReadWriteMixin):
          Returns:
              An object derived from XcvrApi that corresponds to the SFP
          """
 +        current_id = self._xcvr_api_factory.read_stable_id()
          if self._xcvr_api is None:
              self.refresh_xcvr_api()
-+        elif current_id is not None and current_id != self._xcvr_api_id:
++        elif current_id is not None and current_id != self._xcvr_api_id and \
++                self._xcvr_api_factory.is_supported_id(current_id, bank=self.bank):
 +            self.refresh_xcvr_api()
-+        # An unstable/unreadable identifier is a transient read problem.  Keep
-+        # serving the cached API rather than dropping it in the middle of a
-+        # garbage window (xcvrd validates the data it publishes).
++        # An unstable/unreadable identifier, or a stable but unsupported one
++        # such as 0x00/0xff during a garbage window, is transient.  Keep
++        # serving the cached API rather than dropping it (xcvrd validates the
++        # data it publishes).
          return self._xcvr_api
  
      def remove_xcvr_api(self):
-@@ -468,3 +482,4 @@ class SfpBase(device_base.DeviceBase, EepromReadWriteMixin):
+@@ -468,3 +484,4 @@ class SfpBase(device_base.DeviceBase, EepromReadWriteMixin):
          Removes the cached XcvrApi so that the next get_xcvr_api() call will refresh it.
          """
          self._xcvr_api = None
@@ -80,7 +82,7 @@ index bf3a1fe..e1a1c05 100644
      def get_error_description(self):
          """
 diff --git a/sonic_platform_base/sonic_xcvr/xcvr_api_factory.py b/sonic_platform_base/sonic_xcvr/xcvr_api_factory.py
-index 4bc1cf7..f56065d 100644
+index da0e12c..5cd4061 100644
 --- a/sonic_platform_base/sonic_xcvr/xcvr_api_factory.py
 +++ b/sonic_platform_base/sonic_xcvr/xcvr_api_factory.py
 @@ -54,6 +54,27 @@ class XcvrApiFactory(object):
@@ -111,23 +113,46 @@ index 4bc1cf7..f56065d 100644
      def _create_cmis_api(self, bank=0):
          api = None
          vendor_name = self.lower_memory_info.get_vendor_name()
-@@ -96,8 +117,8 @@ class XcvrApiFactory(object):
+@@ -96,9 +117,8 @@ class XcvrApiFactory(object):
          xcvr_eeprom = XcvrEeprom(self.reader, self.writer, mem_map)
          return api_class(xcvr_eeprom)
  
 -    def create_xcvr_api(self, bank=0):
 -        id = self.lower_memory_info.get_id()
-+    def create_xcvr_api(self, bank=0, identifier=None):
-+        id = self.read_stable_id() if identifier is None else identifier
- 
+-
++    def _get_id_mapping(self, bank=0, identifier=None):
++        """Return the identifier-to-API mapping for this bank."""
          # Instantiate various Optics implementation based upon their respective ID as per SFF8024
          id_mapping = {
+             0x03: (self._create_api, (Sff8472Codes, Sff8472MemMap, Sff8472Api)),
+@@ -117,11 +137,20 @@ class XcvrApiFactory(object):
+         # assigned code is evidence that it does; 0x00, reserved 0x0B-0xFF,
+         # and unreadable replies keep the previous "no API" behaviour.
+         compliance = None
+-        if id == 0x0B:
++        if identifier == 0x0B:
+             compliance = self.lower_memory_info.get_sff8472_compliance()
+         if compliance is not None and 0x01 <= compliance <= 0x0A:
+             id_mapping[0x0B] = (self._create_api,
+                                 (Sff8472Codes, Sff8472MemMap, Sff8472Api))
++        return id_mapping
++
++    def is_supported_id(self, identifier, bank=0):
++        """Return True if the factory has an API for this identifier."""
++        return identifier in self._get_id_mapping(bank, identifier)
++
++    def create_xcvr_api(self, bank=0, identifier=None):
++        id = self.read_stable_id() if identifier is None else identifier
++        id_mapping = self._get_id_mapping(bank, id)
+ 
+         # Check if the ID exists in the mapping
+         if id in id_mapping:
 diff --git a/tests/sonic_xcvr/test_issue228_identifier_stability.py b/tests/sonic_xcvr/test_issue228_identifier_stability.py
 new file mode 100644
-index 0000000..f6f4d69
+index 0000000..5d8f0be
 --- /dev/null
 +++ b/tests/sonic_xcvr/test_issue228_identifier_stability.py
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,131 @@
 +"""Regression tests for kamelnetworks/sonic-buildimage#228.
 +
 +A transceiver that is resetting can return a garbage or unstable identifier
@@ -205,6 +230,20 @@ index 0000000..f6f4d69
 +    # throw away a good cached API.
 +    assert sfp.get_xcvr_api() is cached
 +    factory.create_xcvr_api.assert_not_called()
++
++
++@pytest.mark.parametrize('bad_id', [0x00, 0xff])
++def test_sfp_keeps_cached_api_for_stable_unsupported_identifier(bad_id):
++    sfp = _FakeSfp(bytearray([0x11, 0x06]))
++    cached = sfp.get_xcvr_api()
++    assert isinstance(cached, Sff8636Api)
++    assert sfp._xcvr_api_id == 0x11
++
++    # Two agreeing 0xff/0x00 reads are the usual long garbage window.  Such an
++    # unmapped identifier must not replace a working cached API with None.
++    sfp.eeprom[0] = bad_id
++    assert sfp.get_xcvr_api() is cached
++    assert sfp._xcvr_api_id == 0x11
 +
 +
 +def test_sfp_refreshes_api_after_identifier_change():
