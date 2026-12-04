@@ -57,6 +57,7 @@ class Chassis(ChassisBase):
         }
 
     _global_port_pres_dict = {}
+    POLL_INTERVAL_SECS = 0.5
 
     def __init__(self):
         ChassisBase.__init__(self)
@@ -106,13 +107,28 @@ class Chassis(ChassisBase):
         """
         Returns a nested dictionary containing all devices which have
         experienced a change at chassis level
+
+        Args:
+            timeout: Timeout in milliseconds. If timeout == 0, block until a
+                change is detected.
         """
-        start_ms = time.time() * 1000
+        if timeout < 0:
+            return False, {'sfp': {}}
+
         port_dict = {}
         change_dict = {}
         change_dict['sfp'] = port_dict
         while True:
-            time.sleep(0.5)
+            if timeout:
+                # xcvrd calls this with a 60 s timeout and only services
+                # CONFIG_DB port events between calls. Poll for at most one
+                # interval, and never past the requested timeout, so that a
+                # DPB port change is not delayed for the whole timeout.
+                # Callers loop if they want to wait longer.
+                time.sleep(min(self.POLL_INTERVAL_SECS, timeout / 1000.0))
+            else:
+                time.sleep(self.POLL_INTERVAL_SECS)
+
             for port_num in range(self.PORT_START, (self.PORT_END + 1)):
                 presence = self.get_sfp(port_num).get_presence()
                 if(presence and self._global_port_pres_dict[port_num] == '0'):
@@ -132,9 +148,7 @@ class Chassis(ChassisBase):
                 return True, change_dict
 
             if timeout:
-                now_ms = time.time() * 1000
-                if (now_ms - start_ms >= timeout):
-                    return True, change_dict
+                return True, change_dict
 
     def get_sfp(self, index):
         """
