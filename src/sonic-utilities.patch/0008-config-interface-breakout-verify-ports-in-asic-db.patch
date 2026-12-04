@@ -23,12 +23,13 @@ rows it did write can still be corrected by a later breakout.
 Fixes kamelnetworks/sonic-buildimage#234
 Fixes kamelnetworks/sonic-buildimage#236
 ---
- config/config_mgmt.py           | 126 ++++++++++++++++++++
- config/main.py                  |  17 ++-
- tests/config_dpb_asicdb_test.py | 255 ++++++++++++++++++++++++++++++++++++++++
- tests/config_dpb_test.py        |   1 +
- tests/config_mgmt_test.py       |   1 +
- 5 files changed, 397 insertions(+), 3 deletions(-)
+ config/config_mgmt.py             | 126 ++++++++++++++++++++
+ config/main.py                    |  17 ++-
+ tests/config_dpb_asicdb_test.py   | 255 ++++++++++++++++++++++++++++++++++++++++
+ tests/config_dpb_inherit_test.py  |   1 +
+ tests/config_dpb_test.py          |   1 +
+ tests/config_mgmt_test.py         |   1 +
+ 6 files changed, 398 insertions(+), 3 deletions(-)
 diff --git a/config/config_mgmt.py b/config/config_mgmt.py
 index b8139c8..1a67aa1 100644
 --- a/config/config_mgmt.py
@@ -484,6 +485,16 @@ index 0000000..f79456a
 +        args, kwargs = cmdpb._verifyAddedPortsInAsicDb.call_args
 +        assert kwargs['ports'] == ['Ethernet0']
 +        assert kwargs['timeout'] == 60
+diff --git a/tests/config_dpb_inherit_test.py b/tests/config_dpb_inherit_test.py
+index 6028565..64cf502 100644
+--- a/tests/config_dpb_inherit_test.py
++++ b/tests/config_dpb_inherit_test.py
+@@ -60,4 +60,5 @@
+     cmdpb = config_mgmt.ConfigMgmtDPB(source=config_mgmt.CONFIG_DB_JSON_FILE)
++    cmdpb._verifyAddedPortsInAsicDb = mock.MagicMock(return_value=True)
+     cmdpb.writeConfigDB = mock.MagicMock(return_value=True)
+     cmdpb._verifyAsicDB = mock.MagicMock(return_value=True)
+     return cmdpb
 diff --git a/tests/config_dpb_test.py b/tests/config_dpb_test.py
 index df75e96..6583b7b 100644
 --- a/tests/config_dpb_test.py

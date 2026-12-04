@@ -68,5 +68,7 @@ create_status'; that is the intended trade-off rather than returning a false
 success. The carried tests/config_dpb_asicdb_test.py covers missing OIDs,
 refused ports, the corrective breakout that reuses a refused parent name,
 the add-failure error type, the bounded wait and the breakOutPort call order
-with mock DBs. Keep it after the other patches when resolving series
-conflicts.
+with mock DBs. The 0005 tests/config_dpb_inherit_test.py fixture also stubs
+this added-port wait, like it stubs the deletion wait, so its 14 mtu/fec cases
+never touch ASIC_DB or wait for the timeout. Keep it after the other patches
+when resolving series conflicts.
