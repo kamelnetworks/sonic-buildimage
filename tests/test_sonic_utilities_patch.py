@@ -9,13 +9,25 @@ checks the behaviour the patches add:
     sonic-ntp.yang (NTP_SERVER keyed on inet:host) allows (#129). The
     validator, utilities_common.cli.is_hostname(), is exercised here without
     importing sonic-utilities (that needs swsscommon).
+  - 0005: 'config interface breakout' gives the new ports the mtu and fec of
+    the ports they replace (#197, #225), except that a target mode generating
+    rs (PAM4) keeps rs, 10G children never inherit rs, and 1G children never
+    inherit an active fec. ConfigMgmtDPB._inheritPortAttrs() is run here
+    against a stub data tree.
+  - 0007: warm/fast/express reboot lifecycle hooks (object / prepare / undo),
+    --force, and the 10-lacp partner fast-rate check (#229). The patched hook
+    runner, fast-reboot option parser/wiring, and 10-lacp hook are exercised
+    via the patch's tests/reboot_hooks_test.py suite.
 
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
 import ast
+import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,9 +85,26 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
             self.assertTrue(self.touched[name], f'{name} has no diff headers')
 
     def test_series_applies_to_pinned_submodule(self):
-        # The direct check against the checkout, independent of the export above.
-        for name in self.series:
-            run(['git', 'apply', '--check', '--whitespace=nowarn', str(PATCH_DIR / name)], SUBMODULE)
+        # The direct check against the whole pinned tree, independent of the
+        # export above. Apply the patches in series order with patch(1) and
+        # no fuzz, as quilt does in the build: a patch may rely on context an
+        # earlier one added, and 'git apply' accepts hunks quilt refuses.
+        if not shutil.which('patch'):
+            self.skipTest('patch not found')
+        tree = Path(tempfile.mkdtemp(prefix='sonic-utilities-tree-'))
+        try:
+            archive = subprocess.run(['git', 'archive', 'HEAD'], cwd=SUBMODULE,
+                                     capture_output=True, check=True).stdout
+            subprocess.run(['tar', '-x', '-C', str(tree)], input=archive, check=True)
+            for name in self.series:
+                with self.subTest(patch=name):
+                    run(['patch', '-p1', '--fuzz=0', '--forward', '--batch', '--silent',
+                         '--no-backup-if-mismatch', '-i', str(PATCH_DIR / name)], tree)
+            for rel in ('scripts/reboot_hooks_helper', 'scripts/reboot-hooks.d/10-lacp'):
+                mode = stat.S_IMODE(os.stat(tree / rel).st_mode)
+                self.assertTrue(mode & stat.S_IXUSR, f'{rel} is not executable (mode {oct(mode)})')
+        finally:
+            shutil.rmtree(tree, ignore_errors=True)
 
     def patched(self, path):
         return (self.tmp / path).read_text()
@@ -88,6 +117,99 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         namespace = {}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), path, 'exec'), namespace)
         return namespace[name]
+
+    def extract_method(self, path, cls, name):
+        """Compile one method of a class in a patched file, without importing it."""
+        module = ast.parse(self.patched(path))
+        classes = [n for n in module.body if isinstance(n, ast.ClassDef) and n.name == cls]
+        self.assertEqual(len(classes), 1, f'{cls} not found once in {path}')
+        nodes = [n for n in classes[0].body if isinstance(n, ast.FunctionDef) and n.name == name]
+        self.assertEqual(len(nodes), 1, f'{cls}.{name} not found once in {path}')
+        namespace = {}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), path, 'exec'), namespace)
+        return namespace[name]
+
+    def test_breakout_inherits_before_deleting(self):
+        main = self.patched('config/config_mgmt.py')
+        start = main.index('    def breakOutPort(')
+        body = main[start:main.index('\n    def ', start + 1)]
+        self.assertLess(body.index('self._inheritPortAttrs('), body.index('self._deletePorts('))
+        self.assertIn('config_dpb_inherit_test.py',
+                      ' '.join(self.touched['0005-config-interface-breakout-new-ports-inherit-mtu-and-fec.patch']))
+
+    def test_inherit_port_attrs(self):
+        inherit = self.extract_method('config/config_mgmt.py', 'ConfigMgmtDPB', '_inheritPortAttrs')
+
+        class Dpb:
+            def __init__(self, ports):
+                self.sy = type('Sy', (), {'getData': lambda _: {'PORT': ports}})()
+
+            def sysLog(self, **kwargs):
+                pass
+
+        def run(old, new, delPorts=None):
+            portJson = {'PORT': new}
+            out = inherit(Dpb(old), delPorts=delPorts or list(old), portJson=portJson)
+            self.assertEqual(portJson, {'PORT': new}, 'portJson was modified in place')
+            return out['PORT']
+
+        # 1x100G -> 4x25G: the children get the parent's mtu and fec
+        children = {f'Ethernet{i}': {'lanes': str(65 + i), 'speed': '25000'} for i in range(4)}
+        out = run({'Ethernet0': {'lanes': '65,66,67,68', 'mtu': '9216', 'fec': 'rs'}}, children)
+        self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9216', 'rs')})
+        self.assertEqual(sorted(out), sorted(children))
+        # 4x25G -> 1x100G: highest mtu, first active fec in lane order
+        old = {'Ethernet3': {'lanes': '68', 'fec': 'fc'}, 'Ethernet2': {'lanes': '67', 'fec': 'rs', 'mtu': '1500'},
+               'Ethernet1': {'lanes': '66', 'mtu': 9216}, 'Ethernet0': {'lanes': '65', 'fec': 'none'}}
+        out = run(old, {'Ethernet0': {'lanes': '65,66,67,68', 'speed': '100000'}})
+        self.assertEqual(out['Ethernet0'], {'lanes': '65,66,67,68', 'speed': '100000', 'mtu': '9216', 'fec': 'rs'})
+        # nothing set: no mtu, fec none
+        out = run({'Ethernet0': {'lanes': '65,66,67,68'}}, children)
+        self.assertEqual({tuple(sorted(e)) for e in out.values()}, {('fec', 'lanes', 'speed')})
+        self.assertEqual({e['fec'] for e in out.values()}, {'none'})
+        # 400G -> 4x100G (Silverstone-X, 50G PAM4 lanes): platform rs stays without an active fec
+        pam4 = {f'Ethernet{i}': {'lanes': f'{i + 1},{i + 2}', 'speed': '100000', 'fec': 'rs'} for i in range(0, 8, 2)}
+        out = run({'Ethernet0': {'lanes': '1,2,3,4,5,6,7,8', 'fec': 'none', 'mtu': '9100'}}, pam4)
+        self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9100', 'rs')})
+        # PAM4 target with an old fc keeps the generated rs, not fc
+        out = run({'Ethernet0': {'lanes': '1,2,3,4,5,6,7,8', 'fec': 'fc', 'mtu': '9216'}}, pam4)
+        self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9216', 'rs')})
+        # non-PAM4 target with an old rs inherits rs
+        out = run({'Ethernet8': {'lanes': '73,74,75,76', 'fec': 'rs', 'mtu': '9000'}},
+                  {f'Ethernet{i}': {'lanes': str(i), 'speed': '25000'} for i in range(8, 12)})
+        self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9000', 'rs')})
+        # no active old fec keeps the generated value
+        out = run({'Ethernet0': {'lanes': '1,2,3,4,5,6,7,8', 'fec': 'none'}}, pam4)
+        self.assertEqual({e['fec'] for e in out.values()}, {'rs'})
+        # 400G-rs -> 4x10G (Silverstone-X 4x10G[25G](4), #225): 10G never inherits rs
+        ten_g = {f'Ethernet{i}': {'lanes': str(217 + i), 'speed': '10000'} for i in range(4)}
+        out = run({'Ethernet0': {'lanes': '217,218,219,220,221,222,223,224',
+                                 'speed': '400000', 'mtu': '9100', 'fec': 'rs'}}, ten_g)
+        self.assertEqual({(e['mtu'], e['fec'], e['speed']) for e in out.values()},
+                         {('9100', 'none', '10000')})
+        # 100G-rs -> 4x10G: 10G never inherits rs, keeps mtu
+        out = run({'Ethernet8': {'lanes': '73,74,75,76', 'speed': '100000',
+                                 'mtu': '9216', 'fec': 'rs'}},
+                  {f'Ethernet{i}': {'lanes': str(65 + i), 'speed': '10000'} for i in range(8, 12)})
+        self.assertEqual({(e['mtu'], e['fec'], e['speed']) for e in out.values()},
+                         {('9216', 'none', '10000')})
+        # 400G-rs -> 4x10G with a platform default fec keeps that platform default
+        ten_g_fc = {f'Ethernet{i}': {'lanes': str(217 + i), 'speed': '10000', 'fec': 'fc'}
+                    for i in range(4)}
+        out = run({'Ethernet0': {'lanes': '217,218,219,220,221,222,223,224',
+                                 'speed': '400000', 'mtu': '9100', 'fec': 'rs'}}, ten_g_fc)
+        self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9100', 'fc')})
+        # 100G-fc -> 4x10G: 10G still accepts Clause 74 fc
+        out = run({'Ethernet8': {'lanes': '73,74,75,76', 'speed': '100000',
+                                 'mtu': '9216', 'fec': 'fc'}},
+                  {f'Ethernet{i}': {'lanes': str(65 + i), 'speed': '10000'} for i in range(8, 12)})
+        self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9216', 'fc')})
+        # 1G children never inherit rs or fc
+        one_g = {f'Ethernet{i}': {'lanes': str(73 + i), 'speed': '1000'} for i in range(4)}
+        for old_fec in ('rs', 'fc'):
+            out = run({'Ethernet0': {'lanes': '73,74,75,76', 'speed': '100000',
+                                     'mtu': '9000', 'fec': old_fec}}, one_g)
+            self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9000', 'none')})
 
     def test_ntp_add_uses_hostname_validation(self):
         main = self.patched('config/main.py')
@@ -105,6 +227,40 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
                       'ntp example.com', 'ntp,example.com', 'a' * 64 + '.example.com',
                       '.'.join(['a' * 50] * 5), '2001:db8::1', 'ntp.example.com\n']:
             self.assertFalse(is_hostname(value), repr(value))
+
+    def test_warm_reboot_hooks_and_lacp_check(self):
+        patch_name = '0007-warm-reboot-add-lifecycle-hooks-and-lacp-fast-rate-check.patch'
+        self.assertIn(patch_name, self.touched)
+        for rel in ('scripts/fast-reboot', 'scripts/reboot_hooks_helper',
+                    'scripts/reboot-hooks.d/10-lacp', 'setup.py', 'tests/reboot_hooks_test.py'):
+            self.assertIn(rel, self.touched[patch_name])
+
+        # Verify patched shell scripts have valid bash syntax.
+        for rel in ('scripts/fast-reboot', 'scripts/reboot_hooks_helper'):
+            run(['bash', '-n', str(self.tmp / rel)], self.tmp)
+
+        # Verify setup.py installs the hook helper and 10-lacp drop-in.
+        setup_text = self.patched('setup.py')
+        self.assertIn("'scripts/reboot_hooks_helper'", setup_text)
+        self.assertIn('"share/sonic/reboot-hooks.d"', setup_text)
+        self.assertIn('"scripts/reboot-hooks.d/10-lacp"', setup_text)
+
+        # Ensure patched code carries no fork-specific paths (upstream-ready).
+        for rel in ('scripts/fast-reboot', 'scripts/reboot_hooks_helper',
+                    'scripts/reboot-hooks.d/10-lacp'):
+            self.assertNotIn('kamel', self.patched(rel).lower(), f'fork-specific reference in {rel}')
+
+        # Run the full hook runner + fast-reboot + 10-lacp unit test suite by
+        # absolute path in isolated mode (-I) so inherited PYTHONPATH entries
+        # (e.g. src/sonic-py-common/tests/__init__.py) cannot shadow self.tmp/tests.
+        proc = subprocess.run(
+            [sys.executable, '-I', str(self.tmp / 'tests' / 'reboot_hooks_test.py'), '-v'],
+            cwd=self.tmp,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == '__main__':

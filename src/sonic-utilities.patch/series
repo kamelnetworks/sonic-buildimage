@@ -1,3 +1,7 @@
 0001-config-Accept-hostnames-in-config-ntp-add-for-server.patch
 0002-acl-loader-Convert-openconfig-source-mac-destination.patch
 0003-show-vxlan-requested-peers-without-tunnel-state.patch
+0004-db_migrator-remove-valid_speeds-from-PORT-entries.patch
+0005-config-interface-breakout-new-ports-inherit-mtu-and-fec.patch
+0006-db_migrator-clamp-VLAN-mtu-to-9100.patch
+0007-warm-reboot-add-lifecycle-hooks-and-lacp-fast-rate-check.patch

@@ -1,0 +1,1300 @@
+From cf09e60238df19d5eafa73ff73eb883bac2ebe59 Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Tue, 1 Dec 2026 22:41:13 +0000
+Subject: [PATCH] warm-reboot: add lifecycle hooks and LACP fast-rate check
+
+Add a drop-in pre-reboot hook runner to the warm/fast/express reboot path
+(scripts/fast-reboot, which warm-reboot and express-reboot symlink to)
+with three lifecycle phases:
+
+- object: runs all executable hooks in lexical order before any state
+  changes, collects every objection, and aborts with exit code 41 unless
+  --force is passed (keeping the existing -f meaning intact).
+- prepare: runs hooks in lexical order after objections and pre-checks
+  pass, before services are stopped.
+- undo: runs prepared hooks in reverse order from clear_boot() if the
+  reboot aborts before the fully-committed point (set +e).
+
+Hooks are discovered across (highest precedence first, overridable via
+REBOOT_HOOK_DIRS):
+  /etc/sonic/reboot-hooks.d
+  /usr/local/share/sonic/reboot-hooks.d
+  /usr/share/sonic/reboot-hooks.d
+
+Same-named entries in an earlier directory override later ones, allowing
+operators to mask built-in hooks with a symlink to /dev/null.
+
+Ship the first built-in hook, 10-lacp, which queries running teamd
+containers via `docker exec <teamd> teamdctl <pc> state dump` and
+objects if any PortChannel member's partner_lacpdu_info.state has bit 1
+(0x02, LACP_Timeout / short timeout) set, naming the PortChannel, member
+interface, and partner system ID. Missing/stopped teamd containers and
+LAGs without members are handled cleanly.
+---
+ scripts/fast-reboot            |  66 +++-
+ scripts/reboot-hooks.d/10-lacp | 158 ++++++++
+ scripts/reboot_hooks_helper    | 263 +++++++++++++
+ setup.py                       |   2 +
+ tests/reboot_hooks_test.py     | 658 +++++++++++++++++++++++++++++++++
+ 5 files changed, 1146 insertions(+), 1 deletion(-)
+ create mode 100755 scripts/reboot-hooks.d/10-lacp
+ create mode 100755 scripts/reboot_hooks_helper
+ create mode 100644 tests/reboot_hooks_test.py
+
+diff --git a/scripts/fast-reboot b/scripts/fast-reboot
+index 3fd6c25..f0d4c99 100755
+--- a/scripts/fast-reboot
++++ b/scripts/fast-reboot
+@@ -12,6 +12,7 @@ REBOOT_TYPE="${REBOOT_SCRIPT_NAME}"
+ SHUTDOWN_ORDER_FILE="/etc/sonic/${REBOOT_TYPE}_order"
+ VERBOSE=no
+ FORCE=no
++FORCE_HOOKS=no
+ IGNORE_ASIC=no
+ IGNORE_DB_CHECK=no
+ STRICT=no
+@@ -53,6 +54,8 @@ EXIT_NO_MIRROR_SESSION_ACLS=24
+ EXIT_PFC_STORM_DETECTED=25
+ EXIT_LEFTOVER_CPA_TUNNEL=30
+ EXIT_SSD_HEALTH_FAILURE=40
++EXIT_HOOK_OBJECTION=41
++EXIT_HOOK_PREPARE_FAILURE=42
+ 
+ [ -f /usr/share/sonic/device/$PLATFORM/asic.conf ] && . /usr/share/sonic/device/$PLATFORM/asic.conf
+ NUM_ASIC=${NUM_ASIC:-1}
+@@ -107,6 +110,13 @@ function debug()
+     logger "$message"
+ }
+ 
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++if [[ -f "${SCRIPT_DIR}/reboot_hooks_helper" ]]; then
++    source "${SCRIPT_DIR}/reboot_hooks_helper"
++else
++    source reboot_hooks_helper
++fi
++
+ # Executes a given command in parallel for multiple ASICs, or globally depending on scope.
+ # Exports the NETNS and DEV environment variables to the command.
+ #
+@@ -256,6 +266,7 @@ function showHelpAndExit()
+     echo "    -h,-? : get this help"
+     echo "    -v    : turn on verbose"
+     echo "    -f    : force execution - ignore Orchagent RESTARTCHECK failure"
++    echo "    --force : bypass pre-reboot hook objections"
+     echo "    -i    : force execution - ignore ASIC MD5-checksum-verification"
+     echo "    -d    : force execution - ignore database integrity check"
+     echo "    -r    : reboot with /sbin/reboot"
+@@ -276,6 +287,49 @@ function showHelpAndExit()
+ 
+ function parseOptions()
+ {
++    local args=()
++    local end_of_opts=no
++    while [[ $# -gt 0 ]]; do
++        if [[ "${end_of_opts}" == "yes" ]]; then
++            args+=("$1")
++            shift
++            continue
++        fi
++        case "$1" in
++            --force)
++                FORCE_HOOKS=yes
++                shift
++                ;;
++            --help)
++                showHelpAndExit
++                ;;
++            --)
++                end_of_opts=yes
++                args+=("$1")
++                shift
++                ;;
++            --*)
++                error "Unknown option: $1"
++                exit "${EXIT_FAILURE}"
++                ;;
++            -c|-m)
++                if [[ $# -ge 2 ]]; then
++                    args+=("$1" "$2")
++                    shift 2
++                else
++                    args+=("$1")
++                    shift
++                fi
++                ;;
++            *)
++                args+=("$1")
++                shift
++                ;;
++        esac
++    done
++    set -- ${args[@]+"${args[@]}"}
++
++    OPTIND=1
+     while getopts "vfidh?rkxc:sDunNm:" opt; do #TODO "t" is missing
+         case ${opt} in
+             h|\? )
+@@ -375,6 +429,8 @@ function clear_boot()
+     # common_clear
+     debug "${REBOOT_SCRIPT_NAME} failure ($?) cleanup ..."
+ 
++    run_reboot_hooks_undo
++
+     /sbin/kexec -u -a || /bin/true
+ 
+     if [[ $NUM_ASIC -eq 1 ]]; then
+@@ -948,7 +1004,7 @@ function check_conflict_boot_in_fw_update() {
+ }
+ 
+ # main starts here
+-parseOptions $@
++parseOptions "$@"
+ 
+ # Filter ASIC list based on -m option
+ filter_asic_list
+@@ -976,6 +1032,11 @@ fi
+ 
+ debug "Starting $REBOOT_TYPE"
+ 
++# Run pre-reboot hook objections before detaching or mutating system state
++if [[ x"${ALREADY_DETACHED}" != x"yes" ]]; then
++    run_reboot_hooks_object || exit $?
++fi
++
+ # re-run the script in background mode with detaching from the terminal session
+ if [[ x"${DETACH}" == x"yes" && x"${ALREADY_DETACHED}" == x"" ]]; then
+    echo "Detaching the process from the terminal session. Redirecting output to ${LOG_PATH}."
+@@ -1144,6 +1205,8 @@ fi
+ 
+ execute_in_namespaces all init_warm_reboot_states
+ 
++run_reboot_hooks_prepare || exit $?
++
+ execute_in_namespaces asic start_lag_keepalive
+ 
+ if [[ $NUM_ASIC -eq 1 ]]; then
+@@ -1232,6 +1295,7 @@ fi
+ 
+ # We are fully committed to reboot from this point on because critical
+ # service will go down and we cannot recover from it.
++mark_reboot_hooks_committed
+ set +e
+ 
+ 
+diff --git a/scripts/reboot-hooks.d/10-lacp b/scripts/reboot-hooks.d/10-lacp
+new file mode 100755
+index 0000000..c4b595a
+--- /dev/null
++++ b/scripts/reboot-hooks.d/10-lacp
+@@ -0,0 +1,158 @@
++#!/usr/bin/env python3
++"""Pre-reboot hook: object if any LACP peer requests short timeout (fast rate).
++
++During warm/fast/express reboot, teamd is down for longer than the 3-second
++LACP short timeout (IEEE 802.1AX LACP_Timeout, bit 1 = 0x02 in
++partner_lacpdu_info.state). If a peer has bit 1 set, it will time out and drop
++the LAG member while the control plane is restarting.
++
++Only the partner's LACP_Timeout bit matters; our own actor fast_rate does not.
++"""
++
++import json
++import os
++import re
++import subprocess
++import sys
++
++LACP_STATE_SHORT_TIMEOUT = 0x02
++TEAMD_CONTAINER_RE = re.compile(r"^teamd\d*$")
++
++
++def _run_cmd(cmd):
++    try:
++        return subprocess.run(
++            cmd,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++            check=False,
++        )
++    except OSError:
++        return None
++
++
++def list_teamd_containers(docker_bin="docker"):
++    """Return sorted names of running teamd containers (teamd, teamd0, ...)."""
++    proc = _run_cmd([docker_bin, "ps", "--filter", "status=running", "--format", "{{.Names}}"])
++    if proc is None or proc.returncode != 0:
++        return []
++    containers = [
++        line.strip()
++        for line in proc.stdout.splitlines()
++        if TEAMD_CONTAINER_RE.match(line.strip())
++    ]
++    return sorted(containers)
++
++
++def list_portchannels(container, docker_bin="docker"):
++    """List active PortChannel names managed by teamd inside container."""
++    cmd = [
++        docker_bin,
++        "exec",
++        container,
++        "sh",
++        "-c",
++        'for s in /var/run/teamd/*.sock; do [ -e "$s" ] && basename "$s" .sock; done',
++    ]
++    proc = _run_cmd(cmd)
++    if proc is None or proc.returncode != 0:
++        return []
++    return sorted(line.strip() for line in proc.stdout.splitlines() if line.strip())
++
++
++def dump_portchannel_state(container, portchannel, docker_bin="docker"):
++    """Return parsed JSON from `docker exec <container> teamdctl <pc> state dump`."""
++    proc = _run_cmd([docker_bin, "exec", container, "teamdctl", portchannel, "state", "dump"])
++    if proc is None or proc.returncode != 0 or not proc.stdout.strip():
++        return None
++    try:
++        return json.loads(proc.stdout)
++    except ValueError:
++        return None
++
++
++def find_fast_rate_members(portchannel, state_data, container=None):
++    """Inspect a teamdctl state dump dict and return objection strings.
++
++    Objects when any member's runner.partner_lacpdu_info.state has bit 1 (0x02)
++    set. Handles non-LACP runners, missing/empty ports, and incomplete entries.
++    """
++    if not isinstance(state_data, dict):
++        return []
++
++    setup = state_data.get("setup")
++    if isinstance(setup, dict):
++        runner_name = setup.get("runner_name")
++        if runner_name is not None and runner_name != "lacp":
++            return []
++
++    ports = state_data.get("ports")
++    if not isinstance(ports, dict) or not ports:
++        return []
++
++    objections = []
++    prefix = f"{container} " if container and container != "teamd" else ""
++    for member in sorted(ports):
++        port_info = ports.get(member)
++        if not isinstance(port_info, dict):
++            continue
++        runner = port_info.get("runner")
++        if not isinstance(runner, dict):
++            continue
++        partner = runner.get("partner_lacpdu_info")
++        if not isinstance(partner, dict):
++            continue
++        raw_state = partner.get("state")
++        if raw_state is None or isinstance(raw_state, bool):
++            continue
++        try:
++            state = int(raw_state)
++        except (TypeError, ValueError):
++            continue
++
++        if state & LACP_STATE_SHORT_TIMEOUT:
++            partner_system = partner.get("system") or "unknown"
++            objections.append(
++                f"{prefix}{portchannel} member {member} "
++                f"(partner system {partner_system}): "
++                f"LACP partner requests short timeout / fast rate (state={state})"
++            )
++
++    return objections
++
++
++def check_lacp(docker_bin="docker"):
++    """Query all running teamd containers and collect fast-rate objections."""
++    objections = []
++    for container in list_teamd_containers(docker_bin=docker_bin):
++        for portchannel in list_portchannels(container, docker_bin=docker_bin):
++            state_data = dump_portchannel_state(container, portchannel, docker_bin=docker_bin)
++            if state_data is None:
++                continue
++            objections.extend(find_fast_rate_members(portchannel, state_data, container=container))
++    return objections
++
++
++def main(argv=None):
++    if argv is None:
++        argv = sys.argv[1:]
++    if not argv:
++        print("Usage: 10-lacp <object|prepare|undo>", file=sys.stderr)
++        return 2
++
++    phase = argv[0]
++    if phase != "object":
++        return 0
++
++    docker_bin = os.environ.get("DOCKER", "docker")
++    objections = check_lacp(docker_bin=docker_bin)
++    if objections:
++        for line in objections:
++            print(line)
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/scripts/reboot_hooks_helper b/scripts/reboot_hooks_helper
+new file mode 100755
+index 0000000..40fae29
+--- /dev/null
++++ b/scripts/reboot_hooks_helper
+@@ -0,0 +1,263 @@
++#!/bin/bash
++#
++# Pre-reboot hook runner for SONiC warm-reboot / fast-reboot / express-reboot.
++#
++# Drop-in directories (highest precedence first; overridable via REBOOT_HOOK_DIRS):
++#   1. /etc/sonic/reboot-hooks.d             (local/operator hooks & overrides)
++#   2. /usr/local/share/sonic/reboot-hooks.d (built-in sonic-utilities hooks)
++#   3. /usr/share/sonic/reboot-hooks.d       (vendor/package hooks)
++#
++# Entries with the same basename in an earlier directory override later ones.
++# Symlinking a hook name to /dev/null in /etc/sonic/reboot-hooks.d masks a
++# built-in hook. Non-executable files, dotfiles, and backup files are ignored.
++#
++# Hook lifecycle:
++#   <hook> object   - Read-only check before any reboot state changes.
++#                     Exit 0 to allow; exit non-zero and print reason(s) to
++#                     object. All hooks run so all objections are reported
++#                     together. Bypassed when --force is passed.
++#   <hook> prepare  - Called in lexical order after objections and pre-checks
++#                     pass, before services are stopped.
++#   <hook> undo     - Called in reverse order of hooks that completed prepare
++#                     if the reboot aborts before the fully-committed point.
++#
++# Environment variables exported to hooks:
++#   REBOOT_TYPE         - Effective reboot type (warm-reboot, fast-reboot, ...)
++#   REBOOT_SCRIPT_NAME  - Invoked command name
++#   REBOOT_PHASE        - Current phase (object, prepare, undo)
++#   REBOOT_FORCE        - "yes" if --force was passed, otherwise "no"
++#   REBOOT_VERBOSE      - "yes" if -v was passed, otherwise "no"
++#   REBOOT_HOOK_TIMEOUT - Per-hook timeout in seconds
++
++EXIT_HOOK_OBJECTION="${EXIT_HOOK_OBJECTION:-41}"
++EXIT_HOOK_PREPARE_FAILURE="${EXIT_HOOK_PREPARE_FAILURE:-42}"
++REBOOT_HOOK_DIRS="${REBOOT_HOOK_DIRS:-/etc/sonic/reboot-hooks.d:/usr/local/share/sonic/reboot-hooks.d:/usr/share/sonic/reboot-hooks.d}"
++REBOOT_HOOK_TIMEOUT="${REBOOT_HOOK_TIMEOUT:-30}"
++REBOOT_HOOK_KILL_AFTER="${REBOOT_HOOK_KILL_AFTER:-5}"
++FORCE_HOOKS="${FORCE_HOOKS:-no}"
++
++REBOOT_DISCOVERED_HOOKS=()
++REBOOT_PREPARED_HOOKS=()
++REBOOT_HOOKS_COMMITTED="no"
++REBOOT_HOOKS_UNDONE="no"
++REBOOT_LAST_HOOK_OUTPUT=""
++REBOOT_LAST_HOOK_RC=0
++
++if ! declare -F error >/dev/null 2>&1; then
++    function error()
++    {
++        echo "$*" >&2
++    }
++fi
++
++if ! declare -F debug >/dev/null 2>&1; then
++    function debug()
++    {
++        if [[ "${VERBOSE:-no}" == "yes" ]]; then
++            echo "$*"
++        fi
++    }
++fi
++
++function discover_reboot_hooks()
++{
++    REBOOT_DISCOVERED_HOOKS=()
++    local -A seen_hooks=()
++    local -a dirs=()
++    local dir entry name
++
++    IFS=':' read -ra dirs <<< "${REBOOT_HOOK_DIRS}"
++    for dir in "${dirs[@]}"; do
++        [[ -d "${dir}" ]] || continue
++        for entry in "${dir}"/*; do
++            [[ -e "${entry}" || -L "${entry}" ]] || continue
++            name="$(basename "${entry}")"
++            case "${name}" in
++                .*|*~|*.bak|*.dpkg-*|*.rpm*|README|README.*)
++                    continue
++                    ;;
++            esac
++            if [[ -z "${seen_hooks[${name}]+x}" ]]; then
++                seen_hooks["${name}"]="${entry}"
++            fi
++        done
++    done
++
++    local -a sorted_names=()
++    if [[ ${#seen_hooks[@]} -gt 0 ]]; then
++        while IFS= read -r name; do
++            [[ -n "${name}" ]] && sorted_names+=("${name}")
++        done < <(printf '%s\n' "${!seen_hooks[@]}" | LC_ALL=C sort)
++    fi
++
++    for name in "${sorted_names[@]}"; do
++        entry="${seen_hooks[${name}]}"
++        if [[ -f "${entry}" && -x "${entry}" ]]; then
++            REBOOT_DISCOVERED_HOOKS+=("${entry}")
++        fi
++    done
++}
++
++function _run_single_reboot_hook()
++{
++    local hook="$1"
++    local phase="$2"
++    REBOOT_LAST_HOOK_OUTPUT=""
++    REBOOT_LAST_HOOK_RC=0
++
++    local rc=0
++    local out=""
++    if command -v timeout >/dev/null 2>&1 && [[ -n "${REBOOT_HOOK_TIMEOUT}" && "${REBOOT_HOOK_TIMEOUT}" != "0" ]]; then
++        out=$(
++            REBOOT_TYPE="${REBOOT_TYPE:-}" \
++            REBOOT_SCRIPT_NAME="${REBOOT_SCRIPT_NAME:-}" \
++            REBOOT_PHASE="${phase}" \
++            REBOOT_FORCE="${FORCE_HOOKS:-no}" \
++            REBOOT_VERBOSE="${VERBOSE:-no}" \
++            REBOOT_HOOK_TIMEOUT="${REBOOT_HOOK_TIMEOUT}" \
++            timeout --kill-after="${REBOOT_HOOK_KILL_AFTER}" "${REBOOT_HOOK_TIMEOUT}" "${hook}" "${phase}" 2>&1
++        ) || rc=$?
++    else
++        out=$(
++            REBOOT_TYPE="${REBOOT_TYPE:-}" \
++            REBOOT_SCRIPT_NAME="${REBOOT_SCRIPT_NAME:-}" \
++            REBOOT_PHASE="${phase}" \
++            REBOOT_FORCE="${FORCE_HOOKS:-no}" \
++            REBOOT_VERBOSE="${VERBOSE:-no}" \
++            REBOOT_HOOK_TIMEOUT="${REBOOT_HOOK_TIMEOUT}" \
++            "${hook}" "${phase}" 2>&1
++        ) || rc=$?
++    fi
++
++    REBOOT_LAST_HOOK_OUTPUT="${out}"
++    REBOOT_LAST_HOOK_RC="${rc}"
++}
++
++function run_reboot_hooks_object()
++{
++    discover_reboot_hooks
++    if [[ ${#REBOOT_DISCOVERED_HOOKS[@]} -eq 0 ]]; then
++        return 0
++    fi
++
++    local -a objections=()
++    local objecting_hooks=0
++    local hook name line
++
++    for hook in "${REBOOT_DISCOVERED_HOOKS[@]}"; do
++        name="$(basename "${hook}")"
++        debug "Running reboot hook (${name}) phase=object"
++        _run_single_reboot_hook "${hook}" "object"
++        if [[ ${REBOOT_LAST_HOOK_RC} -ne 0 ]]; then
++            objecting_hooks=$((objecting_hooks + 1))
++            if [[ ${REBOOT_LAST_HOOK_RC} -eq 124 || ${REBOOT_LAST_HOOK_RC} -eq 137 ]]; then
++                objections+=("[${name}] timed out after ${REBOOT_HOOK_TIMEOUT}s")
++                if [[ -n "${REBOOT_LAST_HOOK_OUTPUT}" ]]; then
++                    while IFS= read -r line; do
++                        [[ -n "${line}" ]] && objections+=("[${name}] ${line}")
++                    done <<< "${REBOOT_LAST_HOOK_OUTPUT}"
++                fi
++            elif [[ -n "${REBOOT_LAST_HOOK_OUTPUT}" ]]; then
++                while IFS= read -r line; do
++                    [[ -n "${line}" ]] && objections+=("[${name}] ${line}")
++                done <<< "${REBOOT_LAST_HOOK_OUTPUT}"
++            else
++                objections+=("[${name}] objected (exit code ${REBOOT_LAST_HOOK_RC})")
++            fi
++        fi
++    done
++
++    if [[ ${objecting_hooks} -gt 0 ]]; then
++        local item
++        if [[ "${FORCE_HOOKS}" == "yes" ]]; then
++            error "WARNING: ${REBOOT_TYPE:-reboot} objected by ${objecting_hooks} hook(s); bypassing due to --force:"
++            for item in "${objections[@]}"; do
++                error "  ${item}"
++            done
++            return 0
++        fi
++
++        error "${REBOOT_TYPE:-reboot} blocked by ${objecting_hooks} hook(s):"
++        for item in "${objections[@]}"; do
++            error "  ${item}"
++        done
++        error "Aborting ${REBOOT_TYPE:-reboot}. Re-run with --force to bypass hook objections."
++        return "${EXIT_HOOK_OBJECTION}"
++    fi
++
++    return 0
++}
++
++function run_reboot_hooks_prepare()
++{
++    discover_reboot_hooks
++    REBOOT_PREPARED_HOOKS=()
++    REBOOT_HOOKS_UNDONE="no"
++
++    if [[ ${#REBOOT_DISCOVERED_HOOKS[@]} -eq 0 ]]; then
++        return 0
++    fi
++
++    local hook name line
++    for hook in "${REBOOT_DISCOVERED_HOOKS[@]}"; do
++        name="$(basename "${hook}")"
++        debug "Running reboot hook (${name}) phase=prepare"
++        _run_single_reboot_hook "${hook}" "prepare"
++        if [[ ${REBOOT_LAST_HOOK_RC} -ne 0 ]]; then
++            if [[ ${REBOOT_LAST_HOOK_RC} -eq 124 || ${REBOOT_LAST_HOOK_RC} -eq 137 ]]; then
++                error "Reboot hook [${name}] timed out in prepare phase after ${REBOOT_HOOK_TIMEOUT}s"
++            else
++                error "Reboot hook [${name}] failed in prepare phase (exit code ${REBOOT_LAST_HOOK_RC})"
++            fi
++            if [[ -n "${REBOOT_LAST_HOOK_OUTPUT}" ]]; then
++                while IFS= read -r line; do
++                    [[ -n "${line}" ]] && error "  [${name}] ${line}"
++                done <<< "${REBOOT_LAST_HOOK_OUTPUT}"
++            fi
++            return "${EXIT_HOOK_PREPARE_FAILURE}"
++        fi
++        REBOOT_PREPARED_HOOKS+=("${hook}")
++    done
++
++    return 0
++}
++
++function mark_reboot_hooks_committed()
++{
++    REBOOT_HOOKS_COMMITTED="yes"
++}
++
++function run_reboot_hooks_undo()
++{
++    if [[ "${REBOOT_HOOKS_COMMITTED}" == "yes" || "${REBOOT_HOOKS_UNDONE}" == "yes" ]]; then
++        return 0
++    fi
++    REBOOT_HOOKS_UNDONE="yes"
++
++    local count=${#REBOOT_PREPARED_HOOKS[@]}
++    if [[ ${count} -eq 0 ]]; then
++        return 0
++    fi
++
++    local idx hook name line
++    for (( idx = count - 1; idx >= 0; idx-- )); do
++        hook="${REBOOT_PREPARED_HOOKS[${idx}]}"
++        name="$(basename "${hook}")"
++        debug "Running reboot hook (${name}) phase=undo"
++        _run_single_reboot_hook "${hook}" "undo"
++        if [[ ${REBOOT_LAST_HOOK_RC} -ne 0 ]]; then
++            if [[ ${REBOOT_LAST_HOOK_RC} -eq 124 || ${REBOOT_LAST_HOOK_RC} -eq 137 ]]; then
++                error "WARNING: Reboot hook [${name}] timed out in undo phase after ${REBOOT_HOOK_TIMEOUT}s"
++            else
++                error "WARNING: Reboot hook [${name}] failed in undo phase (exit code ${REBOOT_LAST_HOOK_RC})"
++            fi
++            if [[ -n "${REBOOT_LAST_HOOK_OUTPUT}" ]]; then
++                while IFS= read -r line; do
++                    [[ -n "${line}" ]] && error "  [${name}] ${line}"
++                done <<< "${REBOOT_LAST_HOOK_OUTPUT}"
++            fi
++        fi
++    done
++
++    return 0
++}
+diff --git a/setup.py b/setup.py
+index 06bb711..e37a1b1 100644
+--- a/setup.py
++++ b/setup.py
+@@ -91,6 +91,7 @@ setup(
+     ],
+     data_files=[
+         ("bin", ["ssd-dump/vtFA_RTK_5766_v2"]),
++        ("share/sonic/reboot-hooks.d", ["scripts/reboot-hooks.d/10-lacp"]),
+     ],
+     package_data={
+         'generic_config_updater': ['gcu_services_validator.conf.json', 'gcu_field_operation_validators.conf.json'],
+@@ -168,6 +169,7 @@ setup(
+         'scripts/psushow',
+         'scripts/queuestat',
+         'scripts/reboot',
++        'scripts/reboot_hooks_helper',
+         'scripts/reboot_smartswitch_helper',
+         'scripts/route_check.py',
+         'scripts/route_check_test.sh',
+diff --git a/tests/reboot_hooks_test.py b/tests/reboot_hooks_test.py
+new file mode 100644
+index 0000000..335a814
+--- /dev/null
++++ b/tests/reboot_hooks_test.py
+@@ -0,0 +1,658 @@
++"""Unit tests for pre-reboot lifecycle hooks (reboot_hooks_helper, fast-reboot, 10-lacp)."""
++
++import json
++import os
++import shutil
++import stat
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++REPO_ROOT = Path(__file__).resolve().parents[1]
++SCRIPTS_DIR = REPO_ROOT / "scripts"
++HELPER_PATH = SCRIPTS_DIR / "reboot_hooks_helper"
++FAST_REBOOT_PATH = SCRIPTS_DIR / "fast-reboot"
++LACP_HOOK_PATH = SCRIPTS_DIR / "reboot-hooks.d" / "10-lacp"
++
++
++def _write_executable(path, content):
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(content)
++    path.chmod(0o755)
++    return path
++
++
++def _make_lacp_dump(ports, runner_name="lacp", fast_rate=False):
++    return {
++        "ports": ports,
++        "runner": {"active": True, "fast_rate": fast_rate},
++        "setup": {"runner_name": runner_name},
++    }
++
++
++def _make_member(partner_state, partner_system="11:22:33:44:55:66", actor_state=61):
++    return {
++        "runner": {
++            "actor_lacpdu_info": {
++                "state": actor_state,
++                "system": "aa:bb:cc:dd:ee:00",
++            },
++            "partner_lacpdu_info": {
++                "state": partner_state,
++                "system": partner_system,
++            },
++            "selected": True,
++            "state": "current",
++        }
++    }
++
++
++def _make_fake_docker(bin_dir, containers, dumps_by_container, ps_rc=0):
++    """Create a fake `docker` executable in bin_dir backed by a JSON fixture."""
++    fixture = {
++        "ps_rc": ps_rc,
++        "containers": containers,
++        "dumps": dumps_by_container,
++    }
++    fixture_path = bin_dir / "docker_fixture.json"
++    fixture_path.write_text(json.dumps(fixture))
++    script = f"""#!/usr/bin/env python3
++import json, sys
++
++with open({str(fixture_path)!r}) as fh:
++    data = json.load(fh)
++
++args = sys.argv[1:]
++if args and args[0] == "ps":
++    if data["ps_rc"] != 0:
++        sys.exit(data["ps_rc"])
++    for name in data["containers"]:
++        print(name)
++    sys.exit(0)
++
++if len(args) >= 3 and args[0] == "exec":
++    container = args[1]
++    if container not in data["dumps"]:
++        sys.exit(1)
++    pcs = data["dumps"][container]
++    if args[2] == "sh":
++        for pc in sorted(pcs):
++            print(pc)
++        sys.exit(0)
++    if len(args) >= 6 and args[2] == "teamdctl" and args[4:6] == ["state", "dump"]:
++        pc = args[3]
++        if pc not in pcs:
++            sys.exit(1)
++        val = pcs[pc]
++        if isinstance(val, str):
++            print(val)
++        else:
++            print(json.dumps(val))
++        sys.exit(0)
++
++sys.exit(1)
++"""
++    return _write_executable(bin_dir / "docker", script)
++
++
++class RebootHooksRunnerTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = Path(tempfile.mkdtemp(prefix="reboot-hooks-test-"))
++        self.hooks_dir = self.tmp / "hooks.d"
++        self.hooks_dir.mkdir()
++        self.log_file = self.tmp / "events.log"
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _run_bash(self, body, extra_env=None):
++        env = os.environ.copy()
++        env.update(
++            {
++                "REBOOT_TYPE": "warm-reboot",
++                "REBOOT_SCRIPT_NAME": "warm-reboot",
++                "REBOOT_HOOK_DIRS": str(self.hooks_dir),
++                "REBOOT_HOOK_TIMEOUT": "5",
++                "REBOOT_HOOK_KILL_AFTER": "1",
++                "LOG_FILE": str(self.log_file),
++            }
++        )
++        if extra_env:
++            env.update(extra_env)
++        script = f'set -e\nsource "{HELPER_PATH}"\n{body}\n'
++        return subprocess.run(
++            ["bash", "-c", script],
++            env=env,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++            check=False,
++        )
++
++    def test_object_all_pass_in_lexical_order(self):
++        for name in ("20-second", "10-first"):
++            _write_executable(
++                self.hooks_dir / name,
++                f'#!/bin/bash\necho "{name}:$1:$REBOOT_TYPE:$REBOOT_PHASE" >> "$LOG_FILE"\nexit 0\n',
++            )
++        proc = self._run_bash("run_reboot_hooks_object")
++        self.assertEqual(proc.returncode, 0, proc.stderr)
++        self.assertEqual(
++            self.log_file.read_text().splitlines(),
++            [
++                "10-first:object:warm-reboot:object",
++                "20-second:object:warm-reboot:object",
++            ],
++        )
++
++    def test_object_collects_and_reports_all_objections_together(self):
++        _write_executable(
++            self.hooks_dir / "10-first",
++            '#!/bin/bash\necho "10-first" >> "$LOG_FILE"\necho "reason one line a"\necho "reason one line b"\nexit 1\n',
++        )
++        _write_executable(
++            self.hooks_dir / "20-ok",
++            '#!/bin/bash\necho "20-ok" >> "$LOG_FILE"\nexit 0\n',
++        )
++        _write_executable(
++            self.hooks_dir / "30-third",
++            '#!/bin/bash\necho "30-third" >> "$LOG_FILE"\necho "reason three" >&2\nexit 2\n',
++        )
++        proc = self._run_bash("run_reboot_hooks_object")
++        self.assertEqual(proc.returncode, 41)
++        # All three hooks ran before exiting
++        self.assertEqual(self.log_file.read_text().splitlines(), ["10-first", "20-ok", "30-third"])
++        self.assertIn("blocked by 2 hook(s)", proc.stderr)
++        self.assertIn("[10-first] reason one line a", proc.stderr)
++        self.assertIn("[10-first] reason one line b", proc.stderr)
++        self.assertIn("[30-third] reason three", proc.stderr)
++        self.assertIn("--force", proc.stderr)
++
++    def test_object_force_bypasses_objections(self):
++        _write_executable(
++            self.hooks_dir / "10-blocker",
++            '#!/bin/bash\necho "force=$REBOOT_FORCE" >> "$LOG_FILE"\necho "peer fast rate"\nexit 1\n',
++        )
++        proc = self._run_bash("FORCE_HOOKS=yes\nrun_reboot_hooks_object")
++        self.assertEqual(proc.returncode, 0, proc.stderr)
++        self.assertEqual(self.log_file.read_text().splitlines(), ["force=yes"])
++        self.assertIn("WARNING:", proc.stderr)
++        self.assertIn("peer fast rate", proc.stderr)
++        self.assertIn("--force", proc.stderr)
++
++    def test_prepare_and_undo_reverse_order_on_abort(self):
++        for name in ("10-alpha", "20-beta", "30-gamma"):
++            _write_executable(
++                self.hooks_dir / name,
++                f'#!/bin/bash\necho "$1:{name}" >> "$LOG_FILE"\nexit 0\n',
++            )
++        proc = self._run_bash(
++            "trap run_reboot_hooks_undo EXIT\n"
++            "run_reboot_hooks_prepare\n"
++            "exit 99\n"
++        )
++        self.assertEqual(proc.returncode, 99)
++        self.assertEqual(
++            self.log_file.read_text().splitlines(),
++            [
++                "prepare:10-alpha",
++                "prepare:20-beta",
++                "prepare:30-gamma",
++                "undo:30-gamma",
++                "undo:20-beta",
++                "undo:10-alpha",
++            ],
++        )
++
++    def test_prepare_partial_failure_undoes_prepared_hooks_in_reverse(self):
++        for name in ("10-alpha", "20-beta"):
++            _write_executable(
++                self.hooks_dir / name,
++                f'#!/bin/bash\necho "$1:{name}" >> "$LOG_FILE"\nexit 0\n',
++            )
++        _write_executable(
++            self.hooks_dir / "30-fail",
++            '#!/bin/bash\necho "$1:30-fail" >> "$LOG_FILE"\nif [[ "$1" == "prepare" ]]; then echo "boom"; exit 1; fi\nexit 0\n',
++        )
++        proc = self._run_bash(
++            "trap run_reboot_hooks_undo EXIT\n"
++            "run_reboot_hooks_prepare\n"
++        )
++        self.assertEqual(proc.returncode, 42)
++        self.assertIn("30-fail", proc.stderr)
++        self.assertIn("boom", proc.stderr)
++        self.assertEqual(
++            self.log_file.read_text().splitlines(),
++            [
++                "prepare:10-alpha",
++                "prepare:20-beta",
++                "prepare:30-fail",
++                "undo:20-beta",
++                "undo:10-alpha",
++            ],
++        )
++
++    def test_undo_idempotent_and_continues_on_undo_failure(self):
++        _write_executable(
++            self.hooks_dir / "10-alpha",
++            '#!/bin/bash\necho "$1:10-alpha" >> "$LOG_FILE"\nexit 0\n',
++        )
++        _write_executable(
++            self.hooks_dir / "20-fail-undo",
++            '#!/bin/bash\necho "$1:20-fail-undo" >> "$LOG_FILE"\nif [[ "$1" == "undo" ]]; then echo "undo err"; exit 1; fi\nexit 0\n',
++        )
++        proc = self._run_bash(
++            "run_reboot_hooks_prepare\n"
++            "run_reboot_hooks_undo\n"
++            "run_reboot_hooks_undo\n"
++        )
++        self.assertEqual(proc.returncode, 0)
++        self.assertIn("undo err", proc.stderr)
++        self.assertEqual(
++            self.log_file.read_text().splitlines(),
++            [
++                "prepare:10-alpha",
++                "prepare:20-fail-undo",
++                "undo:20-fail-undo",
++                "undo:10-alpha",
++            ],
++        )
++
++    def test_undo_suppressed_after_committed(self):
++        _write_executable(
++            self.hooks_dir / "10-alpha",
++            '#!/bin/bash\necho "$1:10-alpha" >> "$LOG_FILE"\nexit 0\n',
++        )
++        proc = self._run_bash(
++            "trap run_reboot_hooks_undo EXIT\n"
++            "run_reboot_hooks_prepare\n"
++            "mark_reboot_hooks_committed\n"
++            "exit 0\n"
++        )
++        self.assertEqual(proc.returncode, 0)
++        self.assertEqual(self.log_file.read_text().splitlines(), ["prepare:10-alpha"])
++
++    def test_object_hook_timeout_is_reported_as_objection(self):
++        _write_executable(
++            self.hooks_dir / "10-hang",
++            "#!/bin/bash\nsleep 30\nexit 0\n",
++        )
++        _write_executable(
++            self.hooks_dir / "20-other",
++            '#!/bin/bash\necho "second hook objected"\nexit 1\n',
++        )
++        proc = self._run_bash(
++            "run_reboot_hooks_object",
++            extra_env={"REBOOT_HOOK_TIMEOUT": "1", "REBOOT_HOOK_KILL_AFTER": "1"},
++        )
++        self.assertEqual(proc.returncode, 41)
++        self.assertIn("[10-hang] timed out after 1s", proc.stderr)
++        self.assertIn("[20-other] second hook objected", proc.stderr)
++
++    def test_prepare_hook_timeout_undoes_prepared_hooks(self):
++        _write_executable(
++            self.hooks_dir / "10-ok",
++            '#!/bin/bash\necho "$1:10-ok" >> "$LOG_FILE"\nexit 0\n',
++        )
++        _write_executable(
++            self.hooks_dir / "20-hang",
++            "#!/bin/bash\nsleep 30\nexit 0\n",
++        )
++        proc = self._run_bash(
++            "trap run_reboot_hooks_undo EXIT\nrun_reboot_hooks_prepare\n",
++            extra_env={"REBOOT_HOOK_TIMEOUT": "1", "REBOOT_HOOK_KILL_AFTER": "1"},
++        )
++        self.assertEqual(proc.returncode, 42)
++        self.assertIn("timed out in prepare phase after 1s", proc.stderr)
++        self.assertEqual(
++            self.log_file.read_text().splitlines(),
++            ["prepare:10-ok", "undo:10-ok"],
++        )
++
++    def test_dropin_precedence_masking_and_non_executable_ignored(self):
++        override_dir = self.tmp / "etc-hooks.d"
++        builtin_dir = self.tmp / "share-hooks.d"
++        override_dir.mkdir()
++        builtin_dir.mkdir()
++
++        # Masked by /dev/null in override_dir
++        _write_executable(builtin_dir / "10-masked", '#!/bin/bash\necho "builtin-10" >> "$LOG_FILE"\nexit 1\n')
++        (override_dir / "10-masked").symlink_to("/dev/null")
++
++        # Overridden by override_dir
++        _write_executable(builtin_dir / "20-shared", '#!/bin/bash\necho "builtin-20" >> "$LOG_FILE"\n')
++        _write_executable(override_dir / "20-shared", '#!/bin/bash\necho "override-20" >> "$LOG_FILE"\n')
++
++        # Non-executable and dotfile ignored
++        non_exec = builtin_dir / "30-disabled"
++        non_exec.write_text('#!/bin/bash\necho "disabled" >> "$LOG_FILE"\n')
++        non_exec.chmod(0o644)
++        _write_executable(builtin_dir / ".hidden", '#!/bin/bash\necho "hidden" >> "$LOG_FILE"\n')
++
++        proc = self._run_bash(
++            "run_reboot_hooks_object",
++            extra_env={"REBOOT_HOOK_DIRS": f"{override_dir}:{builtin_dir}"},
++        )
++        self.assertEqual(proc.returncode, 0, proc.stderr)
++        self.assertEqual(self.log_file.read_text().splitlines(), ["override-20"])
++
++
++class FastRebootOptionsAndWiringTest(unittest.TestCase):
++    def _extract_parse_options(self):
++        text = FAST_REBOOT_PATH.read_text()
++        start = text.index("function showHelpAndExit()")
++        end = text.index("function filter_asic_list()")
++        return text[start:end]
++
++    def _run_parse_options(self, cli_args):
++        snippet = self._extract_parse_options()
++        script = (
++            "set -e\n"
++            "EXIT_SUCCESS=0; EXIT_FAILURE=1\n"
++            "REBOOT_SCRIPT_NAME=warm-reboot\n"
++            "VERBOSE=no; FORCE=no; FORCE_HOOKS=no; ASSISTANT_IP_LIST=''; SKIP_ASIC_LIST=''\n"
++            'error() { echo "$*" >&2; }\n'
++            f"{snippet}\n"
++            f'parseOptions {cli_args}\n'
++            'echo "FORCE=$FORCE FORCE_HOOKS=$FORCE_HOOKS VERBOSE=$VERBOSE ASSISTANT=$ASSISTANT_IP_LIST"\n'
++        )
++        return subprocess.run(
++            ["bash", "-c", script],
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++            check=False,
++        )
++
++    def test_force_long_option_keeps_dash_f_separate(self):
++        p = self._run_parse_options("--force")
++        self.assertEqual(p.returncode, 0, p.stderr)
++        self.assertIn("FORCE=no FORCE_HOOKS=yes", p.stdout)
++
++        p = self._run_parse_options("-f")
++        self.assertEqual(p.returncode, 0, p.stderr)
++        self.assertIn("FORCE=yes FORCE_HOOKS=no", p.stdout)
++
++        p = self._run_parse_options("-v --force -c 10.0.0.1 -f")
++        self.assertEqual(p.returncode, 0, p.stderr)
++        self.assertIn("FORCE=yes FORCE_HOOKS=yes VERBOSE=yes ASSISTANT=10.0.0.1", p.stdout)
++
++    def test_unknown_long_option_rejected_and_help_mentions_force(self):
++        p = self._run_parse_options("--no-such-flag")
++        self.assertNotEqual(p.returncode, 0)
++        self.assertIn("Unknown option: --no-such-flag", p.stderr)
++
++        p = self._run_parse_options("--help")
++        self.assertEqual(p.returncode, 0)
++        self.assertIn("--force", p.stdout)
++
++    def test_fast_reboot_lifecycle_wiring_order(self):
++        text = FAST_REBOOT_PATH.read_text()
++        self.assertIn('parseOptions "$@"', text)
++        self.assertIn("run_reboot_hooks_undo", text[text.index("function clear_boot()"):text.index("function init_warm_reboot_states()")])
++        main_body = text[text.index("# main starts here"):]
++        obj_pos = main_body.index("run_reboot_hooks_object")
++        case_pos = main_body.index('case "$REBOOT_TYPE" in')
++        prep_pos = main_body.index("run_reboot_hooks_prepare")
++        pause_pos = main_body.index("execute_in_namespaces asic pause_orchagent")
++        commit_pos = main_body.index("mark_reboot_hooks_committed")
++        set_plus_e_pos = main_body.index("\nset +e\n")
++        self.assertLess(obj_pos, case_pos)
++        self.assertLess(case_pos, prep_pos)
++        self.assertLess(prep_pos, pause_pos)
++        self.assertLess(pause_pos, commit_pos)
++        self.assertLess(commit_pos, set_plus_e_pos)
++
++    def test_clear_boot_invokes_undo_before_commit(self):
++        text = FAST_REBOOT_PATH.read_text()
++        start = text.index("function clear_boot()")
++        end = text.index("function init_warm_reboot_states()")
++        clear_boot_fn = text[start:end]
++
++        tmp = Path(tempfile.mkdtemp(prefix="clear-boot-test-"))
++        try:
++            hooks_dir = tmp / "hooks.d"
++            hooks_dir.mkdir()
++            log_file = tmp / "events.log"
++            for name in ("10-a", "20-b"):
++                _write_executable(
++                    hooks_dir / name,
++                    f'#!/bin/bash\necho "$1:{name}" >> "$LOG_FILE"\nexit 0\n',
++                )
++            script = (
++                "set -e\n"
++                'REBOOT_SCRIPT_NAME="warm-reboot"\n'
++                'NUM_ASIC=2\n'
++                'WARM_DIR="/nonexistent-warm-dir"\n'
++                'REDIS_FILE="dump.rdb"\n'
++                'debug() { :; }\n'
++                'error() { echo "$*" >&2; }\n'
++                'config() { :; }\n'
++                'execute_in_namespaces() { :; }\n'
++                f'source "{HELPER_PATH}"\n'
++                f"{clear_boot_fn}\n"
++                "trap clear_boot EXIT\n"
++                "run_reboot_hooks_prepare\n"
++                "exit 10\n"
++            )
++            env = os.environ.copy()
++            env.update(
++                {
++                    "REBOOT_TYPE": "warm-reboot",
++                    "REBOOT_HOOK_DIRS": str(hooks_dir),
++                    "LOG_FILE": str(log_file),
++                }
++            )
++            proc = subprocess.run(
++                ["bash", "-c", script],
++                env=env,
++                stdout=subprocess.PIPE,
++                stderr=subprocess.PIPE,
++                text=True,
++                check=False,
++            )
++            self.assertEqual(proc.returncode, 10)
++            self.assertEqual(
++                log_file.read_text().splitlines(),
++                ["prepare:10-a", "prepare:20-b", "undo:20-b", "undo:10-a"],
++            )
++        finally:
++            shutil.rmtree(tmp, ignore_errors=True)
++
++
++class LacpHookTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = Path(tempfile.mkdtemp(prefix="lacp-hook-test-"))
++        self.bin_dir = self.tmp / "bin"
++        self.bin_dir.mkdir()
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _run_hook(self, phase, containers, dumps_by_container, ps_rc=0):
++        docker_bin = _make_fake_docker(self.bin_dir, containers, dumps_by_container, ps_rc=ps_rc)
++        env = os.environ.copy()
++        env["DOCKER"] = str(docker_bin)
++        return subprocess.run(
++            ["python3", str(LACP_HOOK_PATH), phase],
++            env=env,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++            check=False,
++        )
++
++    def test_partner_state_63_objects_with_pc_member_and_partner_system(self):
++        dumps = {
++            "teamd": {
++                "PortChannel0001": _make_lacp_dump(
++                    {"Ethernet0": _make_member(partner_state=63, partner_system="00:1c:73:aa:bb:cc")}
++                )
++            }
++        }
++        proc = self._run_hook("object", ["teamd"], dumps)
++        self.assertEqual(proc.returncode, 1)
++        self.assertIn("PortChannel0001", proc.stdout)
++        self.assertIn("Ethernet0", proc.stdout)
++        self.assertIn("00:1c:73:aa:bb:cc", proc.stdout)
++        self.assertIn("63", proc.stdout)
++
++    def test_partner_state_61_ok(self):
++        dumps = {
++            "teamd": {
++                "PortChannel0001": _make_lacp_dump(
++                    {"Ethernet0": _make_member(partner_state=61, partner_system="00:1c:73:aa:bb:cc")}
++                )
++            }
++        }
++        proc = self._run_hook("object", ["teamd"], dumps)
++        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
++        self.assertEqual(proc.stdout.strip(), "")
++
++    def test_actor_fast_rate_does_not_matter_when_partner_is_slow(self):
++        dumps = {
++            "teamd": {
++                "PortChannel0001": _make_lacp_dump(
++                    {
++                        "Ethernet0": _make_member(
++                            partner_state=61,
++                            partner_system="00:1c:73:aa:bb:cc",
++                            actor_state=63,
++                        )
++                    },
++                    fast_rate=True,
++                )
++            }
++        }
++        proc = self._run_hook("object", ["teamd"], dumps)
++        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
++
++    def test_multiple_lags_and_members_all_reported(self):
++        dumps = {
++            "teamd": {
++                "PortChannel0001": _make_lacp_dump(
++                    {
++                        "Ethernet0": _make_member(partner_state=63, partner_system="11:11:11:11:11:11"),
++                        "Ethernet4": _make_member(partner_state=61, partner_system="22:22:22:22:22:22"),
++                    }
++                ),
++                "PortChannel0002": _make_lacp_dump(
++                    {
++                        "Ethernet8": _make_member(partner_state=63, partner_system="33:33:33:33:33:33"),
++                    }
++                ),
++            }
++        }
++        proc = self._run_hook("object", ["teamd"], dumps)
++        self.assertEqual(proc.returncode, 1)
++        lines = proc.stdout.strip().splitlines()
++        self.assertEqual(len(lines), 2)
++        self.assertIn("PortChannel0001", lines[0])
++        self.assertIn("Ethernet0", lines[0])
++        self.assertIn("11:11:11:11:11:11", lines[0])
++        self.assertIn("PortChannel0002", lines[1])
++        self.assertIn("Ethernet8", lines[1])
++        self.assertIn("33:33:33:33:33:33", lines[1])
++
++    def test_lag_without_members_ok(self):
++        dumps = {
++            "teamd": {
++                "PortChannel0001": _make_lacp_dump({}),
++                "PortChannel0002": {"setup": {"runner_name": "lacp"}},
++            }
++        }
++        proc = self._run_hook("object", ["teamd"], dumps)
++        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
++
++    def test_teamd_not_running_ok(self):
++        proc = self._run_hook("object", ["swss", "syncd"], {})
++        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
++
++        proc_err = self._run_hook("object", [], {}, ps_rc=1)
++        self.assertEqual(proc_err.returncode, 0, proc_err.stdout + proc_err.stderr)
++
++    def test_non_lacp_runner_ok(self):
++        dumps = {
++            "teamd": {
++                "PortChannel0001": _make_lacp_dump(
++                    {"Ethernet0": _make_member(partner_state=63)},
++                    runner_name="loadbalance",
++                )
++            }
++        }
++        proc = self._run_hook("object", ["teamd"], dumps)
++        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
++
++    def test_multi_asic_teamd_containers(self):
++        dumps = {
++            "teamd0": {
++                "PortChannel0001": _make_lacp_dump(
++                    {"Ethernet0": _make_member(partner_state=61, partner_system="aa:00:00:00:00:01")}
++                )
++            },
++            "teamd1": {
++                "PortChannel0002": _make_lacp_dump(
++                    {"Ethernet16": _make_member(partner_state=63, partner_system="bb:00:00:00:00:02")}
++                )
++            },
++        }
++        proc = self._run_hook("object", ["teamd0", "teamd1"], dumps)
++        self.assertEqual(proc.returncode, 1)
++        self.assertIn("teamd1", proc.stdout)
++        self.assertIn("PortChannel0002", proc.stdout)
++        self.assertIn("Ethernet16", proc.stdout)
++        self.assertIn("bb:00:00:00:00:02", proc.stdout)
++
++    def test_prepare_and_undo_are_noops(self):
++        for phase in ("prepare", "undo"):
++            proc = self._run_hook(phase, ["teamd"], {}, ps_rc=1)
++            self.assertEqual(proc.returncode, 0)
++
++    def test_runner_end_to_end_with_lacp_hook(self):
++        dumps = {
++            "teamd": {
++                "PortChannel0010": _make_lacp_dump(
++                    {"Ethernet12": _make_member(partner_state=63, partner_system="de:ad:be:ef:00:01")}
++                )
++            }
++        }
++        docker_bin = _make_fake_docker(self.bin_dir, ["teamd"], dumps)
++        env = os.environ.copy()
++        env.update(
++            {
++                "DOCKER": str(docker_bin),
++                "REBOOT_TYPE": "warm-reboot",
++                "REBOOT_HOOK_DIRS": str(LACP_HOOK_PATH.parent),
++            }
++        )
++        # Without --force: blocked (exit 41)
++        p_block = subprocess.run(
++            ["bash", "-c", f'set -e; source "{HELPER_PATH}"; run_reboot_hooks_object'],
++            env=env,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++            check=False,
++        )
++        self.assertEqual(p_block.returncode, 41)
++        self.assertIn("PortChannel0010", p_block.stderr)
++        self.assertIn("Ethernet12", p_block.stderr)
++        self.assertIn("de:ad:be:ef:00:01", p_block.stderr)
++
++        # With --force: bypassed (exit 0)
++        p_force = subprocess.run(
++            ["bash", "-c", f'set -e; source "{HELPER_PATH}"; FORCE_HOOKS=yes; run_reboot_hooks_object'],
++            env=env,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++            check=False,
++        )
++        self.assertEqual(p_force.returncode, 0, p_force.stderr)
++        self.assertIn("WARNING:", p_force.stderr)
++        self.assertIn("PortChannel0010", p_force.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()

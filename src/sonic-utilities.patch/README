@@ -14,3 +14,40 @@ not infer ASIC state or a capacity/failure diagnosis from missing tunnel state.
 The carried CLI tests cover multiple VNIs, IPv6, namespace isolation and
 empty/deleted/partial records. Keep it alongside the ACL patch and any
 independently approved NTP patch when resolving series conflicts.
+
+0004 removes the valid_speeds field from CONFIG_DB PORT entries in
+db_migrator's common_migration_ops (issue #136; the stock port_config.ini
+files lost the column in #140). It deliberately adds no database version,
+so a config migrated here never records a version upstream doesn't know;
+tests/test_db_migrator_valid_speeds_patch.py guards that.
+
+0005 makes the ports that 'config interface breakout' creates inherit mtu
+and fec from the ports they replace, as decided on #197 and refined in #225:
+the highest mtu of the old ports, and the fec of the first old port in lane
+order whose fec is set and not 'none', provided the target speed accepts it.
+A target mode that generates rs (PAM4) keeps that rs instead of inheriting an
+old fec (review blocker 1 on #200); 10G children never inherit rs and 1G
+children never inherit an active fec (#225). Otherwise, or without an active
+fec, a new port keeps the fec that platform.json gives it or gets 'none';
+without an mtu on any old port, no mtu is written. admin_status, description,
+dhcp_rate_limit and SFLOW_SESSION are not inherited (follow-ups on #197).
+The patch is independent of 0004 (#136); keep both when resolving series
+conflicts.
+
+0006 clamps a saved VLAN mtu above the Bridge's 9100 to 9100 (#174).
+sonic-vlan.yang previously allowed up to 9216 and vlanmgrd passed that to
+APPL_DB even though the kernel Vlan interface refused it. The step runs in
+common_migration_ops on every migration and adds no fork-only database
+version. Keep it after the other patches when resolving series conflicts.
+
+0007 adds a drop-in pre-reboot hook runner (object / prepare / undo) and
+--force option to scripts/fast-reboot (which warm-reboot and express-reboot
+symlink to), plus the first built-in hook 10-lacp that objects when any LACP
+partner advertises short timeout / fast rate (partner_lacpdu_info.state bit 1;
+#229, upstream sonic-net/sonic-buildimage#31252). Hooks are discovered across
+/etc/sonic/reboot-hooks.d, /usr/local/share/sonic/reboot-hooks.d, and
+/usr/share/sonic/reboot-hooks.d (earlier directories override later ones;
+symlinking to /dev/null masks a built-in hook). --force bypasses hook
+objections while keeping the existing -f meaning (ignore Orchagent
+RESTARTCHECK failure). Written without fork-specific paths so it can be
+offered upstream. Keep it after the other patches when resolving conflicts.

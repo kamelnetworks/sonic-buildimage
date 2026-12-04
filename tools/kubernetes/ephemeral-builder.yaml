@@ -2,7 +2,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: sonic-image-builder
-  namespace: sonic-build
+  namespace: "${SONIC_BUILD_NAMESPACE}"
   labels:
     app: sonic-image-builder
 spec:
@@ -11,7 +11,9 @@ spec:
   nodeSelector:
     kubernetes.io/os: linux
     kubernetes.io/arch: amd64
-    kubernetes.io/hostname: k8s-1
+    # BEGIN NODE HOSTNAME
+    kubernetes.io/hostname: "${SONIC_BUILD_NODE}"
+    # END NODE HOSTNAME
   containers:
     - name: builder
       image: ubuntu:22.04
@@ -21,11 +23,11 @@ spec:
         requests:
           cpu: '750m'
           memory: 24Gi
-          ephemeral-storage: 150Gi
+          ephemeral-storage: ${SONIC_BUILD_WORKSPACE_GIB}Gi
         limits:
           cpu: '8'
           memory: 48Gi
-          ephemeral-storage: 150Gi
+          ephemeral-storage: ${SONIC_BUILD_WORKSPACE_GIB}Gi
       env:
         - name: DEBIAN_FRONTEND
           value: noninteractive
@@ -34,7 +36,7 @@ spec:
         - |
           # This metadata survives sudo's environment reset. Keep the budget in
           # sync with the work volume capacity (shared by /work and Docker).
-          printf '%s\n' 'SONIC_WORKSPACE_MODE=ephemeral' 'SONIC_WORKSPACE_BUDGET_GIB=150' > /etc/sonic-build-workspace.conf
+          printf '%s\n' 'SONIC_WORKSPACE_MODE=ephemeral' 'SONIC_WORKSPACE_BUDGET_GIB=${SONIC_BUILD_WORKSPACE_GIB}' > /etc/sonic-build-workspace.conf
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl docker.io docker-buildx git make sudo python3-pip python3-venv kmod jq util-linux iptables rsync wget unzip zip build-essential fakeroot dpkg-dev libtool-bin uuid-dev
           python3 -m pip install jinjanator
@@ -70,7 +72,7 @@ spec:
   volumes:
     - name: work
       emptyDir:
-        sizeLimit: 150Gi
+        sizeLimit: ${SONIC_BUILD_WORKSPACE_GIB}Gi
     - name: shm
       emptyDir:
         medium: Memory
