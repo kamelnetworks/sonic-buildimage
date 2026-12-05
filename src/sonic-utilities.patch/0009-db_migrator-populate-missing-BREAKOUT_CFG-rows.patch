@@ -13,8 +13,12 @@ one-lane port), and regenerating from it would re-lay the switch. Derive each
 missing parent's mode from the PORT rows that are already there instead. For
 every mode platform.json offers for the parent, generate its children with
 portconfig.BreakoutCfg and compare their names, lanes and speeds with PORT.
-Write the row only when exactly one mode matches; with none or several, leave
-the parent alone and log a warning naming it.
+The PORT keys whose lanes fall inside the parent's platform.json lane list
+must be exactly the generated children: same names, lanes and speeds and no
+extras, so a saved layout that uses only part of the parent's lanes does not
+inherit a mode for the whole parent. Write the row only when exactly one mode
+matches; with none or several, leave the parent alone and log a warning
+naming it.
 
 Only ports that already exist in PORT are considered, existing rows are never
 changed, ports that platform.json does not describe are skipped, and a
@@ -24,21 +28,21 @@ introduced; upstream sonic-net/sonic-utilities master has no equivalent
 db_migrator step.
 
 Tests cover exact matches in several layouts (1x400G, 4x10G, 1x100G[40G](4),
-4x100G, 1x10G), a layout no platform mode matches (warning, no row), an
-ambiguous layout (two modes match, warning, no row), existing rows left
-untouched, a port missing from platform.json, idempotence, and no
-platform.json at all.
+4x100G, 1x10G), a layout no platform mode matches (warning, no row), a layout
+that matches its one-lane-group mode plus an extra port on the parent's
+remaining lanes (warning, no row), an ambiguous layout (two modes match,
+warning, no row), existing rows left untouched, a port missing from
+platform.json, idempotence, and no platform.json at all.
 ---
- scripts/db_migrator.py                        |  86 ++++++++++
- .../config_db/breakout_cfg_expected.json      | 149 ++++++++++++++++++
- .../config_db/breakout_cfg_input.json         | 128 +++++++++++++++
- tests/db_migrator_test.py                     | 101 ++++++++++++
- 4 files changed, 464 insertions(+)
- create mode 100644 tests/db_migrator_input/config_db/breakout_cfg_expected.json
- create mode 100644 tests/db_migrator_input/config_db/breakout_cfg_input.json
+ scripts/db_migrator.py                             | 101 ++++++++++++++
+ .../config_db/breakout_cfg_expected.json           | 149 +++++++++++++++++++++
+ .../config_db/breakout_cfg_extra_lanes_input.json  |  17 +++
+ .../config_db/breakout_cfg_input.json              | 128 ++++++++++++++++++
+ tests/db_migrator_test.py                          | 116 ++++++++++++++++
+ 5 files changed, 511 insertions(+)
 
 diff --git a/scripts/db_migrator.py b/scripts/db_migrator.py
-index 3217165..372fa2f 100755
+index 3217165..5dc9b0f 100755
 --- a/scripts/db_migrator.py
 +++ b/scripts/db_migrator.py
 @@ -10,6 +10,7 @@ import re
@@ -49,7 +53,7 @@ index 3217165..372fa2f 100755
  from utilities_common.helper import update_config
  
  INIT_CFG_FILE = '/etc/sonic/init_cfg.json'
-@@ -940,6 +941,90 @@ class DBMigrator():
+@@ -940,6 +941,105 @@ class DBMigrator():
                  self.configDB.set(self.configDB.CONFIG_DB, 'VLAN|{}'.format(vlan), 'mtu', '9100')
                  log.log_notice('Clamped VLAN {} mtu {} to 9100'.format(vlan, mtu))
  
@@ -66,9 +70,12 @@ index 3217165..372fa2f 100755
 +        each missing parent's mode from the PORT rows that are already there
 +        instead: for every mode platform.json offers for the parent, generate
 +        its child ports with portconfig.BreakoutCfg and compare their names,
-+        lanes and speeds with PORT. Write the row only when exactly one mode
-+        matches; with none or several, leave the parent alone and log a
-+        warning naming it.
++        lanes and speeds with PORT. The PORT rows whose lanes fall inside the
++        parent's platform.json lane list must be exactly the generated
++        children, with no extras, so a saved layout that uses only part of the
++        parent's lanes does not inherit a mode for the whole parent. Write the
++        row only when exactly one mode matches; with none or several, leave
++        the parent alone and log a warning naming it.
 +
 +        Only ports that already exist in PORT are considered, existing rows
 +        are never changed, ports that platform.json does not describe are
@@ -110,20 +117,32 @@ index 3217165..372fa2f 100755
 +            return (want is not None and lanes(ports[port].get('lanes')) == want
 +                    and str(ports[port].get('speed')) == str(config.get('speed')))
 +
++        def uses_parent_lanes(parent_lanes, port):
++            want = lanes(ports[port].get('lanes'))
++            return want is not None and bool(set(want) & parent_lanes)
++
 +        added = []
 +        for parent in missing:
 +            properties = platform_ports.get(parent)
 +            if not properties:
 +                # PORT has the port but platform.json does not describe it.
 +                continue
++            parent_lanes = lanes(properties.get('lanes'))
++            if parent_lanes is not None:
++                parent_lanes = set(parent_lanes)
++                parent_ports = [port for port in ports
++                                if uses_parent_lanes(parent_lanes, port)]
++            else:
++                parent_ports = []
 +            matched = []
 +            for mode in (properties.get('breakout_modes') or {}):
 +                try:
 +                    children = BreakoutCfg(parent, mode, properties).get_config()
 +                except Exception:
 +                    continue
-+                if children and all(matches(port, config)
-+                                    for port, config in children.items()):
++                if (children and set(parent_ports) == set(children)
++                        and all(matches(port, config)
++                                for port, config in children.items())):
 +                    matched.append(mode)
 +            if len(matched) == 1:
 +                self.configDB.set_entry('BREAKOUT_CFG', parent, {'brkout_mode': matched[0]})
@@ -140,7 +159,7 @@ index 3217165..372fa2f 100755
      def migrate_dhcp_servers_to_dhcpv4_relay(self):
          try:
              vlan_table = self.configDB.get_table("VLAN")
-@@ -1531,6 +1616,7 @@ class DBMigrator():
+@@ -1531,6 +1631,7 @@ class DBMigrator():
          self.migrate_tacplus()
          self.migrate_aaa()
          self.migrate_port_valid_speeds()
@@ -303,6 +322,29 @@ index 0000000..c173f4b
 +        "VERSION": "version_202605_01"
 +    }
 +}
+diff --git a/tests/db_migrator_input/config_db/breakout_cfg_extra_lanes_input.json b/tests/db_migrator_input/config_db/breakout_cfg_extra_lanes_input.json
+new file mode 100644
+index 0000000..b57d98c
+--- /dev/null
++++ b/tests/db_migrator_input/config_db/breakout_cfg_extra_lanes_input.json
+@@ -0,0 +1,17 @@
++{
++    "PORT|Ethernet32": {
++        "lanes": "1,2,3,4",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet36": {
++        "lanes": "5,6,7,8",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "VERSIONS|DATABASE": {
++        "VERSION": "version_202605_01"
++    }
++}
 diff --git a/tests/db_migrator_input/config_db/breakout_cfg_input.json b/tests/db_migrator_input/config_db/breakout_cfg_input.json
 new file mode 100644
 index 0000000..b9ee066
@@ -438,10 +480,10 @@ index 0000000..b9ee066
 +    }
 +}
 diff --git a/tests/db_migrator_test.py b/tests/db_migrator_test.py
-index a39e12a..78866c1 100644
+index a39e12a..887b209 100644
 --- a/tests/db_migrator_test.py
 +++ b/tests/db_migrator_test.py
-@@ -1149,6 +1149,107 @@ class TestVlanMtuMigrator(object):
+@@ -1149,6 +1149,122 @@ class TestVlanMtuMigrator(object):
          assert not DeepDiff(resulting_table, self.expected_vlan_table(), ignore_order=True)
  
  
@@ -471,6 +513,7 @@ index a39e12a..78866c1 100644
 +        self.platform_json = {'interfaces': {
 +            'Ethernet0': self.port(range(217, 225), qsfp),
 +            'Ethernet16': self.port(range(201, 209), qsfp),
++            'Ethernet32': self.port(range(1, 9), qsfp),
 +            'Ethernet40': self.port(range(33, 41), qsfp),
 +            'Ethernet160': self.port(range(25, 33), qsfp),
 +            'Ethernet192': self.port(range(89, 97), qsfp),
@@ -532,6 +575,20 @@ index a39e12a..78866c1 100644
 +        assert 'Ethernet160' not in breakout
 +        assert 'Ethernet264' not in breakout
 +        assert 'Ethernet272' not in breakout
++
++    def test_breakout_cfg_migrator_warns_on_extra_port_on_parent_lanes(self):
++        import db_migrator
++        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
++            mock_db_path, 'config_db', 'breakout_cfg_extra_lanes_input')
++        warnings = []
++        with mock.patch.object(db_migrator.log, 'log_warning',
++                               side_effect=lambda msg: warnings.append(msg)):
++            dbmgtr = self.run_migration(self.platform_json)
++        # Ethernet32 is 1x100G[40G](4) on lanes 1-4, but Ethernet36 still uses
++        # lanes 5-8 of the parent: that is not the mode's exact children.
++        assert any('Ethernet32' in message and '0 platform.json mode(s)' in message
++                   for message in warnings), warnings
++        assert 'Ethernet32' not in dbmgtr.configDB.get_table('BREAKOUT_CFG')
 +
 +    def test_breakout_cfg_migrator_idempotent(self):
 +        dbmgtr = self.run_migration(self.platform_json)

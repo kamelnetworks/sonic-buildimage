@@ -81,12 +81,19 @@ saved layout can differ from the current hwsku.json after provisioning or a
 previous breakout, and regenerating would re-lay the switch. The step derives
 each missing parent's mode from the PORT rows already there: every mode
 platform.json offers is expanded with portconfig.BreakoutCfg and its child
-names, lanes and speeds are compared with PORT. Exactly one match writes the
-row; none or several leave the parent alone and log a warning naming it. It
-never changes an existing row, skips ports platform.json does not describe,
-does nothing without platform.json, and runs in common_migration_ops, so it
-adds no fork-only database version; upstream sonic-net/sonic-utilities master
-has no equivalent step. tests/test_sonic_utilities_patch.py exercises exact,
-missing and ambiguous matches with mock DBs, and guards that it stays wired
-into common_migration_ops. Keep it after the other patches when resolving
-series conflicts.
+names, lanes and speeds are compared with PORT. The PORT keys whose lanes
+fall inside the parent's platform.json lane list must be exactly the
+generated children (same names, lanes and speeds, no extras), so a saved
+layout that uses only part of the parent's lanes does not inherit a mode for
+the whole parent. Exactly one match writes the row; none or several leave the
+parent alone and log a warning naming it. A port running a mode's alternate
+(bracket) speed gets no row, because speeds are compared with the mode's
+default speed only; that is deliberate, so no row is invented and the warning
+names the port. It never changes an existing row, skips ports platform.json
+does not describe, does nothing without platform.json, and runs in
+common_migration_ops, so it adds no fork-only database version; upstream
+sonic-net/sonic-utilities master has no equivalent step.
+tests/test_sonic_utilities_patch.py exercises exact, extra-port, missing and
+ambiguous matches with mock DBs, and guards that it stays wired into
+common_migration_ops. Keep it after the other patches when resolving series
+conflicts.

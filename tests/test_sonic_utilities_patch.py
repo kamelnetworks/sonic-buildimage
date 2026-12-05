@@ -30,14 +30,18 @@ checks the behaviour the patches add:
     exist in PORT, deriving each parent's mode from the PORT rows already
     there: for every mode platform.json offers, portconfig.BreakoutCfg
     generates the children and their names, lanes and speeds are compared
-    with PORT. Exactly one match writes the row; none or several leave it
-    alone with a warning naming the port, so a saved or upgraded config can
-    run 'config interface breakout' without seeding the rows by hand or
-    re-laying ports from hwsku.json (#165, #103). migrate_breakout_cfg() runs
-    here against a mock CONFIG_DB with a stub BreakoutCfg: it adds only the
-    unique matches, keeps existing rows, warns and adds nothing for no/several
-    matches, skips ports missing from platform.json, is idempotent, and is a
-    no-op without platform.json.
+    with PORT. The PORT keys whose lanes fall inside the parent's lane list
+    must be exactly the generated children, same names/lanes/speeds and no
+    extras; a layout using only part of the parent's lanes is not a match.
+    Exactly one match writes the row; none or several leave it alone with a
+    warning naming the port, so a saved or upgraded config can run 'config
+    interface breakout' without seeding the rows by hand or re-laying ports
+    from hwsku.json (#165, #103). migrate_breakout_cfg() runs here against a
+    mock CONFIG_DB with a stub BreakoutCfg: it adds only the unique matches,
+    keeps existing rows, warns and adds nothing for no/several matches
+    (including the one-lane-group mode plus an extra port on the parent's
+    remaining lanes), skips ports missing from platform.json, is idempotent,
+    and is a no-op without platform.json.
 
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
@@ -532,7 +536,8 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         self.assertIn(patch_name, self.touched)
         for rel in ('scripts/db_migrator.py', 'tests/db_migrator_test.py',
                     'tests/db_migrator_input/config_db/breakout_cfg_input.json',
-                    'tests/db_migrator_input/config_db/breakout_cfg_expected.json'):
+                    'tests/db_migrator_input/config_db/breakout_cfg_expected.json',
+                    'tests/db_migrator_input/config_db/breakout_cfg_extra_lanes_input.json'):
             self.assertIn(rel, self.touched[patch_name])
         tree = ast.parse(self.patched('scripts/db_migrator.py'))
         common = [n for n in ast.walk(tree)
@@ -709,6 +714,19 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         run(config_db, platform_data=None)
         self.assertEqual(config_db.writes, [])
         self.assertEqual(set(config_db.tables['BREAKOUT_CFG']), {'Ethernet248'})
+
+        # A parent whose PORT matches its one-lane-group mode plus an extra
+        # port on the remaining parent lanes is not an exact match: no row,
+        # warning.
+        extra_platform = {'interfaces': dict(platform['interfaces'])}
+        extra_platform['interfaces']['Ethernet32'] = port(range(1, 9), qsfp)
+        config_db = ConfigDb({'Ethernet32': {'lanes': '1,2,3,4', 'speed': '100000'},
+                              'Ethernet36': {'lanes': '5,6,7,8', 'speed': '100000'}})
+        log = run(config_db, platform_data=extra_platform)
+        self.assertEqual(config_db.writes, [])
+        warnings = log.warnings()
+        self.assertTrue(any('Ethernet32' in message and '0 platform.json mode(s)' in message
+                            for message in warnings), warnings)
 
     def test_ntp_add_uses_hostname_validation(self):
         main = self.patched('config/main.py')
