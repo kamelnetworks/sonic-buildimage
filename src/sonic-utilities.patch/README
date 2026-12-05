@@ -51,3 +51,23 @@ symlinking to /dev/null masks a built-in hook). --force bypasses hook
 objections while keeping the existing -f meaning (ignore Orchagent
 RESTARTCHECK failure). Written without fork-specific paths so it can be
 offered upstream. Keep it after the other patches when resolving conflicts.
+
+0008 reduces the teamd-down part of a warm reboot (#246), on top of the
+0007 hooks. It caches the teamd and syncd warm flags in /run and makes
+scripts/teamd.sh and files/scripts/syncd_common.sh stop() use them, so the
+flags stay true after the database container stops: teamd still triggers
+SIGUSR1 / the final LACPDU and syncd still stops with --warm. In
+scripts/fast-reboot it:
+stops the database container after backup_database() but before teamd;
+stops the non-LACP containers (gnmi, mgmt-framework, telemetry, restapi,
+snmp, eventd, sysmgr, bmp, otel, macsec, dhcp_relay, dhcp_server, iccpd,
+redfish, bgp) before teamd; and runs the old post-loop tail (reboot cause,
+reboot marker, sync, FW-AU, watchdogutil arm, platform plugin, log backup)
+before the teamd stop, dropping the extra sleep. syncd deliberately stays
+after teamd so the final LACP frame still has the CPU path; watchdogutil
+arm still runs before kexec. Service scopes are cached before the database
+stops so teamd/dash-ha/syncd stops do not need CONFIG_DB. The syncd cache
+is required because syncd deliberately stays after teamd and therefore
+also after the database. Removing
+`sonic-cfggen -d` from docker-teamd-init.sh and moving lag_keepalive to
+the upstream placement are follow-ups, not part of this patch.

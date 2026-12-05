@@ -18,12 +18,17 @@ checks the behaviour the patches add:
     --force, and the 10-lacp partner fast-rate check (#229). The patched hook
     runner, fast-reboot option parser/wiring, and 10-lacp hook are exercised
     via the patch's tests/reboot_hooks_test.py suite.
+  - 0008: warm-reboot stops the database and other non-LACP services before
+    teamd, runs the old post-loop tail before the teamd stop, and caches
+    teamd's warm flag for scripts/teamd.sh stop() (#246). The in-tree
+    files/scripts/teamd.sh start/stop flag handling is tested here too.
 
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
 import ast
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -128,6 +133,22 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         namespace = {}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), path, 'exec'), namespace)
         return namespace[name]
+
+    def extract_shell_function(self, text, name):
+        """Return one top-level bash function, including its body."""
+        match = re.search(rf'(?m)^(?:function )?{re.escape(name)}\(\)', text)
+        self.assertIsNotNone(match, f'{name} not found in shell script')
+        start = match.start()
+        opening = text.index('{', match.end())
+        depth = 0
+        for pos in range(opening, len(text)):
+            if text[pos] == '{':
+                depth += 1
+            elif text[pos] == '}':
+                depth -= 1
+                if depth == 0:
+                    return text[start:pos + 1]
+        self.fail(f'unterminated bash function {name}')
 
     def test_breakout_inherits_before_deleting(self):
         main = self.patched('config/config_mgmt.py')
@@ -261,6 +282,153 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_warm_reboot_stops_database_and_tail_before_teamd(self):
+        patch_name = '0008-warm-reboot-minimize-teamd-down-gap.patch'
+        self.assertIn(patch_name, self.touched)
+        self.assertEqual(self.touched[patch_name], ['scripts/fast-reboot'])
+
+        fast = self.patched('scripts/fast-reboot')
+        run(['bash', '-n', str(self.tmp / 'scripts/fast-reboot')], self.tmp)
+
+        pre_line = next(line for line in fast.splitlines()
+                        if line.startswith('PRE_TEAMD_SERVICES='))
+        pre_services = shlex.split(pre_line.split('=', 1)[1].strip('"'))
+        for service in ('gnmi', 'mgmt-framework', 'telemetry', 'restapi', 'snmp',
+                        'eventd', 'sysmgr', 'bmp', 'otel', 'macsec', 'dhcp_relay',
+                        'dhcp_server', 'iccpd', 'redfish', 'bgp'):
+            self.assertIn(service, pre_services)
+
+        stop_pre = self.extract_shell_function(fast, 'stop_services_before_teamd')
+        self.assertLess(stop_pre.index('for service in ${PRE_TEAMD_SERVICES}'),
+                        stop_pre.index('stop_service database'))
+        for forbidden in ('stop_service teamd', 'stop_service syncd', 'stop_service swss'):
+            self.assertNotIn(forbidden, stop_pre)
+
+        loop_start = fast.index('for service in ${SERVICES_TO_STOP}; do')
+        loop_end = fast.index('\ndone\n\n# Stop the docker container engine', loop_start)
+        loop = fast[loop_start:loop_end]
+        positions = [
+            loop.index('execute_in_namespaces all backup_database'),
+            loop.index('stop_services_before_teamd'),
+            loop.index('run_pre_teamd_shutdown_tail'),
+            loop.index('stop_service $service'),
+        ]
+        self.assertEqual(positions, sorted(positions),
+                         'backup/non-LACP/tail must run before the teamd stop')
+        self.assertLess(fast.index('stop_service $service'),
+                        fast.index('systemctl stop docker.service'))
+
+        tail = self.extract_shell_function(fast, 'run_pre_teamd_shutdown_tail')
+        tail_markers = [
+            'echo "User issued',
+            'record_reboot_marker',
+            '\n    sync\n',
+            'PLATFORM_FWUTIL_AU_REBOOT_HANDLE',
+            '${WATCHDOG_UTIL} arm',
+            '${DEVPATH}/${PLATFORM}/${PLATFORM_PLUGIN}',
+            'logs_before_reboot',
+        ]
+        tail_positions = [tail.index(marker) for marker in tail_markers]
+        self.assertEqual(tail_positions, sorted(tail_positions))
+        self.assertNotIn('sleep 1', tail)
+        self.assertLess(fast.index('run_pre_teamd_shutdown_tail'),
+                        fast.index('exec ${REBOOT_METHOD}'))
+        self.assertLess(fast.index('${WATCHDOG_UTIL} arm'),
+                        fast.index('exec ${REBOOT_METHOD}'))
+
+        cache_fn = self.extract_shell_function(fast, 'cache_service_warm_boot')
+        self.assertIn('WARM_RESTART_ENABLE_TABLE|system', cache_fn)
+        self.assertIn('WARM_RESTART_ENABLE_TABLE|${service}', cache_fn)
+        self.assertIn('${WARM_BOOT_CACHE_DIR}/${service}-warm-boot${DEV}', cache_fn)
+        for service in ('teamd', 'syncd'):
+            self.assertLess(fast.index(f'execute_in_namespaces all cache_service_warm_boot {service}'),
+                            fast.index('for service in ${SERVICES_TO_STOP}; do'))
+        self.assertIn('rm -f "${WARM_BOOT_CACHE_DIR}"/*-warm-boot*',
+                      self.extract_shell_function(fast, 'clear_boot'))
+        self.assertIn('CACHED_IS_ASIC[$service]',
+                      self.extract_shell_function(fast, 'stop_service'))
+
+    def test_teamd_warm_flag_is_true_and_cached_for_stop(self):
+        teamd_path = ROOT / 'files/scripts/teamd.sh'
+        teamd = teamd_path.read_text()
+        run(['bash', '-n', str(teamd_path)], ROOT)
+
+        check = self.extract_shell_function(teamd, 'check_warm_boot')
+        self.assertLess(check.index('${TEAMD_WARM_BOOT_CACHE}${DEV}'),
+                        check.index('WARM_RESTART_ENABLE_TABLE|system'))
+        self.assertIn('validate_restore_count teammgrd',
+                      self.extract_shell_function(teamd, 'start'))
+        stop = self.extract_shell_function(teamd, 'stop')
+        self.assertIn('check_warm_boot', stop)
+        self.assertIn('FAST_BOOT="false"', stop)
+        self.assertLess(stop.index('if [[ x"$WARM_BOOT" == x"true" ]]'),
+                        stop.index('check_fast_boot'),
+                        'stop() must not query FAST_RESTART after the database went away')
+
+        syncd_path = ROOT / 'files/scripts/syncd_common.sh'
+        syncd = syncd_path.read_text()
+        run(['bash', '-n', str(syncd_path)], ROOT)
+        syncd_check = self.extract_shell_function(syncd, 'check_warm_boot')
+        self.assertLess(syncd_check.index('${SERVICE}-warm-boot${DEV}'),
+                        syncd_check.index('WARM_RESTART_ENABLE_TABLE|system'))
+        syncd_stop = self.extract_shell_function(syncd, 'stop')
+        self.assertIn('FAST_BOOT="false"', syncd_stop)
+        self.assertLess(syncd_stop.index('if [[ x"$WARM_BOOT" == x"true" ]]'),
+                        syncd_stop.index('check_fast_boot'),
+                        'syncd stop() must not query FAST_RESTART after the database went away')
+
+        validate = self.extract_shell_function(teamd, 'validate_restore_count')
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            cache = td / 'teamd-warm-boot'
+            cache.write_text('true\n')
+            db = td / 'db'
+            db.write_text('#!/bin/bash\n'
+                          'if [[ "$*" == *"WARM_RESTART_TABLE|teammgrd"* ]]; then echo 1; fi\n')
+            db.chmod(0o755)
+            script = ('set -u\n'
+                      f'TEAMD_WARM_BOOT_CACHE={shlex.quote(str(td / "teamd-warm-boot"))}\n'
+                      'DEV=; SERVICE=teamd; SONIC_DB_CLI=/bin/false\n'
+                      f'{check}\n'
+                      'check_warm_boot\n'
+                      'printf "%s\\n" "$WARM_BOOT"\n')
+            proc = run(['bash', '-c', script], td)
+            self.assertEqual(proc.stdout.strip(), 'true',
+                             'cached true flag must survive a stopped STATE_DB')
+
+            cache.unlink()
+            script = ('set -u\n'
+                      f'TEAMD_WARM_BOOT_CACHE={shlex.quote(str(td / "teamd-warm-boot"))}\n'
+                      'DEV=; SERVICE=teamd; SONIC_DB_CLI=/bin/false\n'
+                      f'{check}\n'
+                      'check_warm_boot\n'
+                      'printf "%s\\n" "$WARM_BOOT"\n')
+            proc = run(['bash', '-c', script], td)
+            self.assertEqual(proc.stdout.strip(), 'false',
+                             'without a cache the live database decides the flag')
+
+            syncd_cache = td / 'syncd-warm-boot'
+            syncd_cache.write_text('true\n')
+            script = ('set -u\n'
+                      f'WARM_BOOT_CACHE_DIR={shlex.quote(str(td))}\n'
+                      'DEV=; SERVICE=syncd; SONIC_DB_CLI=/bin/false\n'
+                      f'{syncd_check}\n'
+                      'check_warm_boot\n'
+                      'printf "%s\\n" "$WARM_BOOT"\n')
+            proc = run(['bash', '-c', script], td)
+            self.assertEqual(proc.stdout.strip(), 'true',
+                             'cached syncd flag must survive a stopped STATE_DB')
+
+            script = ('set -u\n'
+                      'WARM_BOOT=true; SERVICE=teamd\n'
+                      f'SONIC_DB_CLI={shlex.quote(str(db))}\n'
+                      f'{validate}\n'
+                      'validate_restore_count teammgrd\n'
+                      'printf "%s\\n" "$WARM_BOOT"\n')
+            proc = run(['bash', '-c', script], td)
+            self.assertEqual(proc.stdout.strip(), 'true',
+                             'start() must validate the restore count written by teammgrd')
 
 
 if __name__ == '__main__':

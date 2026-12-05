@@ -13,6 +13,8 @@
 
 . /usr/local/bin/asic_status.sh
 
+WARM_BOOT_CACHE_DIR="${WARM_BOOT_CACHE_DIR:-/run/sonic}"
+
 function debug()
 {
     # Use --id=$$ so all messages from this script share the parent shell's PID,
@@ -40,6 +42,14 @@ function unlock_service_state_change()
 
 function check_warm_boot()
 {
+    # fast-reboot caches this flag before it stops the database container. The
+    # cache lives in /run, so the next boot starts from STATE_DB again.
+    local -r warm_boot_cache="${WARM_BOOT_CACHE_DIR}/${SERVICE}-warm-boot${DEV}"
+    if [[ -r "${warm_boot_cache}" ]]; then
+        WARM_BOOT=$(<"${warm_boot_cache}")
+        return
+    fi
+
     SYSTEM_WARM_START=`$SONIC_DB_CLI STATE_DB hget "WARM_RESTART_ENABLE_TABLE|system" enable`
     SERVICE_WARM_START=`$SONIC_DB_CLI STATE_DB hget "WARM_RESTART_ENABLE_TABLE|${SERVICE}" enable`
     # SYSTEM_WARM_START could be empty, always make WARM_BOOT meaningful.
@@ -156,7 +166,13 @@ stop() {
 
     lock_service_state_change
     check_warm_boot
-    check_fast_boot
+    if [[ x"$WARM_BOOT" == x"true" ]]; then
+        # The cached warm flag is used after the database container stopped;
+        # do not query STATE_DB again just to decide a branch we will not take.
+        FAST_BOOT="false"
+    else
+        check_fast_boot
+    fi
     debug "Warm boot flag: ${SERVICE}$DEV ${WARM_BOOT}."
     debug "Fast boot flag: ${SERVICE}$DEV ${FAST_BOOT}."
 
