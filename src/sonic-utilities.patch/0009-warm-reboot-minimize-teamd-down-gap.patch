@@ -1,0 +1,275 @@
+From ec49fb1de212c59d173ce8a71eaab85c3e7321ae Mon Sep 17 00:00:00 2001
+From: DeepSeek <deepseek@sonic-supervisor.invalid>
+Date: Sat, 5 Dec 2026 00:43:05 +0000
+Subject: [PATCH] warm-reboot: minimize the teamd-down gap (#246)
+
+---
+ scripts/fast-reboot | 176 ++++++++++++++++++++++++++++++++------------
+ 1 file changed, 129 insertions(+), 47 deletions(-)
+
+diff --git a/scripts/fast-reboot b/scripts/fast-reboot
+index f0d4c99..42e0dcb 100755
+--- a/scripts/fast-reboot
++++ b/scripts/fast-reboot
+@@ -21,6 +21,12 @@ ASSISTANT_IP_LIST=""
+ ASSISTANT_SCRIPT="/usr/local/bin/neighbor_advertiser"
+ LAG_KEEPALIVE_SCRIPT="/usr/local/bin/lag_keepalive.py"
+ WATCHDOG_UTIL="/usr/local/bin/watchdogutil"
++WARM_BOOT_CACHE_DIR="/run/sonic"
++# Docker services without LACP state that should stop before teamd instead of
++# being torn down with docker.service inside the LACP window. Services that
++# declare warm-shutdown ordering (bgp, lldp, pmon, radv, sflow, ...) are also
++# in the shutdown order file; stopping them again here is a no-op.
++PRE_TEAMD_SERVICES="gnmi mgmt-framework telemetry restapi snmp eventd sysmgr bmp otel macsec dhcp_relay dhcp_server iccpd redfish bgp"
+ SKIP_ASIC_LIST=""
+ DEVPATH="/usr/share/sonic/device"
+ PLATFORM=$(sonic-cfggen -H -v DEVICE_METADATA.localhost.platform)
+@@ -67,6 +73,12 @@ MIN_HD_SPACE_NEEDED=$((100000 * $NUM_ASIC)) # 100M * NUM_ASIC
+ # List of ASICs that perform the reboot
+ ASIC_LIST=($(seq 0 $(( NUM_ASIC - 1))))
+ 
++# Service scopes are read from CONFIG_DB. Cache them before the database
++# container stops so the services that stop after it (teamd, dash-ha, syncd)
++# can still be directed to the global and/or per-ASIC systemd instances.
++declare -A CACHED_IS_ASIC
++declare -A CACHED_IS_GLOBAL
++
+ function record_reboot_marker()
+ {
+     # Persist a best-effort marker recording the reboot we are about to perform. Stored
+@@ -88,6 +100,22 @@ function record_reboot_marker()
+     } > "${REBOOT_FLAG_FILE}" || true
+ }
+ 
++function cache_service_warm_boot()
++{
++    local -r service=$1
++    # teamd.sh and syncd_common.sh stop() need this flag after the database
++    # container has stopped. The files live in /run, so the next boot starts
++    # from STATE_DB again.
++    local system_warm_start service_warm_start warm_boot=false
++    system_warm_start=$(sonic-db-cli -n "$NETNS" STATE_DB hget "WARM_RESTART_ENABLE_TABLE|system" enable 2>/dev/null) || true
++    service_warm_start=$(sonic-db-cli -n "$NETNS" STATE_DB hget "WARM_RESTART_ENABLE_TABLE|${service}" enable 2>/dev/null) || true
++    if [[ x"$system_warm_start" == x"true" ]] || [[ x"$service_warm_start" == x"true" ]]; then
++        warm_boot=true
++    fi
++    mkdir -p "${WARM_BOOT_CACHE_DIR}" || true
++    printf '%s\n' "${warm_boot}" > "${WARM_BOOT_CACHE_DIR}/${service}-warm-boot${DEV}" || true
++}
++
+ function error()
+ {
+     local message="$@"
+@@ -199,6 +227,13 @@ function is_global_service()
+     [[ x"${has_global_scope,,}" == x"true" ]] && echo 1 || echo 0
+ }
+ 
++function cache_service_scope()
++{
++    local -r service=$1
++    CACHED_IS_ASIC[$service]=$(is_asic_service "$service")
++    CACHED_IS_GLOBAL[$service]=$(is_global_service "$service")
++}
++
+ # Stop systemd service
+ function stop_systemd_service()
+ {
+@@ -236,8 +271,15 @@ function stop_systemd_service()
+ function stop_service()
+ {
+     local -r service=$1
+-    local -r is_asic_service=$(is_asic_service $service)
+-    local -r is_global_service=$(is_global_service $service)
++    local is_asic_service
++    local is_global_service
++    if [[ -n "${CACHED_IS_ASIC[$service]+set}" ]]; then
++        is_asic_service=${CACHED_IS_ASIC[$service]}
++        is_global_service=${CACHED_IS_GLOBAL[$service]}
++    else
++        is_asic_service=$(is_asic_service "$service")
++        is_global_service=$(is_global_service "$service")
++    fi
+ 
+     if (( $is_asic_service && $is_global_service )); then
+         execute_in_namespaces all stop_systemd_service $service
+@@ -248,6 +290,67 @@ function stop_service()
+     fi
+ }
+ 
++# Stop the non-LACP services while the database is still running. The database
++# container goes last, after backup_database(), so its stop time is outside the
++# teamd-down window while STATE_DB remains available for the earlier stops.
++function stop_services_before_teamd()
++{
++    local service
++    for service in ${PRE_TEAMD_SERVICES}; do
++        stop_service "$service"
++    done
++    stop_service database
++}
++
++# The tail of the old post-loop sequence does not need the LACP state or a
++# running database. Run it before teamd stops so those seconds are not charged
++# to the teamd-down gap. watchdogutil arm still runs before kexec.
++function run_pre_teamd_shutdown_tail()
++{
++    # Update the reboot cause file to reflect that user issued this script
++    # Upon next boot, the contents of this file will be used to determine the
++    # cause of the previous reboot
++    echo "User issued '${REBOOT_SCRIPT_NAME}' command [User: ${REBOOT_USER}, Time: ${REBOOT_TIME}]" > ${REBOOT_CAUSE_FILE}
++
++    # Record the reboot type so postupgrade_actions can detect a hardware fault that
++    # occurred during this warm/fast/express reboot.
++    record_reboot_marker
++
++    # Wait until all buffers synced with disk
++    sync
++
++    if [[ -x ${DEVPATH}/${PLATFORM}/${PLATFORM_FWUTIL_AU_REBOOT_HANDLE} ]]; then
++        debug "Handling task file for boot type ${REBOOT_TYPE}"
++        ${DEVPATH}/${PLATFORM}/${PLATFORM_FWUTIL_AU_REBOOT_HANDLE} ${REBOOT_TYPE} || PLATFORM_FW_AU_RC=$?
++        if [[ $PLATFORM_FW_AU_RC -ne 0 ]]; then
++            debug "ERROR: Failed to handle the platform firmware auto-update for ${REBOOT_TYPE} Exit code: $PLATFORM_FW_AU_RC"
++            exit "${EXIT_PLATFORM_FW_AU_FAILURE}"
++        fi
++    fi
++
++    # Enable Watchdog Timer
++    if [ -x ${WATCHDOG_UTIL} ]; then
++        debug "Enabling Watchdog before ${REBOOT_TYPE}"
++        ${WATCHDOG_UTIL} arm
++    fi
++
++    # Run platform specific reboot plugin
++    if [ -x ${DEVPATH}/${PLATFORM}/${PLATFORM_PLUGIN} ]; then
++        debug "Running ${PLATFORM} specific plugin..."
++        ${DEVPATH}/${PLATFORM}/${PLATFORM_PLUGIN}
++    fi
++
++    LOGS_ON_TMPFS=0
++    df --output=fstype /var/log* | grep -c 'tmpfs' || LOGS_ON_TMPFS=$?
++    if [[ LOGS_ON_TMPFS -eq 0 ]]; then
++        debug "Backup shutdown logs to /host/logs_before_reboot"
++        mkdir -p /host/logs_before_reboot || /bin/true
++        # maxdepth 2: find files within 2 nested directories (eg. /var/log/ and /var/log/swss/)
++        # mmin 30: find files written in past 30 minutes
++        find /var/log -maxdepth 2 -mmin -30 -type f | xargs -I {} cp {} /host/logs_before_reboot/ || /bin/true
++    fi
++}
++
+ # Start the lag_keepalive script to send LACPDUs to keep the LAGs refreshed
+ function start_lag_keepalive()
+ {
+@@ -451,6 +554,8 @@ function clear_boot()
+         fi
+     done
+ 
++    rm -f "${WARM_BOOT_CACHE_DIR}"/*-warm-boot* || /bin/true
++
+     execute_in_namespaces all clear_fast_boot_table
+ }
+ 
+@@ -1133,6 +1238,11 @@ case "$REBOOT_TYPE" in
+         ;;
+ esac
+ 
++# Cache the warm flags for teamd.sh and syncd_common.sh stop() before
++# anything stops the database.
++execute_in_namespaces all cache_service_warm_boot teamd
++execute_in_namespaces all cache_service_warm_boot syncd
++
+ save_counters_folder
+ 
+ unload_kernel
+@@ -1343,7 +1453,23 @@ else
+     exit "${EXIT_FAILURE}"
+ fi
+ 
++# Cache service scopes while CONFIG_DB is still available. The database
++# container stops before teamd, and teamd/dash-ha/syncd stop after it.
++for service in ${SERVICES_TO_STOP} ${PRE_TEAMD_SERVICES} database; do
++    cache_service_scope "$service"
++done
++
+ for service in ${SERVICES_TO_STOP}; do
++    if [[ "${service}" = "teamd" ]]; then
++        # teamd is deliberately stopped last among the LACP-relevant services:
++        # take the database backup, stop the non-LACP services, and run the
++        # pre-kexec tail before sending the final LACPDU. syncd stays after
++        # teamd so that final frame still has the CPU path.
++        execute_in_namespaces all backup_database
++        stop_services_before_teamd
++        run_pre_teamd_shutdown_tail
++    fi
++
+     stop_service $service
+ 
+     if [[ "${service}" = "swss" ]]; then
+@@ -1356,8 +1482,6 @@ for service in ${SERVICES_TO_STOP}; do
+     fi
+ done
+ 
+-execute_in_namespaces all backup_database
+-
+ # Stop the docker container engine. Otherwise we will have a broken docker storage
+ systemctl stop docker.service || debug "Ignore stopping docker service error $?"
+ 
+@@ -1379,54 +1503,12 @@ then
+   systemctl stop clx-modules.service || debug "Ignore stopping clounix service error $?"
+ fi
+ 
+-# Update the reboot cause file to reflect that user issued this script
+-# Upon next boot, the contents of this file will be used to determine the
+-# cause of the previous reboot
+-echo "User issued '${REBOOT_SCRIPT_NAME}' command [User: ${REBOOT_USER}, Time: ${REBOOT_TIME}]" > ${REBOOT_CAUSE_FILE}
+-
+-# Record the reboot type so postupgrade_actions can detect a hardware fault that
+-# occurred during this warm/fast/express reboot.
+-record_reboot_marker
+-
+-# Wait until all buffers synced with disk
+-sync
+-sleep 1
++# teamd and syncd have written their warm-boot state; flush it before kexec.
+ sync
+ 
+-if [[ -x ${DEVPATH}/${PLATFORM}/${PLATFORM_FWUTIL_AU_REBOOT_HANDLE} ]]; then
+-    debug "Handling task file for boot type ${REBOOT_TYPE}"
+-    ${DEVPATH}/${PLATFORM}/${PLATFORM_FWUTIL_AU_REBOOT_HANDLE} ${REBOOT_TYPE} || PLATFORM_FW_AU_RC=$?
+-    if [[ $PLATFORM_FW_AU_RC -ne 0 ]]; then
+-        debug "ERROR: Failed to handle the platform firmware auto-update for ${REBOOT_TYPE} Exit code: $PLATFORM_FW_AU_RC"
+-        exit "${EXIT_PLATFORM_FW_AU_FAILURE}"
+-    fi
+-fi
+-
+-# Enable Watchdog Timer
+-if [ -x ${WATCHDOG_UTIL} ]; then
+-    debug "Enabling Watchdog before ${REBOOT_TYPE}"
+-    ${WATCHDOG_UTIL} arm
+-fi
+-
+-# Run platform specific reboot plugin
+-if [ -x ${DEVPATH}/${PLATFORM}/${PLATFORM_PLUGIN} ]; then
+-    debug "Running ${PLATFORM} specific plugin..."
+-    ${DEVPATH}/${PLATFORM}/${PLATFORM_PLUGIN}
+-fi
+-
+ # Reboot: explicitly call Linux native reboot under sbin
+ debug "Rebooting with ${REBOOT_METHOD} to ${NEXT_SONIC_IMAGE} ..."
+ 
+-LOGS_ON_TMPFS=0
+-df --output=fstype /var/log* | grep -c 'tmpfs' || LOGS_ON_TMPFS=$?
+-if [[ LOGS_ON_TMPFS -eq 0 ]]; then
+-    debug "Backup shutdown logs to /host/logs_before_reboot"
+-    mkdir -p /host/logs_before_reboot || /bin/true
+-    # maxdepth 2: find files within 2 nested directories (eg. /var/log/ and /var/log/swss/)
+-    # mmin 30: find files written in past 30 minutes
+-    find /var/log -maxdepth 2 -mmin -30 -type f | xargs -I {} cp {} /host/logs_before_reboot/ || /bin/true
+-fi
+-
+ exec ${REBOOT_METHOD}
+ 
+ # Should never reach here
+-- 
+2.47.3
+

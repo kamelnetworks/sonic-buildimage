@@ -2,6 +2,8 @@
 
 . /usr/local/bin/asic_status.sh
 
+TEAMD_WARM_BOOT_CACHE="${TEAMD_WARM_BOOT_CACHE:-/run/sonic/teamd-warm-boot}"
+
 function debug()
 {
     /usr/bin/logger $1
@@ -10,6 +12,15 @@ function debug()
 
 function check_warm_boot()
 {
+    # fast-reboot caches this flag before it stops the database container, so
+    # stop() does not depend on STATE_DB still being available. The cache is
+    # removed on an aborted reboot and is cleared from /run by the next boot.
+    local -r warm_boot_cache="${TEAMD_WARM_BOOT_CACHE}${DEV}"
+    if [[ -r "${warm_boot_cache}" ]]; then
+        WARM_BOOT=$(<"${warm_boot_cache}")
+        return
+    fi
+
     SYSTEM_WARM_START=`$SONIC_DB_CLI STATE_DB hget "WARM_RESTART_ENABLE_TABLE|system" enable`
     SERVICE_WARM_START=`$SONIC_DB_CLI STATE_DB hget "WARM_RESTART_ENABLE_TABLE|${SERVICE}" enable`
     if [[ x"$SYSTEM_WARM_START" == x"true" ]] || [[ x"$SERVICE_WARM_START" == x"true" ]]; then
@@ -21,8 +32,12 @@ function check_warm_boot()
 
 function validate_restore_count()
 {
+    # teamd's warm-restart state is written by teammgrd, not by teamd itself.
+    # Checking WARM_RESTART_TABLE|teamd always failed and only made the start log
+    # say false even though teammgrd restored the LACP state.
+    local -r restart_service="${1:-${SERVICE}}"
     if [[ x"$WARM_BOOT" == x"true" ]]; then
-        RESTORE_COUNT=`$SONIC_DB_CLI STATE_DB hget "WARM_RESTART_TABLE|${SERVICE}" restore_count`
+        RESTORE_COUNT=`$SONIC_DB_CLI STATE_DB hget "WARM_RESTART_TABLE|${restart_service}" restore_count`
         # We have to make sure db data has not been flushed.
         if [[ -z "$RESTORE_COUNT" ]]; then
             WARM_BOOT="false"
@@ -44,7 +59,7 @@ start() {
     debug "Starting ${SERVICE}$DEV service..."
 
     check_warm_boot
-    validate_restore_count
+    validate_restore_count teammgrd
 
     check_fast_boot
 
@@ -80,7 +95,13 @@ stop() {
     debug "Stopping ${SERVICE}$DEV service..."
 
     check_warm_boot
-    check_fast_boot
+    if [[ x"$WARM_BOOT" == x"true" ]]; then
+        # The cached warm flag is used after the database container stopped;
+        # do not query STATE_DB again just to decide a branch we will not take.
+        FAST_BOOT="false"
+    else
+        check_fast_boot
+    fi
     debug "Warm boot flag: ${SERVICE}$DEV ${WARM_BOOT}."
     debug "Fast boot flag: ${SERVICE}$DEV ${FAST_BOOT}."
 
