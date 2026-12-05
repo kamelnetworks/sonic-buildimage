@@ -26,6 +26,18 @@ checks the behaviour the patches add:
     still exits non-zero, so a corrective breakout can delete the rows that
     were written. ConfigMgmtDPB's verification methods and the patched
     'config interface breakout' command are run here against mock DBs.
+  - 0009: db_migrator populates the missing BREAKOUT_CFG rows for ports that
+    exist in PORT, deriving each parent's mode from the PORT rows already
+    there: for every mode platform.json offers, portconfig.BreakoutCfg
+    generates the children and their names, lanes and speeds are compared
+    with PORT. Exactly one match writes the row; none or several leave it
+    alone with a warning naming the port, so a saved or upgraded config can
+    run 'config interface breakout' without seeding the rows by hand or
+    re-laying ports from hwsku.json (#165, #103). migrate_breakout_cfg() runs
+    here against a mock CONFIG_DB with a stub BreakoutCfg: it adds only the
+    unique matches, keeps existing rows, warns and adds nothing for no/several
+    matches, skips ports missing from platform.json, is idempotent, and is a
+    no-op without platform.json.
 
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
@@ -39,6 +51,7 @@ import subprocess
 import sys
 import syslog
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -513,6 +526,189 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
                       setEntries)
         self.assertTrue(any('Ethernet0' in m and 'refused' in m for m in messages),
                         messages)
+
+    def test_breakout_cfg_runs_on_every_migration(self):
+        patch_name = '0009-db_migrator-populate-missing-BREAKOUT_CFG-rows.patch'
+        self.assertIn(patch_name, self.touched)
+        for rel in ('scripts/db_migrator.py', 'tests/db_migrator_test.py',
+                    'tests/db_migrator_input/config_db/breakout_cfg_input.json',
+                    'tests/db_migrator_input/config_db/breakout_cfg_expected.json'):
+            self.assertIn(rel, self.touched[patch_name])
+        tree = ast.parse(self.patched('scripts/db_migrator.py'))
+        common = [n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == 'common_migration_ops']
+        self.assertEqual(len(common), 1)
+        called = {n.func.attr for n in ast.walk(common[0])
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+        self.assertIn('migrate_breakout_cfg', called,
+                      'the BREAKOUT_CFG step is not wired into common_migration_ops')
+        self.assertIn('class TestBreakoutCfgMigrator', self.patched('tests/db_migrator_test.py'))
+
+    def test_breakout_cfg_populates_missing_rows(self):
+        migrate = self.extract_method('scripts/db_migrator.py', 'DBMigrator',
+                                      'migrate_breakout_cfg')
+
+        class ConfigDb:
+            def __init__(self, ports, breakout=None):
+                self.tables = {'PORT': {key: dict(value) for key, value in ports.items()},
+                               'BREAKOUT_CFG': {key: dict(value)
+                                                for key, value in (breakout or {}).items()}}
+                self.writes = []
+
+            def get_table(self, name):
+                return {key: dict(value) for key, value in self.tables.get(name, {}).items()}
+
+            def set_entry(self, table, key, entry):
+                self.writes.append((table, key, dict(entry)))
+                self.tables[table][key] = dict(entry)
+
+        class DeviceInfo:
+            def __init__(self, platform_data):
+                self.platform_data = platform_data
+
+            def get_platform_json_data(self):
+                return self.platform_data
+
+        class Log:
+            def __init__(self):
+                self.messages = []
+
+            def log_notice(self, message):
+                self.messages.append(('notice', message))
+
+            def log_error(self, message):
+                self.messages.append(('error', message))
+
+            def log_warning(self, message):
+                self.messages.append(('warning', message))
+
+            def warnings(self):
+                return [message for level, message in self.messages if level == 'warning']
+
+        class BreakoutCfg:
+            """The stub only parses the simple NxSPEED[(lanes)] modes below."""
+
+            def __init__(self, name, mode, properties):
+                match = re.match(r'^(\d+)x(\d+)G(?:\[[^\]]*\])?(?:\((\d+)\))?$', mode)
+                if not match or mode not in properties['breakout_modes']:
+                    raise RuntimeError('unsupported mode {}'.format(mode))
+                self.name = name
+                self.count = int(match.group(1))
+                self.speed = int(match.group(2)) * 1000
+                lanes = properties['lanes'].split(',')
+                self.assigned = int(match.group(3)) if match.group(3) else len(lanes)
+                self.lanes = lanes
+
+            def get_config(self):
+                base = int(self.name[len('Ethernet'):])
+                per = self.assigned // self.count
+                return {'Ethernet{}'.format(base + i * per): {
+                    'lanes': ','.join(self.lanes[i * per:(i + 1) * per]),
+                    'speed': str(self.speed),
+                } for i in range(self.count)}
+
+        def port(lanes, modes):
+            lanes = [str(lane) for lane in lanes]
+            return {'lanes': ','.join(lanes),
+                    'index': ','.join(['0'] * len(lanes)),
+                    'breakout_modes': modes}
+
+        qsfp = {
+            '1x400G[200G]': ['QSFP'],
+            '2x200G': ['QSFP/1', 'QSFP/2'],
+            '4x100G': ['QSFP/1', 'QSFP/2', 'QSFP/3', 'QSFP/4'],
+            '1x100G[40G](4)': ['QSFP'],
+            '4x25G[10G](4)': ['QSFP/1', 'QSFP/2', 'QSFP/3', 'QSFP/4'],
+            '4x10G[25G](4)': ['QSFP/1', 'QSFP/2', 'QSFP/3', 'QSFP/4'],
+        }
+        platform = {'interfaces': {
+            'Ethernet0': port(range(217, 225), qsfp),
+            'Ethernet16': port(range(201, 209), qsfp),
+            'Ethernet40': port(range(33, 41), qsfp),
+            'Ethernet160': port(range(25, 33), qsfp),
+            'Ethernet248': port(range(41, 49), qsfp),
+            'Ethernet264': port([265], {'1x10G': ['SFP3'], '1x10G[1G]': ['SFP3']}),
+            'Ethernet280': port(range(281, 289), qsfp),
+        }}
+        ports = {
+            # 1x400G[200G]
+            'Ethernet0': {'lanes': ','.join(str(lane) for lane in range(217, 225)),
+                          'speed': '400000'},
+            # 4x10G[25G](4)
+            'Ethernet16': {'lanes': '201', 'speed': '10000'},
+            'Ethernet17': {'lanes': '202', 'speed': '10000'},
+            'Ethernet18': {'lanes': '203', 'speed': '10000'},
+            'Ethernet19': {'lanes': '204', 'speed': '10000'},
+            # 1x100G[40G](4): only the first four lanes are in use
+            'Ethernet40': {'lanes': '33,34,35,36', 'speed': '100000'},
+            # One 10G port on lane 25 only: no platform.json mode matches.
+            'Ethernet160': {'lanes': '25', 'speed': '10000'},
+            # Existing row, must not be rewritten.
+            'Ethernet248': {'lanes': ','.join(str(lane) for lane in range(41, 49)),
+                            'speed': '400000'},
+            # Two platform modes generate this layout: ambiguous, no row.
+            'Ethernet264': {'lanes': '265', 'speed': '10000'},
+            # PORT has it but platform.json does not describe it: no row.
+            'Ethernet272': {'lanes': '273', 'speed': '10000'},
+        }
+        existing = {'Ethernet248': {'brkout_mode': '2x200G'}}
+
+        def run(config_db, platform_data=platform):
+            log = Log()
+            migrate.__globals__.update({
+                'log': log,
+                'device_info': DeviceInfo(platform_data),
+                'BreakoutCfg': BreakoutCfg,
+            })
+            migrate(types.SimpleNamespace(configDB=config_db))
+            return log
+
+        # Exactly one matching mode per parent gets a row; the existing row is
+        # kept even though its PORT layout is 1x400G[200G].
+        config_db = ConfigDb(ports, existing)
+        log = run(config_db)
+        self.assertEqual(config_db.writes,
+                         [('BREAKOUT_CFG', 'Ethernet0', {'brkout_mode': '1x400G[200G]'}),
+                          ('BREAKOUT_CFG', 'Ethernet16', {'brkout_mode': '4x10G[25G](4)'}),
+                          ('BREAKOUT_CFG', 'Ethernet40', {'brkout_mode': '1x100G[40G](4)'})])
+        self.assertEqual(config_db.tables['BREAKOUT_CFG']['Ethernet248'],
+                         {'brkout_mode': '2x200G'})
+        self.assertEqual(set(config_db.tables['BREAKOUT_CFG']),
+                         {'Ethernet0', 'Ethernet16', 'Ethernet40', 'Ethernet248'})
+        self.assertNotIn('Ethernet160', config_db.tables['BREAKOUT_CFG'])
+        self.assertNotIn('Ethernet264', config_db.tables['BREAKOUT_CFG'])
+        self.assertNotIn('Ethernet272', config_db.tables['BREAKOUT_CFG'])
+        self.assertNotIn('Ethernet280', config_db.tables['BREAKOUT_CFG'])
+
+        # No match and several matches warn, naming the port, and add no row.
+        warnings = log.warnings()
+        self.assertEqual({message.split()[1] for message in warnings},
+                         {'Ethernet160', 'Ethernet264'}, warnings)
+        self.assertTrue(any('Ethernet160' in message and '0 platform.json mode(s)' in message
+                            for message in warnings), warnings)
+        self.assertTrue(any('Ethernet264' in message and '2 platform.json mode(s)' in message
+                            for message in warnings), warnings)
+        self.assertFalse(any('Ethernet272' in message for message in warnings),
+                         'a port missing from platform.json was reported')
+
+        # A missing (empty) BREAKOUT_CFG table gets every unique match.
+        config_db = ConfigDb(ports)
+        run(config_db)
+        self.assertEqual({key for _, key, _ in config_db.writes},
+                         {'Ethernet0', 'Ethernet16', 'Ethernet40', 'Ethernet248'})
+
+        # The step is idempotent: a second run writes nothing.
+        config_db = ConfigDb(ports, existing)
+        run(config_db)
+        config_db.writes.clear()
+        run(config_db)
+        self.assertEqual(config_db.writes, [])
+
+        # No platform.json at all: nothing is written.
+        config_db = ConfigDb(ports, existing)
+        run(config_db, platform_data=None)
+        self.assertEqual(config_db.writes, [])
+        self.assertEqual(set(config_db.tables['BREAKOUT_CFG']), {'Ethernet248'})
 
     def test_ntp_add_uses_hostname_validation(self):
         main = self.patched('config/main.py')

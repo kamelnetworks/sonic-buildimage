@@ -1,0 +1,551 @@
+From 782546982c694380b82f600bda86553e31e0665a Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Sat, 5 Dec 2026 06:00:18 +0000
+Subject: [PATCH] db_migrator: populate missing BREAKOUT_CFG rows
+
+A config saved by an image that had no BREAKOUT_CFG rows has none, so
+'config interface breakout' aborts with "BREAKOUT_CFG table is NOT present in
+CONFIG DB" and the rows are seeded by hand.
+
+The HWSKU's default_brkout_mode is not a safe source: a saved layout can
+differ from the current hwsku.json (provisioning, a previous breakout, a
+one-lane port), and regenerating from it would re-lay the switch. Derive each
+missing parent's mode from the PORT rows that are already there instead. For
+every mode platform.json offers for the parent, generate its children with
+portconfig.BreakoutCfg and compare their names, lanes and speeds with PORT.
+Write the row only when exactly one mode matches; with none or several, leave
+the parent alone and log a warning naming it.
+
+Only ports that already exist in PORT are considered, existing rows are never
+changed, ports that platform.json does not describe are skipped, and a
+platform without platform.json is left alone. The step runs in
+common_migration_ops on every migration, so no fork-only database version is
+introduced; upstream sonic-net/sonic-utilities master has no equivalent
+db_migrator step.
+
+Tests cover exact matches in several layouts (1x400G, 4x10G, 1x100G[40G](4),
+4x100G, 1x10G), a layout no platform mode matches (warning, no row), an
+ambiguous layout (two modes match, warning, no row), existing rows left
+untouched, a port missing from platform.json, idempotence, and no
+platform.json at all.
+---
+ scripts/db_migrator.py                        |  86 ++++++++++
+ .../config_db/breakout_cfg_expected.json      | 149 ++++++++++++++++++
+ .../config_db/breakout_cfg_input.json         | 128 +++++++++++++++
+ tests/db_migrator_test.py                     | 101 ++++++++++++
+ 4 files changed, 464 insertions(+)
+ create mode 100644 tests/db_migrator_input/config_db/breakout_cfg_expected.json
+ create mode 100644 tests/db_migrator_input/config_db/breakout_cfg_input.json
+
+diff --git a/scripts/db_migrator.py b/scripts/db_migrator.py
+index 3217165..372fa2f 100755
+--- a/scripts/db_migrator.py
++++ b/scripts/db_migrator.py
+@@ -10,6 +10,7 @@ import re
+ from sonic_py_common import device_info, logger
+ from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector, SonicDBConfig
+ from minigraph import parse_xml
++from portconfig import BreakoutCfg
+ from utilities_common.helper import update_config
+ 
+ INIT_CFG_FILE = '/etc/sonic/init_cfg.json'
+@@ -940,6 +941,90 @@ class DBMigrator():
+                 self.configDB.set(self.configDB.CONFIG_DB, 'VLAN|{}'.format(vlan), 'mtu', '9100')
+                 log.log_notice('Clamped VLAN {} mtu {} to 9100'.format(vlan, mtu))
+ 
++    def migrate_breakout_cfg(self):
++        """
++        Add BREAKOUT_CFG rows for ports that already exist in PORT.
++
++        A config saved by an image that had no BREAKOUT_CFG (or whose HWSKU did
++        not generate it) has no rows, so 'config interface breakout' aborts
++        with 'BREAKOUT_CFG table is NOT present in CONFIG DB'. The HWSKU's
++        default_brkout_mode is not a reliable source: the saved layout can
++        differ from the current hwsku.json after provisioning or a previous
++        breakout, and regenerating from it would re-lay the switch. Derive
++        each missing parent's mode from the PORT rows that are already there
++        instead: for every mode platform.json offers for the parent, generate
++        its child ports with portconfig.BreakoutCfg and compare their names,
++        lanes and speeds with PORT. Write the row only when exactly one mode
++        matches; with none or several, leave the parent alone and log a
++        warning naming it.
++
++        Only ports that already exist in PORT are considered, existing rows
++        are never changed, ports that platform.json does not describe are
++        skipped, and a platform without platform.json is left alone. This
++        runs in common_migration_ops on every migration, so it does not
++        introduce a fork-only database version.
++        """
++        try:
++            ports = self.configDB.get_table('PORT')
++        except Exception as e:
++            log.log_error('Failed to read PORT table: {}'.format(str(e)))
++            return
++
++        existing = self.configDB.get_table('BREAKOUT_CFG') or {}
++        missing = [port for port in ports if port not in existing]
++        if not missing:
++            return
++
++        try:
++            platform_data = device_info.get_platform_json_data() or {}
++            platform_ports = platform_data.get('interfaces') or {}
++        except Exception as e:
++            log.log_notice('BREAKOUT_CFG: no usable platform.json ({}), skipped'.format(str(e)))
++            return
++        if not platform_ports:
++            log.log_notice('BREAKOUT_CFG: platform.json has no interfaces, skipped')
++            return
++
++        def lanes(value):
++            try:
++                return tuple(int(lane) for lane in str(value).split(','))
++            except (TypeError, ValueError):
++                return None
++
++        def matches(port, config):
++            if port not in ports:
++                return False
++            want = lanes(config.get('lanes'))
++            return (want is not None and lanes(ports[port].get('lanes')) == want
++                    and str(ports[port].get('speed')) == str(config.get('speed')))
++
++        added = []
++        for parent in missing:
++            properties = platform_ports.get(parent)
++            if not properties:
++                # PORT has the port but platform.json does not describe it.
++                continue
++            matched = []
++            for mode in (properties.get('breakout_modes') or {}):
++                try:
++                    children = BreakoutCfg(parent, mode, properties).get_config()
++                except Exception:
++                    continue
++                if children and all(matches(port, config)
++                                    for port, config in children.items()):
++                    matched.append(mode)
++            if len(matched) == 1:
++                self.configDB.set_entry('BREAKOUT_CFG', parent, {'brkout_mode': matched[0]})
++                added.append(parent)
++            else:
++                log.log_warning('BREAKOUT_CFG: {} matches {} platform.json mode(s) ({}), '
++                                'no row added'.format(parent, len(matched),
++                                                      ', '.join(matched) or 'none'))
++
++        if added:
++            log.log_notice('Added BREAKOUT_CFG rows for {} PORT entries: {}'
++                           .format(len(added), ', '.join(added)))
++
+     def migrate_dhcp_servers_to_dhcpv4_relay(self):
+         try:
+             vlan_table = self.configDB.get_table("VLAN")
+@@ -1531,6 +1616,7 @@ class DBMigrator():
+         self.migrate_tacplus()
+         self.migrate_aaa()
+         self.migrate_port_valid_speeds()
++        self.migrate_breakout_cfg()
+ 
+     def migrate(self):
+         version = self.get_version()
+diff --git a/tests/db_migrator_input/config_db/breakout_cfg_expected.json b/tests/db_migrator_input/config_db/breakout_cfg_expected.json
+new file mode 100644
+index 0000000..c173f4b
+--- /dev/null
++++ b/tests/db_migrator_input/config_db/breakout_cfg_expected.json
+@@ -0,0 +1,149 @@
++{
++    "PORT|Ethernet0": {
++        "lanes": "217,218,219,220,221,222,223,224",
++        "speed": "400000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet16": {
++        "lanes": "201",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet160": {
++        "lanes": "25",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet17": {
++        "lanes": "202",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet18": {
++        "lanes": "203",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet19": {
++        "lanes": "204",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet192": {
++        "lanes": "89,90",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet194": {
++        "lanes": "91,92",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet196": {
++        "lanes": "93,94",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet198": {
++        "lanes": "95,96",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet200": {
++        "lanes": "81,82",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet202": {
++        "lanes": "83,84",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet204": {
++        "lanes": "85,86",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet206": {
++        "lanes": "87,88",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet248": {
++        "lanes": "41,42,43,44,45,46,47,48",
++        "speed": "400000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet256": {
++        "lanes": "257",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet257": {
++        "lanes": "258",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet264": {
++        "lanes": "265",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet272": {
++        "lanes": "273",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet40": {
++        "lanes": "33,34,35,36",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "BREAKOUT_CFG|Ethernet0": {
++        "brkout_mode": "1x400G[200G]"
++    },
++    "BREAKOUT_CFG|Ethernet16": {
++        "brkout_mode": "4x10G[25G](4)"
++    },
++    "BREAKOUT_CFG|Ethernet192": {
++        "brkout_mode": "4x100G"
++    },
++    "BREAKOUT_CFG|Ethernet200": {
++        "brkout_mode": "4x100G"
++    },
++    "BREAKOUT_CFG|Ethernet248": {
++        "brkout_mode": "2x200G"
++    },
++    "BREAKOUT_CFG|Ethernet256": {
++        "brkout_mode": "1x10G"
++    },
++    "BREAKOUT_CFG|Ethernet257": {
++        "brkout_mode": "1x10G"
++    },
++    "BREAKOUT_CFG|Ethernet40": {
++        "brkout_mode": "1x100G[40G](4)"
++    },
++    "VERSIONS|DATABASE": {
++        "VERSION": "version_202605_01"
++    }
++}
+diff --git a/tests/db_migrator_input/config_db/breakout_cfg_input.json b/tests/db_migrator_input/config_db/breakout_cfg_input.json
+new file mode 100644
+index 0000000..b9ee066
+--- /dev/null
++++ b/tests/db_migrator_input/config_db/breakout_cfg_input.json
+@@ -0,0 +1,128 @@
++{
++    "PORT|Ethernet0": {
++        "lanes": "217,218,219,220,221,222,223,224",
++        "speed": "400000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet16": {
++        "lanes": "201",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet17": {
++        "lanes": "202",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet18": {
++        "lanes": "203",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet19": {
++        "lanes": "204",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet40": {
++        "lanes": "33,34,35,36",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet160": {
++        "lanes": "25",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet192": {
++        "lanes": "89,90",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet194": {
++        "lanes": "91,92",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet196": {
++        "lanes": "93,94",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet198": {
++        "lanes": "95,96",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet200": {
++        "lanes": "81,82",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet202": {
++        "lanes": "83,84",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet204": {
++        "lanes": "85,86",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet206": {
++        "lanes": "87,88",
++        "speed": "100000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet248": {
++        "lanes": "41,42,43,44,45,46,47,48",
++        "speed": "400000",
++        "fec": "rs",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet256": {
++        "lanes": "257",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet257": {
++        "lanes": "258",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet264": {
++        "lanes": "265",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "PORT|Ethernet272": {
++        "lanes": "273",
++        "speed": "10000",
++        "fec": "none",
++        "mtu": "9100"
++    },
++    "BREAKOUT_CFG|Ethernet248": {
++        "brkout_mode": "2x200G"
++    },
++    "VERSIONS|DATABASE": {
++        "VERSION": "version_202605_01"
++    }
++}
+diff --git a/tests/db_migrator_test.py b/tests/db_migrator_test.py
+index a39e12a..78866c1 100644
+--- a/tests/db_migrator_test.py
++++ b/tests/db_migrator_test.py
+@@ -1149,6 +1149,107 @@ class TestVlanMtuMigrator(object):
+         assert not DeepDiff(resulting_table, self.expected_vlan_table(), ignore_order=True)
+ 
+ 
++class TestBreakoutCfgMigrator(object):
++    @staticmethod
++    def port(lanes, modes):
++        lanes = [str(lane) for lane in lanes]
++        return {
++            'lanes': ','.join(lanes),
++            'index': ','.join(['0'] * len(lanes)),
++            'breakout_modes': modes,
++        }
++
++    def setup_method(self):
++        self.version_info = mock.patch.object(device_info, 'get_sonic_version_info',
++                                              return_value={'asic_type': 'broadcom'})
++        self.version_info.start()
++        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'breakout_cfg_input')
++        qsfp = {
++            '1x400G[200G]': ['QSFP'],
++            '2x200G': ['QSFP/1', 'QSFP/2'],
++            '4x100G': ['QSFP/1', 'QSFP/2', 'QSFP/3', 'QSFP/4'],
++            '1x100G[40G](4)': ['QSFP'],
++            '4x25G[10G](4)': ['QSFP/1', 'QSFP/2', 'QSFP/3', 'QSFP/4'],
++            '4x10G[25G](4)': ['QSFP/1', 'QSFP/2', 'QSFP/3', 'QSFP/4'],
++        }
++        self.platform_json = {'interfaces': {
++            'Ethernet0': self.port(range(217, 225), qsfp),
++            'Ethernet16': self.port(range(201, 209), qsfp),
++            'Ethernet40': self.port(range(33, 41), qsfp),
++            'Ethernet160': self.port(range(25, 33), qsfp),
++            'Ethernet192': self.port(range(89, 97), qsfp),
++            'Ethernet200': self.port(range(81, 89), qsfp),
++            'Ethernet248': self.port(range(41, 49), qsfp),
++            'Ethernet256': self.port([257], {'1x10G': ['SFP1']}),
++            'Ethernet257': self.port([258], {'1x10G': ['SFP2']}),
++            # Two platform modes generate the same PORT layout: ambiguous.
++            'Ethernet264': self.port([265], {'1x10G': ['SFP3'], '1x10G[1G]': ['SFP3']}),
++            # Described by platform.json but absent from PORT: no row.
++            'Ethernet280': self.port(range(281, 289), qsfp),
++        }}
++
++    def teardown_method(self):
++        dbconnector.dedicated_dbs['CONFIG_DB'] = None
++        self.version_info.stop()
++
++    def run_migration(self, platform_data, full_migrate=False):
++        import db_migrator
++        patches = [
++            mock.patch.object(device_info, 'get_platform_json_data', return_value=platform_data),
++            mock.patch.object(device_info, 'get_hwsku', return_value='SONIX'),
++            mock.patch.object(device_info, 'get_platform', return_value='x86_64-cel_silverstone-x-r0'),
++        ]
++        for patch in patches:
++            patch.start()
++        try:
++            dbmgtr = db_migrator.DBMigrator(None)
++            if full_migrate:
++                dbmgtr.migrate()
++            else:
++                dbmgtr.migrate_breakout_cfg()
++            return dbmgtr
++        finally:
++            for patch in patches:
++                patch.stop()
++
++    def expected_breakout_table(self):
++        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'breakout_cfg_expected')
++        return Db().cfgdb.get_table('BREAKOUT_CFG')
++
++    def test_breakout_cfg_migrator(self):
++        dbmgtr = self.run_migration(self.platform_json, full_migrate=True)
++        assert not DeepDiff(dbmgtr.configDB.get_table('BREAKOUT_CFG'),
++                            self.expected_breakout_table(), ignore_order=True)
++        assert dbmgtr.get_version() == dbmgtr.CURRENT_VERSION
++
++    def test_breakout_cfg_migrator_warns_on_no_and_several_matches(self):
++        import db_migrator
++        warnings = []
++        with mock.patch.object(db_migrator.log, 'log_warning',
++                               side_effect=lambda msg: warnings.append(msg)):
++            dbmgtr = self.run_migration(self.platform_json)
++        matched = {message.split()[1]: message for message in warnings}
++        assert set(matched) == {'Ethernet160', 'Ethernet264'}
++        assert '0 platform.json mode(s)' in matched['Ethernet160']
++        assert '2 platform.json mode(s)' in matched['Ethernet264']
++        breakout = dbmgtr.configDB.get_table('BREAKOUT_CFG')
++        assert 'Ethernet160' not in breakout
++        assert 'Ethernet264' not in breakout
++        assert 'Ethernet272' not in breakout
++
++    def test_breakout_cfg_migrator_idempotent(self):
++        dbmgtr = self.run_migration(self.platform_json)
++        first = dbmgtr.configDB.get_table('BREAKOUT_CFG')
++        with mock.patch.object(dbmgtr.configDB, 'set_entry') as set_entry:
++            dbmgtr.migrate_breakout_cfg()
++            set_entry.assert_not_called()
++        assert not DeepDiff(dbmgtr.configDB.get_table('BREAKOUT_CFG'), first, ignore_order=True)
++
++    def test_breakout_cfg_migrator_without_platform_json(self):
++        dbmgtr = self.run_migration(None)
++        assert list(dbmgtr.configDB.get_table('BREAKOUT_CFG')) == ['Ethernet248']
++
++
+ class TestIPinIPTunnelEcnModeMigrator(object):
+ 
+ 
