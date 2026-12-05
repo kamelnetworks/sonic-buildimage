@@ -336,8 +336,13 @@ define LOAD_FROM_CACHE
 				if $($(1)_CACHE_USER) tar -C $($(1)_BASE_PATH) -mxzvf $(CACHE_FILE_SELECT) >> $($(1)_DST_PATH)/$(1).log 2>&1; then \
 					echo Yes; \
 				else \
-					echo "[ CACHE::CORRUPT ] $(CACHE_FILE_SELECT) - removing it and rebuilding" >&2; \
-					$($(1)_CACHE_USER) rm -f $(CACHE_FILE_SELECT); \
+					echo "[ CACHE::LOAD-FAILED ] $(CACHE_FILE_SELECT) - validating archive" >&2; \
+					if $($(1)_CACHE_USER) tar -tzf $(CACHE_FILE_SELECT) >/dev/null 2>&1; then \
+						echo "[ CACHE::LOAD-FAILED ] $(CACHE_FILE_SELECT) - keeping entry (extraction failed but archive is valid)" >&2; \
+					else \
+						echo "[ CACHE::CORRUPT ] $(CACHE_FILE_SELECT) - removing it and rebuilding" >&2; \
+						$($(1)_CACHE_USER) rm -f $(CACHE_FILE_SELECT); \
+					fi; \
 				fi)),
 			$(eval $(1)_CACHE_LOADED := Yes))
 		$(if $(filter Yes,$($(1)_CACHE_LOADED)),
@@ -384,18 +389,23 @@ define SAVE_INTO_CACHE
 	# Build the archive under a temporary name in the same directory, then
 	# rename it into place. A writer that runs out of space must never leave a
 	# truncated .tgz visible to other runners (load treats a partial archive as
-	# corrupt and deletes it).
-	tmp="$($(1)_CACHE_DIR)/.$(MOD_CACHE_FILE).$$$$.tmp"; dst="$($(1)_CACHE_DIR)/$(MOD_CACHE_FILE)"; \
-	trap 'rm -f "$$tmp"' 0; \
-	if $($(1)_CACHE_USER) tar -C $($(1)_BASE_PATH) -mczvf "$$tmp" $(2) $(addprefix $($(1)_DST_PATH)/,$($(1)_DERIVED_DEBS) $($(1)_EXTRA_DEBS) $(1).cached.log) \
-			1>>$($(1)_DST_PATH)/$(1).log && sudo chmod 777 "$$tmp" && mv -f "$$tmp" "$$dst"; then \
-		trap - 0; \
+	# corrupt and deletes it). Run the save in a subshell so its temp-file trap
+	# cannot replace the recipe's EXIT trap (the dpkg overlay cleanup installed
+	# by SETUP_OVERLAYFS_FOR_DPKG_ADMINDIR).
+	( tmp=$$(mktemp "$($(1)_CACHE_DIR)/.$(MOD_CACHE_FILE).XXXXXX.tmp") || { \
+		echo "[ CACHE::SAVE-FAILED ] $($(1)_CACHE_DIR)/$(MOD_CACHE_FILE) (mktemp failed)" >> $($(1)_DST_PATH)/$(1).log; \
+		exit 0; \
+	}; \
+	  dst="$($(1)_CACHE_DIR)/$(MOD_CACHE_FILE)"; \
+	  trap 'rm -f "$$tmp"' 0; \
+	  if $($(1)_CACHE_USER) tar -C $($(1)_BASE_PATH) -mczvf "$$tmp" $(2) $(addprefix $($(1)_DST_PATH)/,$($(1)_DERIVED_DEBS) $($(1)_EXTRA_DEBS) $(1).cached.log) \
+		1>>$($(1)_DST_PATH)/$(1).log && sudo chmod 777 "$$tmp" && mv -f "$$tmp" "$$dst"; then \
 		echo "File $($(1)_CACHE_DIR)/$(MOD_CACHE_FILE) saved in cache " >> $($(1)_DST_PATH)/$(1).log; \
 		echo "[ CACHE::SAVED ] $($(1)_CACHE_DIR)/$(MOD_CACHE_FILE)" >> $($(1)_DST_PATH)/$(1).log; \
-	else \
+	  else \
 		rm -f "$$tmp"; \
 		echo "[ CACHE::SAVE-FAILED ] $$dst (temporary archive removed)" >> $($(1)_DST_PATH)/$(1).log; \
-	fi
+	  fi )
 	rm -f $($(1)_DST_PATH)/$(1).cached.log
 
 	$(call MOD_UNLOCK,$(1))
