@@ -445,6 +445,42 @@ def test_parse_and_format_raw_commands():
     )
 
 
+def test_fru_type11b_language_13_latin1_and_unicode():
+    decode = ipmi_dev._decode_fru_field
+    # Real Seastone 2 fan FRUs: the board area language is 0x13 but its
+    # type 11b fields are 8-bit ASCII/Latin-1, as ipmitool's get_fru_area_str()
+    # treats every 11b field. Include an even-length value ("Fan Tray 1") that
+    # also decodes to printable UTF-16, to prove it stays 8-bit.
+    assert decode(3, b'Celestica', 0x13) == 'Celestica'
+    assert decode(3, b'Fan Tray 1', 0x13) == 'Fan Tray 1'
+    assert decode(3, b'DPS-550AB-39 B', 0x13) == 'DPS-550AB-39 B'
+    assert decode(3, b'R1241-F0001-01', 0x13) == 'R1241-F0001-01'
+    assert decode(3, b'Fan Tray 1\x00\x00', 0x13) == 'Fan Tray 1'
+
+    # English language codes always use the 8-bit path, even if the bytes
+    # happen to form a valid UTF-16 string.
+    assert decode(3, b'Fan Tray 1', 0) == 'Fan Tray 1'
+    assert decode(3, b'Fan Tray 1', 25) == 'Fan Tray 1'
+
+    # Genuine non-English Unicode is still decoded, with or without a BOM.
+    # Language 0x13 is Czech, and the spec stores Unicode least-significant
+    # byte first.
+    assert decode(
+        3, 'Příliš žluťoučký kůň'.encode('utf-16-le'), 0x13
+    ) == 'Příliš žluťoučký kůň'
+    assert decode(3, '风扇'.encode('utf-16-le'), 0x13) == '风扇'
+    assert decode(
+        3, 'Seastone 2 温度'.encode('utf-16'), 0x13
+    ) == 'Seastone 2 温度'
+    assert decode(
+        3, b'\xfe\xff' + 'Тест'.encode('utf-16-be'), 0x13
+    ) == 'Тест'
+
+    # Non-printable UTF-16 decodes fall back to 8-bit instead of rejecting the
+    # whole FRU and forking ipmitool.
+    assert decode(3, b'\x01\x00\x02\x00', 0x13) == '\x01\x00\x02'
+
+
 def test_fru_direct_decoding_ascii_6bit_bcd_and_short_chunks():
     kern = FakeKernelIpmi()
     kern.fru_max_chunk = 7  # BMC returns shorter chunks than requested
@@ -491,6 +527,46 @@ def test_fru_8k_fan_area_is_read_directly_without_ipmitool(direct_bmc):
     # Only the declared header/board areas are read, not all 8192 bytes.
     fru_reads = [r for r in kern.requests if r[:2] == (0x0A, 0x11)]
     assert 0 < len(fru_reads) < 32
+
+
+def test_fru_language_0x13_fan_fields_are_direct_latin1(direct_bmc):
+    kern, dev, fallback = direct_bmc
+    image = build_fru_image(
+        board_fields=[
+            _encode_type_len(3, b'Celestica'),
+            _encode_type_len(3, b'Fan Tray 1'),
+            _encode_type_len(3, b'SG-FAN-0005'),
+            _encode_type_len(3, b'R1241-F0001-01'),
+        ],
+        product_fields=[
+            _encode_type_len(3, b'Delta'),
+            _encode_type_len(3, b'DPS-550AB-39 B'),
+            _encode_type_len(3, b'PN1'),
+            _encode_type_len(3, b'01'),
+            _encode_type_len(3, b'FAN-SER-0005'),
+        ],
+        lang=0x13,
+    )
+    kern.frus[5] = image + b'\x00' * (0x2000 - len(image))
+
+    ret, text = ipmi_dev.run_command(dev, 'ipmitool fru list 5')
+    assert ret == 0
+    assert ' Board Mfg             : Celestica' in text
+    assert ' Board Product         : Fan Tray 1' in text
+    assert ' Board Serial          : SG-FAN-0005' in text
+    assert ' Board Part Number     : R1241-F0001-01' in text
+    assert ' Product Manufacturer  : Delta' in text
+    assert ' Product Name          : DPS-550AB-39 B' in text
+    assert ' Product Serial        : FAN-SER-0005' in text
+
+    # The consumer path uses the same direct record and must not fork.
+    assert helper.APIHelper().ipmi_fru_id(5, 'Board Serial') == (
+        True, ' Board Serial          : SG-FAN-0005'
+    )
+    fan = fan_module.Fan(0, 0)
+    assert fan.get_model() == 'R1241-F0001-01'
+    assert fan.get_serial() == 'SG-FAN-0005'
+    assert fallback.calls == []
 
 
 def test_fru_absent_returns_error_without_fallback(direct_bmc):
@@ -596,12 +672,13 @@ def _populate_full_seastone2_bmc(kern):
     for fru_id in range(5, 9):
         # Seastone 2 fan FRUs report an 8 KiB area even though only the first
         # few hundred bytes are used; the direct reader must not fall back.
+        # The lab FRUs declare language 0x13 but carry 8-bit ASCII fields.
         image = build_fru_image(board_fields=[
             _encode_type_len(3, b'Celestica'),
-            _encode_type_len(3, b'Fan Tray'),
+            _encode_type_len(3, b'Fan Tray 1'),
             _encode_type_len(3, 'FAN-SER-{}'.format(fru_id).encode()),
             _encode_type_len(3, b'R1241-F0001-01'),
-        ])
+        ], lang=0x13)
         kern.frus[fru_id] = image + b'\x00' * (0x2000 - len(image))
 
 
