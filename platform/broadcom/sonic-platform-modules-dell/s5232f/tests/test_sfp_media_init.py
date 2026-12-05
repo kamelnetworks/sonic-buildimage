@@ -7,6 +7,10 @@ or even read transceiver EEPROMs. Re-binding the optoe driver to the
 inserted media type belongs to the change-event path, which only xcvrd
 drives.
 
+It also covers #242: get_change_event() must not hold xcvrd for the full
+60 s timeout when nothing changes, or CONFIG_DB port events (DPB children)
+wait for that timeout before xcvrd services them.
+
 Run with: python3 -m unittest discover -s <this dir> -p 'test_sfp_media_init.py'
 """
 import importlib.util
@@ -238,6 +242,50 @@ class SfpMediaInitTest(unittest.TestCase):
             ('/sys/bus/i2c/devices/i2c-6/delete_device', '0x50\n'),
             ('/sys/bus/i2c/devices/i2c-6/new_device', 'optoe2 0x50\n'),
         ])
+
+    def use_fake_clock(self):
+        """Advance the clock from sleep, so a regression cannot really wait
+        60 s in this test."""
+        now = [1000.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        sleep = Mock(side_effect=sleep)
+        self.chassis.time.time = lambda: now[0]
+        self.chassis.time.sleep = sleep
+        return sleep
+
+    def test_long_timeout_returns_after_one_poll_without_a_change(self):
+        chassis = self.chassis.Chassis()
+        chassis.get_change_event(1)
+        sleep = self.use_fake_clock()
+
+        status, events = chassis.get_change_event(60000)
+
+        self.assertEqual((status, events['sfp']), (True, {}))
+        sleep.assert_called_once_with(self.chassis.Chassis.POLL_INTERVAL_SECS)
+
+    def test_timeout_is_in_milliseconds(self):
+        chassis = self.chassis.Chassis()
+        chassis.get_change_event(1)
+        sleep = self.use_fake_clock()
+
+        status, events = chassis.get_change_event(100)
+
+        self.assertEqual((status, events['sfp']), (True, {}))
+        sleep.assert_called_once_with(0.1)
+
+    def test_presence_change_is_returned_for_a_long_timeout(self):
+        chassis = self.chassis.Chassis()
+        chassis.get_change_event(1)
+        sleep = self.use_fake_clock()
+        self.fs.present.discard(7)
+
+        status, events = chassis.get_change_event(60000)
+
+        self.assertEqual((status, events['sfp']), (True, {7: '0'}))
+        sleep.assert_called_once_with(self.chassis.Chassis.POLL_INTERVAL_SECS)
 
 
 if __name__ == '__main__':
