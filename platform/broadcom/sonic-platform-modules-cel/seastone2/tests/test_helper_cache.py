@@ -46,6 +46,7 @@ def bmc():
     with patch.object(subprocess, 'getstatusoutput', fake), \
             patch.object(subprocess, 'Popen', fake.popen), \
             patch.object(helper.time, 'monotonic', fake.clock), \
+            patch.object(helper, '_direct_ipmi', None), \
             patch.object(helper, '_sensor_executor', lambda worker: worker()):
         yield fake
     reset_sensor_state()
@@ -120,18 +121,25 @@ def test_a_failure_is_retried_after_the_read_ttl(bmc):
 
 def test_led_writes_are_never_cached(bmc):
     fan = fan_module.Fan(1, 0)
-    bmc.responses[FAN_LED_CMD.format(fan._fan_led_offset)] = ' 01'
+    rear = fan_module.Fan(1, 1)
+    led_cmd = FAN_LED_CMD.format(fan._fan_led_offset)
+    bmc.responses[led_cmd] = ' 01'
+    # Front and rear fans of the same drawer share one LED read per cycle.
     assert fan.get_status_led() == 'amber'
-    assert fan.get_status_led() == 'amber'
+    assert rear.get_status_led() == 'amber'
     set_cmd = fan_module.IPMI_SET_STATUS_LED.format(fan._fan_led_offset, 2)
     bmc.responses[set_cmd] = ''
     assert fan.drawer_set_status_led('green') is True
     assert fan.drawer_set_status_led('green') is True
-    bmc.responses[FAN_LED_CMD.format(fan._fan_led_offset)] = ' 02'
+    # Writing the drawer LED invalidates its cached read immediately.
+    bmc.responses[led_cmd] = ' 02'
     assert fan.get_status_led() == 'green'
-    assert bmc.calls == [FAN_LED_CMD.format(fan._fan_led_offset),
-                         FAN_LED_CMD.format(fan._fan_led_offset), set_cmd, set_cmd,
-                         FAN_LED_CMD.format(fan._fan_led_offset)]
+    assert bmc.calls == [led_cmd, set_cmd, set_cmd, led_cmd]
+    # External fan LED changes become visible after CACHE_TTL_READ.
+    bmc.clock.advance(helper.CACHE_TTL_READ)
+    bmc.responses[led_cmd] = ' 00'
+    assert fan.get_status_led() == 'off'
+    assert bmc.calls == [led_cmd, set_cmd, set_cmd, led_cmd, led_cmd]
 
 
 def test_system_led_is_fresh_and_threshold_writes_drop_the_cache(bmc):
@@ -355,6 +363,51 @@ def test_fru_fields_share_one_record_without_extending_freshness(bmc):
     assert fan.get_serial() == 'SERIAL-B'
     assert fan.get_model() == 'MODEL-B'
     assert bmc.calls == [record, record]
+
+
+def test_fallback_fru_refresh_spreads_fan_frus_across_cycles(bmc):
+    """Without /dev/ipmi0, the 300 s expiry of four fan FRUs must not fork four
+    ipmitool processes inside one thermalctld cycle (#214 1 s peak)."""
+    frus = ['ipmitool fru list {}'.format(fru_id) for fru_id in range(5, 9)]
+    for fru in frus:
+        bmc.responses[fru] = ' Board Serial : ' + fru.rsplit(' ', 1)[1]
+
+    # Cold start: every record is read once.
+    for fru in frus:
+        assert api().run_command(fru) == (True, bmc.responses[fru])
+    assert [c for c in bmc.calls if c.startswith('ipmitool fru ')] == frus
+
+    # After the static TTL, each 60 s thermalctld cycle refreshes exactly one
+    # fan FRU. The other expired records are served stale for one more cycle.
+    refreshed = []
+    for cycle in range(4):
+        bmc.clock.advance(helper.CACHE_TTL_STATIC if cycle == 0 else 60)
+        bmc.calls.clear()
+        for fru in frus:
+            assert api().run_command(fru) == (True, bmc.responses[fru])
+        calls = [c for c in bmc.calls if c.startswith('ipmitool fru ')]
+        assert len(calls) == 1
+        refreshed.append(calls[0])
+    assert refreshed == frus
+
+
+def test_presence_change_bypasses_fru_refresh_spread(bmc):
+    presence = PRESENCE_CMD.format(1)
+    first = 'ipmitool fru list 5'
+    second = 'ipmitool fru list 6'
+    bmc.responses.update({presence: ' 00', first: ' Board Serial : A',
+                          second: ' Board Serial : B'})
+    assert api().run_command(presence) == (True, ' 00')
+    assert api().run_command(first) == (True, ' Board Serial : A')
+    assert api().run_command(second) == (True, ' Board Serial : B')
+
+    # Fan 6's presence changes, deleting its record; the spread gate is fresh
+    # from fan 5's read but a swap must still be read immediately.
+    bmc.clock.advance(helper.CACHE_TTL_READ)
+    bmc.responses[presence] = ' 01'
+    bmc.responses[second] = ' Board Serial : B-NEW'
+    assert api().run_command(presence) == (True, ' 01')
+    assert api().run_command(second) == (True, ' Board Serial : B-NEW')
 
 
 def test_missing_fru_field_does_not_hide_other_fields(bmc):
@@ -1196,3 +1249,76 @@ def test_steady_state_exec_failure_backs_off_without_blocking_sdr(bmc):
         assert SDR_CMD not in bmc.calls
         assert raw_sensor_calls(bmc) == [PSU_RAW.format('0x0d'),
                                          PSU_RAW.format('0x0f')]
+
+
+def test_fan_direction_cpld_cached_until_presence_change(bmc):
+    """Fan drawer direction CPLD registers (0x41/45/4d/51) stay cached across
+    thermalctld cycles and invalidate only for the drawer whose presence changed."""
+    fan0 = fan_module.Fan(0, 0)
+    fan1 = fan_module.Fan(1, 0)
+    pres0 = PRESENCE_CMD.format(fan0._fan_status_offset)
+    pres1 = PRESENCE_CMD.format(fan1._fan_status_offset)
+    dir0 = CPLD_CMD.format(fan0._fan_dir_offset)
+    dir1 = CPLD_CMD.format(fan1._fan_dir_offset)
+    bmc.responses.update({pres0: ' 00', pres1: ' 00', dir0: ' 08', dir1: ' 08'})
+
+    assert fan0.get_presence() is True and fan0.get_direction() == 'intake'
+    assert fan1.get_presence() is True and fan1.get_direction() == 'intake'
+
+    # Unchanged presence across a 60 s thermalctld cycle reuses both directions
+    # without re-reading them (even inside a 0x3a exec batch).
+    bmc.clock.advance(60)
+    bmc.responses[dir0] = ' 00'
+    bmc.responses[dir1] = ' 00'
+    assert fan0.get_presence() is True and fan0.get_direction() == 'intake'
+    assert fan1.get_presence() is True and fan1.get_direction() == 'intake'
+
+    # Swapping drawer 0 invalidates only drawer 0's direction register;
+    # drawer 1's cached direction is untouched even if the mock response changes.
+    bmc.clock.advance(helper.CACHE_TTL_READ)
+    bmc.responses[pres0] = ' 01'
+    assert fan0.get_presence() is False
+    bmc.clock.advance(helper.CACHE_TTL_READ)
+    bmc.responses[pres0] = ' 00'
+    bmc.responses[dir0] = ' 00'
+    bmc.responses[dir1] = ' 00'
+    assert fan0.get_presence() is True and fan0.get_direction() == 'exhaust'
+    assert fan1.get_presence() is True and fan1.get_direction() == 'intake'
+
+
+def test_fallback_raw3a_batch_collapses_thermalctld_0x3a_forks(bmc):
+    """When /dev/ipmi0 is unavailable, thermalctld's 0x3a presence, PWM,
+    direction, and fan LED reads batch into one `ipmitool exec` per cycle."""
+    for offset in range(6):
+        bmc.responses[PRESENCE_CMD.format(offset)] = ' 00'
+    for reg in (64, 68, 76, 80):
+        bmc.responses[CPLD_CMD.format(reg)] = ' 80'
+    for reg in (65, 69, 77, 81):
+        bmc.responses[CPLD_CMD.format(reg)] = ' 08'
+    for led in range(4, 8):
+        bmc.responses[FAN_LED_CMD.format(led)] = ' 02'
+
+    fans = [fan_module.Fan(tray, idx) for tray in range(4) for idx in range(2)]
+    psu_fans = [fan_module.Fan(0, 0, is_psu_fan=True, psu_index=i) for i in range(2)]
+
+    def run_0x3a_cycle():
+        for f in fans:
+            assert f.get_presence() is True
+            assert f.get_target_speed() == 50
+            assert f.get_direction() == 'intake'
+            assert f.get_status_led() == 'green'
+        for pf in psu_fans:
+            assert pf.get_presence() is True
+
+    # Cycle 1 proves the 0x3a exec batch after the initial burst.
+    run_0x3a_cycle()
+
+    # Cycle 2 (steady state, 60 s later): 1 exec batch, 0 individual 0x3a forks.
+    bmc.clock.advance(60)
+    bmc.calls.clear()
+    run_0x3a_cycle()
+
+    exec_calls = [c for c in bmc.calls if ' ipmitool exec ' in c]
+    single_3a = [c for c in bmc.calls if c.startswith('ipmitool raw 0x3a ')]
+    assert len(exec_calls) == 1
+    assert single_3a == []
