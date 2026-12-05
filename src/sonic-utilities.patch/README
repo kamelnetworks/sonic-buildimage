@@ -72,3 +72,21 @@ with mock DBs. The 0005 tests/config_dpb_inherit_test.py fixture also stubs
 this added-port wait, like it stubs the deletion wait, so its 14 mtu/fec cases
 never touch ASIC_DB or wait for the timeout. Keep it after the other patches
 when resolving series conflicts.
+
+0009 adds a db_migrator step that populates BREAKOUT_CFG for ports that exist
+in PORT but have no row (#165, #103). A config saved by an image that had no
+BREAKOUT_CFG rows has none, and 'config interface breakout' aborts until they
+are seeded by hand. The HWSKU's default_brkout_mode is not a safe source: the
+saved layout can differ from the current hwsku.json after provisioning or a
+previous breakout, and regenerating would re-lay the switch. The step derives
+each missing parent's mode from the PORT rows already there: every mode
+platform.json offers is expanded with portconfig.BreakoutCfg and its child
+names, lanes and speeds are compared with PORT. Exactly one match writes the
+row; none or several leave the parent alone and log a warning naming it. It
+never changes an existing row, skips ports platform.json does not describe,
+does nothing without platform.json, and runs in common_migration_ops, so it
+adds no fork-only database version; upstream sonic-net/sonic-utilities master
+has no equivalent step. tests/test_sonic_utilities_patch.py exercises exact,
+missing and ambiguous matches with mock DBs, and guards that it stays wired
+into common_migration_ops. Keep it after the other patches when resolving
+series conflicts.
