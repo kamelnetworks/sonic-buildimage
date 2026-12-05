@@ -72,3 +72,19 @@ with mock DBs. The 0005 tests/config_dpb_inherit_test.py fixture also stubs
 this added-port wait, like it stubs the deletion wait, so its 14 mtu/fec cases
 never touch ASIC_DB or wait for the timeout. Keep it after the other patches
 when resolving series conflicts.
+
+0009 reduces the teamd-down part of a warm reboot (#246), on top of the
+0007 hooks. In scripts/fast-reboot it stops the non-LACP containers (gnmi,
+mgmt-framework, telemetry, restapi, snmp, eventd, sysmgr, bmp, otel,
+macsec, dhcp_relay, dhcp_server, iccpd, redfish, bgp) before teamd and runs
+the old post-loop tail (reboot cause, reboot marker, sync, FW-AU,
+watchdogutil arm, platform plugin, log backup) before the teamd stop,
+dropping the extra sleep. The database stays running until after syncd,
+because syncd's warm stop still needs redis and stopping database would
+cascade through Requires= to syncd, config-setup and teamd. The list above
+contains only units that teamd and syncd do not Require, directly or via
+config-setup, and a test checks the systemd Requires=/After= graph. syncd
+deliberately stays after teamd so the final LACP frame still has the CPU
+path, and watchdogutil arm still runs before kexec. Removing
+`sonic-cfggen -d` from docker-teamd-init.sh and moving lag_keepalive to
+the upstream placement are follow-ups, not part of this patch.

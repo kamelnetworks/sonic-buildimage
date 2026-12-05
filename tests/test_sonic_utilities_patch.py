@@ -27,12 +27,19 @@ checks the behaviour the patches add:
     were written. ConfigMgmtDPB's verification methods and the patched
     'config interface breakout' command are run here against mock DBs.
 
+  - 0009: warm-reboot stops non-LACP services that teamd and syncd do not
+    Require before teamd, and runs the old post-loop tail before the teamd
+    stop (#246). The database stays up until syncd has stopped. A systemd
+    Requires=/After= graph check keeps the pre-teamd list from reintroducing
+    the stop cascade.
+
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
 import ast
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -142,6 +149,22 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         namespace = {}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), path, 'exec'), namespace)
         return namespace[name]
+
+    def extract_shell_function(self, text, name):
+        """Return one top-level bash function, including its body."""
+        match = re.search(rf'(?m)^(?:function )?{re.escape(name)}\(\)', text)
+        self.assertIsNotNone(match, f'{name} not found in shell script')
+        start = match.start()
+        opening = text.index('{', match.end())
+        depth = 0
+        for pos in range(opening, len(text)):
+            if text[pos] == '{':
+                depth += 1
+            elif text[pos] == '}':
+                depth -= 1
+                if depth == 0:
+                    return text[start:pos + 1]
+        self.fail(f'unterminated bash function {name}')
 
     def test_breakout_inherits_before_deleting(self):
         main = self.patched('config/config_mgmt.py')
@@ -564,6 +587,131 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    @staticmethod
+    def systemd_service_graph():
+        """Parse the Requires=/After= edges from the build service templates.
+
+        Template conditionals are stripped so literals such as
+        ``database{% if ... %}@%i{% endif %}.service`` become
+        ``database.service``. Both the global and per-namespace templates are
+        read and merged.
+        """
+        graph = {}
+        templates = ROOT / 'files/build_templates'
+        for path in templates.rglob('*.service.j2'):
+            unit = path.name[:-len('.service.j2')] + '.service'
+            edges = graph.setdefault(unit, {'Requires': set(), 'After': set()})
+            for line in path.read_text().splitlines():
+                line = line.strip()
+                for directive in ('Requires', 'After'):
+                    if not line.startswith(f'{directive}='):
+                        continue
+                    value = re.sub(r'{%.*?%}', '', line[len(directive) + 1:])
+                    value = value.replace('@%i', '').replace('%i', '')
+                    for token in value.split():
+                        token = token.strip('\\')
+                        if token.endswith('.service'):
+                            edges[directive].add(token)
+        return graph
+
+    @staticmethod
+    def systemd_closure(graph, starts, directive):
+        """Return the transitive closure of one directive edge type."""
+        pending = list(starts)
+        seen = set()
+        while pending:
+            unit = pending.pop()
+            if unit in seen:
+                continue
+            seen.add(unit)
+            pending.extend(graph.get(unit, {}).get(directive, ()))
+        return seen
+
+    def test_warm_reboot_stops_non_lacp_and_tail_before_teamd(self):
+        patch_name = '0009-warm-reboot-minimize-teamd-down-gap.patch'
+        self.assertIn(patch_name, self.touched)
+        self.assertEqual(self.touched[patch_name], ['scripts/fast-reboot'])
+
+        fast = self.patched('scripts/fast-reboot')
+        run(['bash', '-n', str(self.tmp / 'scripts/fast-reboot')], self.tmp)
+
+        pre_line = next(line for line in fast.splitlines()
+                        if line.startswith('PRE_TEAMD_SERVICES='))
+        pre_services = shlex.split(pre_line.split('=', 1)[1].strip('"'))
+        for service in ('gnmi', 'mgmt-framework', 'telemetry', 'restapi', 'snmp',
+                        'eventd', 'sysmgr', 'bmp', 'otel', 'macsec', 'dhcp_relay',
+                        'dhcp_server', 'iccpd', 'redfish', 'bgp'):
+            self.assertIn(service, pre_services)
+
+        stop_pre = self.extract_shell_function(fast, 'stop_services_before_teamd')
+        self.assertIn('for service in ${PRE_TEAMD_SERVICES}', stop_pre)
+        for forbidden in ('stop_service database', 'stop_service teamd',
+                          'stop_service syncd', 'stop_service swss'):
+            self.assertNotIn(forbidden, stop_pre)
+        self.assertNotIn('stop_service database', fast,
+                         'database must stay up for syncd warm shutdown')
+
+        loop_start = fast.index('for service in ${SERVICES_TO_STOP}; do')
+        loop_end = fast.index('\ndone\n', loop_start)
+        loop = fast[loop_start:loop_end]
+        self.assertNotIn('execute_in_namespaces all backup_database', loop,
+                         'backup_database stays after syncd')
+        positions = [
+            loop.index('stop_services_before_teamd'),
+            loop.index('run_pre_teamd_shutdown_tail'),
+            loop.index('stop_service $service'),
+        ]
+        self.assertEqual(positions, sorted(positions),
+                         'non-LACP stops and tail must run before the teamd stop')
+
+        backup = fast.index('execute_in_namespaces all backup_database')
+        self.assertGreater(backup, loop_end, 'backup_database must stay after syncd')
+        self.assertLess(backup, fast.index('systemctl stop docker.service'))
+
+        tail = self.extract_shell_function(fast, 'run_pre_teamd_shutdown_tail')
+        tail_markers = [
+            'echo "User issued',
+            'record_reboot_marker',
+            '\n    sync\n',
+            'PLATFORM_FWUTIL_AU_REBOOT_HANDLE',
+            '${WATCHDOG_UTIL} arm',
+            '${DEVPATH}/${PLATFORM}/${PLATFORM_PLUGIN}',
+            'logs_before_reboot',
+        ]
+        tail_positions = [tail.index(marker) for marker in tail_markers]
+        self.assertEqual(tail_positions, sorted(tail_positions))
+        self.assertNotIn('sleep 1', tail)
+        self.assertLess(fast.index('run_pre_teamd_shutdown_tail'),
+                        fast.index('exec ${REBOOT_METHOD}'))
+        self.assertLess(fast.index('${WATCHDOG_UTIL} arm'),
+                        fast.index('exec ${REBOOT_METHOD}'))
+
+    def test_pre_teamd_services_do_not_break_systemd_dependencies(self):
+        fast = self.patched('scripts/fast-reboot')
+        pre_line = next(line for line in fast.splitlines()
+                        if line.startswith('PRE_TEAMD_SERVICES='))
+        pre_services = set(shlex.split(pre_line.split('=', 1)[1].strip('"')))
+        pre_units = {f'{service}.service' for service in pre_services}
+
+        graph = self.systemd_service_graph()
+        for unit in pre_units:
+            self.assertIn(unit, graph, f'{unit} has no service template')
+
+        requires = self.systemd_closure(graph, ('teamd.service', 'syncd.service'),
+                                        'Requires')
+        after = self.systemd_closure(graph, ('teamd.service', 'syncd.service'),
+                                     'After')
+        # The cascade that blocker 1 described must be visible to this test.
+        for unit in ('database.service', 'config-setup.service',
+                     'config-topology.service'):
+            self.assertIn(unit, requires)
+        self.assertFalse(pre_units & requires,
+                         f'stopping these before teamd would cascade: '
+                         f'{sorted(pre_units & requires)}')
+        self.assertFalse(pre_units & after,
+                         f'these units are ordered before teamd/syncd: '
+                         f'{sorted(pre_units & after)}')
 
 
 if __name__ == '__main__':

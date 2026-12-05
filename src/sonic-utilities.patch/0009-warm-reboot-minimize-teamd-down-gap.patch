@@ -1,0 +1,169 @@
+From 280807fa71773074f84da343c0d28f8095f5c5fb Mon Sep 17 00:00:00 2001
+From: DeepSeek <deepseek@sonic-supervisor.invalid>
+Date: Sat, 5 Dec 2026 08:54:08 +0000
+Subject: [PATCH] warm-reboot: stop non-LACP services and tail before teamd
+ (#246)
+
+---
+ scripts/fast-reboot | 119 ++++++++++++++++++++++++++++----------------
+ 1 file changed, 76 insertions(+), 43 deletions(-)
+
+diff --git a/scripts/fast-reboot b/scripts/fast-reboot
+index f0d4c99..6dd5185 100755
+--- a/scripts/fast-reboot
++++ b/scripts/fast-reboot
+@@ -21,6 +21,11 @@ ASSISTANT_IP_LIST=""
+ ASSISTANT_SCRIPT="/usr/local/bin/neighbor_advertiser"
+ LAG_KEEPALIVE_SCRIPT="/usr/local/bin/lag_keepalive.py"
+ WATCHDOG_UTIL="/usr/local/bin/watchdogutil"
++# Docker services without LACP state that should stop before teamd instead of
++# being torn down with docker.service inside the LACP window. Services that
++# declare warm-shutdown ordering (bgp, lldp, pmon, radv, sflow, ...) are also
++# in the shutdown order file; stopping them again here is a no-op.
++PRE_TEAMD_SERVICES="gnmi mgmt-framework telemetry restapi snmp eventd sysmgr bmp otel macsec dhcp_relay dhcp_server iccpd redfish bgp"
+ SKIP_ASIC_LIST=""
+ DEVPATH="/usr/share/sonic/device"
+ PLATFORM=$(sonic-cfggen -H -v DEVICE_METADATA.localhost.platform)
+@@ -248,6 +253,67 @@ function stop_service()
+     fi
+ }
+ 
++# Stop non-LACP services that teamd and syncd do not Require, directly or via
++# config-setup. They need no LACP state, so taking them out here keeps their
++# stop time out of the docker.service teardown after teamd. The database stays
++# running until after syncd, whose warm shutdown still needs redis.
++function stop_services_before_teamd()
++{
++    local service
++    for service in ${PRE_TEAMD_SERVICES}; do
++        stop_service "$service"
++    done
++}
++
++# The tail of the old post-loop sequence does not need the LACP state. Run it
++# before teamd stops so those seconds are not charged to the teamd-down gap.
++# watchdogutil arm still runs before kexec.
++function run_pre_teamd_shutdown_tail()
++{
++    # Update the reboot cause file to reflect that user issued this script
++    # Upon next boot, the contents of this file will be used to determine the
++    # cause of the previous reboot
++    echo "User issued '${REBOOT_SCRIPT_NAME}' command [User: ${REBOOT_USER}, Time: ${REBOOT_TIME}]" > ${REBOOT_CAUSE_FILE}
++
++    # Record the reboot type so postupgrade_actions can detect a hardware fault that
++    # occurred during this warm/fast/express reboot.
++    record_reboot_marker
++
++    # Wait until all buffers synced with disk
++    sync
++
++    if [[ -x ${DEVPATH}/${PLATFORM}/${PLATFORM_FWUTIL_AU_REBOOT_HANDLE} ]]; then
++        debug "Handling task file for boot type ${REBOOT_TYPE}"
++        ${DEVPATH}/${PLATFORM}/${PLATFORM_FWUTIL_AU_REBOOT_HANDLE} ${REBOOT_TYPE} || PLATFORM_FW_AU_RC=$?
++        if [[ $PLATFORM_FW_AU_RC -ne 0 ]]; then
++            debug "ERROR: Failed to handle the platform firmware auto-update for ${REBOOT_TYPE} Exit code: $PLATFORM_FW_AU_RC"
++            exit "${EXIT_PLATFORM_FW_AU_FAILURE}"
++        fi
++    fi
++
++    # Enable Watchdog Timer
++    if [ -x ${WATCHDOG_UTIL} ]; then
++        debug "Enabling Watchdog before ${REBOOT_TYPE}"
++        ${WATCHDOG_UTIL} arm
++    fi
++
++    # Run platform specific reboot plugin
++    if [ -x ${DEVPATH}/${PLATFORM}/${PLATFORM_PLUGIN} ]; then
++        debug "Running ${PLATFORM} specific plugin..."
++        ${DEVPATH}/${PLATFORM}/${PLATFORM_PLUGIN}
++    fi
++
++    LOGS_ON_TMPFS=0
++    df --output=fstype /var/log* | grep -c 'tmpfs' || LOGS_ON_TMPFS=$?
++    if [[ LOGS_ON_TMPFS -eq 0 ]]; then
++        debug "Backup shutdown logs to /host/logs_before_reboot"
++        mkdir -p /host/logs_before_reboot || /bin/true
++        # maxdepth 2: find files within 2 nested directories (eg. /var/log/ and /var/log/swss/)
++        # mmin 30: find files written in past 30 minutes
++        find /var/log -maxdepth 2 -mmin -30 -type f | xargs -I {} cp {} /host/logs_before_reboot/ || /bin/true
++    fi
++}
++
+ # Start the lag_keepalive script to send LACPDUs to keep the LAGs refreshed
+ function start_lag_keepalive()
+ {
+@@ -1344,6 +1410,15 @@ else
+ fi
+ 
+ for service in ${SERVICES_TO_STOP}; do
++    if [[ "${service}" = "teamd" ]]; then
++        # teamd is deliberately stopped last among the LACP-relevant services:
++        # stop the non-LACP services and run the pre-kexec tail before sending
++        # the final LACPDU. syncd stays after teamd so that final frame still
++        # has the CPU path, and the database stays up until syncd has stopped.
++        stop_services_before_teamd
++        run_pre_teamd_shutdown_tail
++    fi
++
+     stop_service $service
+ 
+     if [[ "${service}" = "swss" ]]; then
+@@ -1379,54 +1454,12 @@ then
+   systemctl stop clx-modules.service || debug "Ignore stopping clounix service error $?"
+ fi
+ 
+-# Update the reboot cause file to reflect that user issued this script
+-# Upon next boot, the contents of this file will be used to determine the
+-# cause of the previous reboot
+-echo "User issued '${REBOOT_SCRIPT_NAME}' command [User: ${REBOOT_USER}, Time: ${REBOOT_TIME}]" > ${REBOOT_CAUSE_FILE}
+-
+-# Record the reboot type so postupgrade_actions can detect a hardware fault that
+-# occurred during this warm/fast/express reboot.
+-record_reboot_marker
+-
+-# Wait until all buffers synced with disk
++# teamd and syncd have written their warm-boot state; flush it before kexec.
+ sync
+-sleep 1
+-sync
+-
+-if [[ -x ${DEVPATH}/${PLATFORM}/${PLATFORM_FWUTIL_AU_REBOOT_HANDLE} ]]; then
+-    debug "Handling task file for boot type ${REBOOT_TYPE}"
+-    ${DEVPATH}/${PLATFORM}/${PLATFORM_FWUTIL_AU_REBOOT_HANDLE} ${REBOOT_TYPE} || PLATFORM_FW_AU_RC=$?
+-    if [[ $PLATFORM_FW_AU_RC -ne 0 ]]; then
+-        debug "ERROR: Failed to handle the platform firmware auto-update for ${REBOOT_TYPE} Exit code: $PLATFORM_FW_AU_RC"
+-        exit "${EXIT_PLATFORM_FW_AU_FAILURE}"
+-    fi
+-fi
+-
+-# Enable Watchdog Timer
+-if [ -x ${WATCHDOG_UTIL} ]; then
+-    debug "Enabling Watchdog before ${REBOOT_TYPE}"
+-    ${WATCHDOG_UTIL} arm
+-fi
+-
+-# Run platform specific reboot plugin
+-if [ -x ${DEVPATH}/${PLATFORM}/${PLATFORM_PLUGIN} ]; then
+-    debug "Running ${PLATFORM} specific plugin..."
+-    ${DEVPATH}/${PLATFORM}/${PLATFORM_PLUGIN}
+-fi
+ 
+ # Reboot: explicitly call Linux native reboot under sbin
+ debug "Rebooting with ${REBOOT_METHOD} to ${NEXT_SONIC_IMAGE} ..."
+ 
+-LOGS_ON_TMPFS=0
+-df --output=fstype /var/log* | grep -c 'tmpfs' || LOGS_ON_TMPFS=$?
+-if [[ LOGS_ON_TMPFS -eq 0 ]]; then
+-    debug "Backup shutdown logs to /host/logs_before_reboot"
+-    mkdir -p /host/logs_before_reboot || /bin/true
+-    # maxdepth 2: find files within 2 nested directories (eg. /var/log/ and /var/log/swss/)
+-    # mmin 30: find files written in past 30 minutes
+-    find /var/log -maxdepth 2 -mmin -30 -type f | xargs -I {} cp {} /host/logs_before_reboot/ || /bin/true
+-fi
+-
+ exec ${REBOOT_METHOD}
+ 
+ # Should never reach here
+-- 
+2.47.3
+
