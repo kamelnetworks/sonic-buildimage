@@ -10,6 +10,8 @@
 import time
 
 try:
+    from sonic_platform_base.sonic_xcvr.api.public.sff8436 import Sff8436Api
+    from sonic_platform_base.sonic_xcvr.api.public.sff8636 import Sff8636Api
     from sonic_platform_base.sonic_xcvr.sfp_optoe_base import SfpOptoeBase
     from sonic_platform_base.sonic_sfp.sfputilhelper import SfpUtilHelper
     from .helper import APIHelper
@@ -128,6 +130,8 @@ class Sfp(SfpOptoeBase):
         Returns:
             A boolean, True if lpmode is set successfully, False if not
         """
+        if self.sfp_type != QSFP_TYPE:
+            return False
 
         try:
             reg_file = open(
@@ -150,9 +154,20 @@ class Sfp(SfpOptoeBase):
         Returns:
             A Boolean, True if lpmode is enabled, False if disabled
         """
+        if self.sfp_type != QSFP_TYPE:
+            return False
+
+        # SFF-8636/SFF-8436 power override makes the EEPROM setting take precedence over LPMode.
+        api = self.get_xcvr_api()
+        if isinstance(api, (Sff8636Api, Sff8436Api)) and api.get_power_override():
+            power_set = api.get_power_set()
+            if power_set is not None:
+                return bool(power_set)
 
         reg_status = self._api_helper.read_one_line_file(
             "/".join([PORT_INFO_PATH, self.port_name, "qsfp_lpmode"]))
+        if reg_status is None:
+            return False
 
         return (int(reg_status) == 1)
 
