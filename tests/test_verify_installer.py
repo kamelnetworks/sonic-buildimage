@@ -247,10 +247,6 @@ class VerifyInstallerTest(unittest.TestCase):
         self.assertFails('exit_marker line found')
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class CompressionFooterTest(unittest.TestCase):
     def test_corrupt_footers(self):
         raw = io.BytesIO()
@@ -287,3 +283,7 @@ class CompressionFooterTest(unittest.TestCase):
         self.assertIn('zstd decompression failed', error)
         self.assertIsNone(skip)
         proc.wait.assert_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
