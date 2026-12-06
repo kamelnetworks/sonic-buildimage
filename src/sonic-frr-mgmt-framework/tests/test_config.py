@@ -634,9 +634,11 @@ def test_route_map_template_ext_community_soo():
 
 def test_route_map_template_set_tag():
     """#181: ROUTE_MAP.set_tag must render 'set tag'."""
-    result = _render_route_map(ROUTE_MAP={('RM_IN', '10'): {'route_operation': 'permit',
-                                                            'set_tag': '42'}})
-    assert ' set tag 42\n' in result
+    for value, expected in (('42', '42'), ('0', 'untagged'), (0, 'untagged')):
+        result = _render_route_map(ROUTE_MAP={('RM_IN', '10'): {
+            'route_operation': 'permit', 'set_tag': value,
+        }})
+        assert ' set tag {}\n'.format(expected) in result
 
 
 @patch.dict('sys.modules', **mockmapping)
@@ -649,11 +651,12 @@ def test_route_map_set_tag_runtime(run_cmd):
     daemon = BGPConfigDaemon()
     daemon.route_map = {'RM_IN': {'10': 'permit'}}
 
-    for op, prefix in ((CachedDataWithOp.OP_ADD, ''), (CachedDataWithOp.OP_DELETE, 'no ')):
-        run_cmd.reset_mock()
-        daemon.bgp_message.put(('RM_IN|10', False, 'ROUTE_MAP',
-                                {'set_tag': CachedDataWithOp('42', op)}))
-        daemon._BGPConfigDaemon__update_bgp([])
-        assert [c[0][1] for c in run_cmd.call_args_list] == [
-            ['vtysh', '-c', 'configure terminal', '-c', 'route-map RM_IN permit 10',
-             '-c', '{}set tag 42'.format(prefix)]]
+    for value, expected in (('42', '42'), ('0', 'untagged'), (0, 'untagged')):
+        for op, prefix in ((CachedDataWithOp.OP_ADD, ''), (CachedDataWithOp.OP_DELETE, 'no ')):
+            run_cmd.reset_mock()
+            daemon.bgp_message.put(('RM_IN|10', False, 'ROUTE_MAP',
+                                    {'set_tag': CachedDataWithOp(value, op)}))
+            daemon._BGPConfigDaemon__update_bgp([])
+            assert [c.args[1] for c in run_cmd.call_args_list] == [
+                ['vtysh', '-c', 'configure terminal', '-c', 'route-map RM_IN permit 10',
+                 '-c', '{}set tag {}'.format(prefix, expected)]]

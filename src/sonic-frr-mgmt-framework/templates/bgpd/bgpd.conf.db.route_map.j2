@@ -149,7 +149,7 @@ route-map {{rm_key[0]}} {{rm_val['route_operation']}} {{rm_key[1]}}
  set origin {{rm_val['set_origin']|lower}}
 {% endif %}
 {% if 'set_tag' in rm_val %}
- set tag {{rm_val['set_tag']}}
+ set tag {{'untagged' if rm_val['set_tag'] in [0, '0'] else rm_val['set_tag']}}
 {% endif %}
 {% endif %}
 {% endfor %}
