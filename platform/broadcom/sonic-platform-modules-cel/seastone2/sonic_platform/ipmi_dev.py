@@ -435,77 +435,22 @@ def _decode_bcd_plus(raw):
     return ''.join(chars)
 
 
-def _decode_utf16_fru(raw):
-    """Decode a plausible 2-byte Unicode FRU field, or return None.
-
-    IPMI FRU v1.0 defines type 11b fields as 16-bit Unicode for non-English
-    language codes, but vendors also put 8-bit Latin-1 text behind a
-    non-English code (Seastone 2 fan FRUs 5-8 use language 0x13). Only accept
-    a Unicode decode when the bytes are even-length, decode cleanly and yield
-    printable characters; otherwise let the caller use ipmitool's 8-bit path.
-    """
-    if len(raw) < 2 or len(raw) % 2:
-        return None
-
-    # Printable single-byte text (including NUL padding) is the vendor-wrapped
-    # 8-bit form ipmitool prints. This also catches even-length values such as
-    # "Fan Tray 1", which would otherwise decode to printable CJK as UTF-16.
-    text8 = raw.rstrip(b'\x00')
-    if text8 and all(0x20 <= byte <= 0x7E for byte in text8):
-        return None
-
-    data = raw
-    while len(data) >= 2 and data[-2:] == b'\x00\x00':
-        data = data[:-2]
-    if not data:
-        return ''
-
-    if data.startswith(b'\xff\xfe'):
-        encoding = 'utf-16-le'
-        data = data[2:]
-    elif data.startswith(b'\xfe\xff'):
-        encoding = 'utf-16-be'
-        data = data[2:]
-    else:
-        # No BOM: prefer the little-endian convention, but use NUL placement
-        # to recognise big-endian text whose ASCII bytes sit at odd offsets.
-        even_nuls = data[0::2].count(0)
-        odd_nuls = data[1::2].count(0)
-        encoding = 'utf-16-be' if even_nuls > odd_nuls else 'utf-16-le'
-
-    try:
-        text = data.decode(encoding)
-    except UnicodeDecodeError:
-        return None
-    if not text:
-        return ''
-    # Trailing NUL code units were stripped above; any remaining control or
-    # unassigned character means this is not genuine printable Unicode.
-    if not all(char.isprintable() for char in text):
-        return None
-    return text
-
-
 def _decode_fru_field(type_code, raw, lang):
     if not raw:
         return ''
     if type_code == 3:
         # ipmitool's lib/ipmi_fru.c:get_fru_area_str() has no Unicode branch:
-        # its 11b case memcpy()s the field bytes and prints them as 8-bit
-        # characters regardless of the area language code. Mirror that for
-        # English (0/25) and for bytes that are not genuine 2-byte Unicode;
-        # only use UTF-16 for a valid, printable non-English field.
-        if lang not in (0, 25):
-            value = _decode_utf16_fru(raw)
-            if value is not None:
-                return value
-        return raw.decode('latin-1').rstrip('\x00')
+        # its 11b case copies the field bytes as 8-bit characters regardless
+        # of the area language code, then prints them as a C string. Mirror
+        # that by decoding Latin-1 and cutting at the first NUL.
+        return raw.split(b'\x00', 1)[0].decode('latin-1')
     if type_code == 2:
         return _decode_6bit_ascii(raw).rstrip('\x00')
     if type_code == 1:
         return _decode_bcd_plus(raw)
-    # Type 0 (binary/unspecified) with non-empty data: fall back to ipmitool.
-    return None
+    # Type 0 (binary/unspecified): ipmitool's buf2str() renders the bytes as
+    # lowercase hex with no separators.
+    return raw.hex()
 
 
 def _parse_fru_area(area, start_offset, field_names):

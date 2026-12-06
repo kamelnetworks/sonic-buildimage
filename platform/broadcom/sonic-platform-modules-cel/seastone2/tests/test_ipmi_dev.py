@@ -445,40 +445,51 @@ def test_parse_and_format_raw_commands():
     )
 
 
-def test_fru_type11b_language_13_latin1_and_unicode():
+def test_fru_type11b_is_always_latin1_like_ipmitool():
     decode = ipmi_dev._decode_fru_field
     # Real Seastone 2 fan FRUs: the board area language is 0x13 but its
     # type 11b fields are 8-bit ASCII/Latin-1, as ipmitool's get_fru_area_str()
     # treats every 11b field. Include an even-length value ("Fan Tray 1") that
-    # also decodes to printable UTF-16, to prove it stays 8-bit.
+    # would also decode as valid UTF-16, to prove it stays 8-bit.
     assert decode(3, b'Celestica', 0x13) == 'Celestica'
     assert decode(3, b'Fan Tray 1', 0x13) == 'Fan Tray 1'
     assert decode(3, b'DPS-550AB-39 B', 0x13) == 'DPS-550AB-39 B'
     assert decode(3, b'R1241-F0001-01', 0x13) == 'R1241-F0001-01'
-    assert decode(3, b'Fan Tray 1\x00\x00', 0x13) == 'Fan Tray 1'
 
-    # English language codes always use the 8-bit path, even if the bytes
-    # happen to form a valid UTF-16 string.
+    # Latin-1 text is preserved byte-for-byte, including accents and symbols.
+    assert decode(3, b'Gr\xfcn', 0x13) == 'Grün'
+    assert decode(3, b'SN\xb0123', 0x13) == 'SN°123'
+
+    # ipmitool prints 11b fields as C strings: the first NUL terminates the
+    # value, rather than NULs being stripped only from the end.
+    assert decode(3, b'Fan Tray 1\x00\x00', 0x13) == 'Fan Tray 1'
+    assert decode(3, b'AB\x00CD', 0x13) == 'AB'
+
+    # English language codes use the same 8-bit path.
     assert decode(3, b'Fan Tray 1', 0) == 'Fan Tray 1'
     assert decode(3, b'Fan Tray 1', 25) == 'Fan Tray 1'
 
-    # Genuine non-English Unicode is still decoded, with or without a BOM.
-    # Language 0x13 is Czech, and the spec stores Unicode least-significant
-    # byte first.
-    assert decode(
-        3, 'Příliš žluťoučký kůň'.encode('utf-16-le'), 0x13
-    ) == 'Příliš žluťoučký kůň'
-    assert decode(3, '风扇'.encode('utf-16-le'), 0x13) == '风扇'
-    assert decode(
-        3, 'Seastone 2 温度'.encode('utf-16'), 0x13
-    ) == 'Seastone 2 温度'
-    assert decode(
-        3, b'\xfe\xff' + 'Тест'.encode('utf-16-be'), 0x13
-    ) == 'Тест'
+    # There is no Unicode branch: UTF-16 bytes are interpreted as Latin-1 and
+    # embedded NULs cut the value short exactly as above.
+    czech = 'Příliš žluťoučký kůň'.encode('utf-16-le')
+    cjk = '风扇'.encode('utf-16-le')
+    mixed = 'Seastone 2 温度'.encode('utf-16')
+    cyrillic = b'\xfe\xff' + 'Тест'.encode('utf-16-be')
+    assert decode(3, czech, 0x13) == (
+        czech.split(b'\x00', 1)[0].decode('latin-1')
+    ) == 'P'
+    assert decode(3, cjk, 0x13) == cjk.decode('latin-1')
+    assert decode(3, mixed, 0x13) == (
+        mixed.split(b'\x00', 1)[0].decode('latin-1')
+    ) == 'ÿþS'
+    assert decode(3, cyrillic, 0x13) == cyrillic.decode('latin-1')
 
-    # Non-printable UTF-16 decodes fall back to 8-bit instead of rejecting the
-    # whole FRU and forking ipmitool.
-    assert decode(3, b'\x01\x00\x02\x00', 0x13) == '\x01\x00\x02'
+
+def test_fru_type0_binary_is_lowercase_hex_like_ipmitool():
+    decode = ipmi_dev._decode_fru_field
+    assert decode(0, b'\x00\x0a\xff\xde', 0x13) == '000affde'
+    assert decode(0, b'\xab', 0) == 'ab'
+    assert decode(0, b'', 0) == ''
 
 
 def test_fru_direct_decoding_ascii_6bit_bcd_and_short_chunks():
@@ -497,6 +508,7 @@ def test_fru_direct_decoding_ascii_6bit_bcd_and_short_chunks():
             _encode_type_len(1, bytes((0x12, 0x34))),  # BCD+ '1234'
             _encode_type_len(3, b'01'),
             _encode_type_len(3, b'SN987654'),
+            _encode_type_len(0, b'\xde\xad\xbe\xef'),  # binary -> hex
         ],
     )
     dev = kern.make_device()
@@ -507,6 +519,7 @@ def test_fru_direct_decoding_ascii_6bit_bcd_and_short_chunks():
     assert ' Product Name          : DPS-550AB-39 B' in text
     assert ' Product Part Number   : 1234' in text
     assert ' Product Serial        : SN987654' in text
+    assert ' Product Asset Tag     : deadbeef' in text
 
 
 def test_fru_8k_fan_area_is_read_directly_without_ipmitool(direct_bmc):
