@@ -502,6 +502,16 @@ jobs:
             echo "::warning::slave image $local_ref not found to push"
           fi
 
+      - name: Prune rwcache artifact cache
+        # Three runners share the PVC. The script serializes with flock on a
+        # lockfile in the cache directory and never fails the job.
+        if: ${{ inputs.cache_mode != 'none' }}
+        continue-on-error: true
+        env:
+          CACHE_SOURCE_INPUT: ${{ inputs.cache_source }}
+        run: |
+          scripts/prune-dpkg-cache.sh "$CACHE_SOURCE_INPUT"
+
       - name: Build (debug-tools image + docker-*-dbg.gz)
         # Only for full-image builds; a targets override replaces the whole
         # build, like tools/kubernetes/build.sh does. Releases always build
