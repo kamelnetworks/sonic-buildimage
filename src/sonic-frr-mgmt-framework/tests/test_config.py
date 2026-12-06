@@ -529,3 +529,88 @@ def test_bgp_confederation_template():
         BGP_GLOBALS={'default': {'local_asn': '65100'}}
     )
     assert 'bgp confederation' not in result
+
+
+def _render_route_map(**tables):
+    from jinja2 import Environment, FileSystemLoader
+    import os
+    template_dir = os.path.join(os.path.dirname(__file__), '..', 'templates', 'bgpd')
+    env = Environment(loader=FileSystemLoader(template_dir))
+    return env.get_template('bgpd.conf.db.route_map.j2').render(**tables)
+
+
+def test_route_map_template_set_local_pref():
+    """#178: the startup template must render ROUTE_MAP.set_local_pref (the
+    YANG/frrcfgd field name), not the non-existent set_local_preference."""
+    result = _render_route_map(ROUTE_MAP={('RM_IN', '10'): {'route_operation': 'permit',
+                                                            'set_local_pref': '200'}})
+    assert 'route-map RM_IN permit 10' in result
+    assert ' set local-preference 200' in result
+
+
+def test_route_map_template_match_ipv6_prefix_set():
+    """#178: ROUTE_MAP.match_ipv6_prefix_set must render a match clause, else
+    the entry has no match and permits everything."""
+    pfx_sets = {'PL_V4': {'mode': 'IPv4'}, 'PL_V6': {'mode': 'IPv6'}}
+    result = _render_route_map(PREFIX_SET=pfx_sets,
+                               ROUTE_MAP={('RM_IN', '10'): {'route_operation': 'permit',
+                                                            'match_ipv6_prefix_set': 'PL_V6'}})
+    assert ' match ipv6 address prefix-list PL_V6' in result
+
+    # Both leaves on one entry render both clauses.
+    result = _render_route_map(PREFIX_SET=pfx_sets,
+                               ROUTE_MAP={('RM_IN', '10'): {'route_operation': 'permit',
+                                                            'match_prefix_set': 'PL_V4',
+                                                            'match_ipv6_prefix_set': 'PL_V6'}})
+    assert ' match ip address prefix-list PL_V4' in result
+    assert ' match ipv6 address prefix-list PL_V6' in result
+
+
+def test_route_map_template_dedicated_ipv6_prefix_set_takes_precedence():
+    pfx_sets = {'LEGACY': {'mode': 'IPv6'}, 'DEDICATED': {'mode': 'IPv6'}}
+    result = _render_route_map(PREFIX_SET=pfx_sets,
+                               ROUTE_MAP={('RM_IN', '10'): {'route_operation': 'permit',
+                                                            'match_prefix_set': 'LEGACY',
+                                                            'match_ipv6_prefix_set': 'DEDICATED'}})
+    assert ' match ipv6 address prefix-list DEDICATED' in result
+    assert ' match ipv6 address prefix-list LEGACY' not in result
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+def test_route_map_match_ipv6_prefix_set_runtime(run_cmd):
+    import socket
+    from types import SimpleNamespace
+    from frrcfgd.frrcfgd import BGPConfigDaemon, ExtConfigDBConnector
+
+    run_cmd.return_value = True
+    daemon = BGPConfigDaemon()
+    daemon.route_map = {'RM_IN': {'10': 'permit'}}
+    cache_key = ExtConfigDBConnector.get_table_key('ROUTE_MAP', 'RM_IN|10')
+    daemon.table_data_cache[cache_key] = {'route_operation': 'permit'}
+    daemon.prefix_set_list = {
+        'LEGACY': SimpleNamespace(af=socket.AF_INET6),
+        'IPV4': SimpleNamespace(af=socket.AF_INET),
+    }
+
+    def update(fields, *clauses):
+        run_cmd.reset_mock()
+        daemon.bgp_table_handler_common('ROUTE_MAP', 'RM_IN|10',
+                                        {'route_operation': 'permit', **fields})
+        assert [call.args[1] for call in run_cmd.call_args_list] == [
+            ['vtysh', '-c', 'configure terminal', '-c', 'route-map RM_IN permit 10', '-c', clause]
+            for clause in clauses
+        ]
+
+    legacy = {'match_prefix_set': 'LEGACY'}
+    dedicated = {'match_ipv6_prefix_set': 'PL_V6'}
+    ipv4 = {'match_prefix_set': 'IPV4'}
+    update(dedicated, 'match ipv6 address prefix-list PL_V6')
+    update({**legacy, **dedicated})
+    update(dedicated)
+    update({**legacy, **dedicated})
+    update(legacy, 'match ipv6 address prefix-list LEGACY')
+    update({**legacy, **dedicated}, 'match ipv6 address prefix-list PL_V6')
+    update({**ipv4, **dedicated}, 'match ip address prefix-list IPV4')
+    update(ipv4, 'no match ipv6 address prefix-list PL_V6')
+    update({}, 'no match ip address prefix-list IPV4')
