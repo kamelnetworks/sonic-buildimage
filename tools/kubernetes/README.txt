@@ -139,10 +139,11 @@ For GitHub Actions, define repository variables with the names above and pass
 them to the render step, for example SONIC_BUILD_NAMESPACE from
 ${{ vars.SONIC_BUILD_NAMESPACE }}.
 
-Checking an installer: scripts/verify_installer.py runs the read-only checks
-listed above on any platform's installer without executing it: the exit_marker
-boundary, payload size and SHA-1, trailing bytes, the outer tar, the fs.zip
-CRCs, a full dockerfs scan, and, for each expected platform, platforms_asic, its
+Checking an installer: scripts/verify_installer.py runs read-only checks on any
+platform's installer without executing it: the exit_marker boundary, payload
+size and SHA-1, trailing bytes, the outer tar, the fs.zip CRCs, a full read of
+dockerfs and platform.tar.gz to the end of the compression stream (gzip CRC,
+zstd exit status), and, for each expected platform, platforms_asic, its
 platform package and the vermagic of every kernel module in it (plus its device
 directory in fs.squashfs when unsquashfs is installed). By default the expected
 platforms are the release platforms of the installer's ASIC:
