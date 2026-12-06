@@ -9,11 +9,11 @@ checks the behaviour the patches add:
     sonic-ntp.yang (NTP_SERVER keyed on inet:host) allows (#129). The
     validator, utilities_common.cli.is_hostname(), is exercised here without
     importing sonic-utilities (that needs swsscommon).
-  - 0005: 'config interface breakout' gives the new ports the mtu and fec of
-    the ports they replace (#197, #225), except that a target mode generating
-    rs (PAM4) keeps rs, 10G children never inherit rs, and 1G children never
-    inherit an active fec. ConfigMgmtDPB._inheritPortAttrs() is run here
-    against a stub data tree.
+  - 0005: 'config interface breakout' gives the new ports the mtu, fec and
+    dhcp_rate_limit of the ports they replace (#197, #225, #252), except that
+    a target mode generating rs (PAM4) keeps rs, 10G children never inherit
+    rs, and 1G children never inherit an active fec. ConfigMgmtDPB's
+    _inheritPortAttrs() is run here against a stub data tree.
   - 0007: warm/fast/express reboot lifecycle hooks (object / prepare / undo),
     --force, and the 10-lacp partner fast-rate check (#229). The patched hook
     runner, fast-reboot option parser/wiring, and 10-lacp hook are exercised
@@ -184,11 +184,27 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
             self.assertEqual(portJson, {'PORT': new}, 'portJson was modified in place')
             return out['PORT']
 
-        # 1x100G -> 4x25G: the children get the parent's mtu and fec
+        # 1x100G -> 4x25G: the children get the parent's mtu, fec and dhcp rate
         children = {f'Ethernet{i}': {'lanes': str(65 + i), 'speed': '25000'} for i in range(4)}
-        out = run({'Ethernet0': {'lanes': '65,66,67,68', 'mtu': '9216', 'fec': 'rs'}}, children)
-        self.assertEqual({(e['mtu'], e['fec']) for e in out.values()}, {('9216', 'rs')})
+        out = run({'Ethernet0': {'lanes': '65,66,67,68', 'mtu': '9216', 'fec': 'rs',
+                                 'dhcp_rate_limit': '150'}}, children)
+        self.assertEqual({(e['mtu'], e['fec'], e['dhcp_rate_limit']) for e in out.values()},
+                         {('9216', 'rs', '150')})
         self.assertEqual(sorted(out), sorted(children))
+        # 4x25G -> 1x100G: the first old port in lane order with a rate wins
+        old = {'Ethernet3': {'lanes': '68', 'dhcp_rate_limit': '500'},
+               'Ethernet2': {'lanes': '67', 'dhcp_rate_limit': '300'},
+               'Ethernet1': {'lanes': '66'}, 'Ethernet0': {'lanes': '65', 'dhcp_rate_limit': '100'}}
+        out = run(old, {'Ethernet0': {'lanes': '65,66,67,68', 'speed': '100000'}})
+        self.assertEqual(out['Ethernet0']['dhcp_rate_limit'], '100')
+        # other per-port user fields stay on the new ports' own config
+        out = run({'Ethernet0': {'lanes': '65,66,67,68', 'admin_status': 'up',
+                                 'description': 'uplink', 'autoneg': 'on',
+                                 'adv_speeds': 'all', 'dhcp_rate_limit': '150'}}, children)
+        for entry in out.values():
+            self.assertEqual(entry['dhcp_rate_limit'], '150')
+            for field in ('admin_status', 'description', 'autoneg', 'adv_speeds'):
+                self.assertNotIn(field, entry)
         # 4x25G -> 1x100G: highest mtu, first active fec in lane order
         old = {'Ethernet3': {'lanes': '68', 'fec': 'fc'}, 'Ethernet2': {'lanes': '67', 'fec': 'rs', 'mtu': '1500'},
                'Ethernet1': {'lanes': '66', 'mtu': 9216}, 'Ethernet0': {'lanes': '65', 'fec': 'none'}}

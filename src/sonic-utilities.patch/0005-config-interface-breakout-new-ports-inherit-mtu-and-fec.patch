@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Christian Svensson <blue@cmd.nu>
 Date: Mon, 9 Nov 2026 22:52:37 +0000
-Subject: [PATCH] config interface breakout: new ports inherit mtu and fec
+Subject: [PATCH] config interface breakout: new ports inherit mtu, fec and
+ dhcp_rate_limit
 
 The ports that 'config interface breakout' adds get the highest mtu of the
 ports it deletes, and the fec of the first deleted port (in lane order)
@@ -10,48 +11,58 @@ mode that generates rs (PAM4) keeps rs instead of inheriting an old fec;
 10G children never inherit rs and 1G children never inherit an active fec.
 Otherwise, or without an active fec on any deleted port, a new port keeps
 the fec from platform.json (rs for 50G+ per lane) or gets 'none'. Without
-an mtu on any deleted port, the new ports get no mtu.
+an mtu on any deleted port, the new ports get no mtu. The new ports also get
+the dhcp_rate_limit of the first deleted port (in lane order) that has one;
+without one on any deleted port, no dhcp_rate_limit is written. Other
+per-port fields such as admin_status, description, autoneg, link_training,
+advertised speeds/interface types, tpid, DOM polling and PFC remain
+follow-ups.
 
 kamelnetworks/sonic-buildimage#197
 kamelnetworks/sonic-buildimage#225
+Fixes kamelnetworks/sonic-buildimage#252
 ---
- config/config_mgmt.py            |  84 +++++++++
- tests/config_dpb_inherit_test.py | 293 +++++++++++++++++++++++++++++++
- 2 files changed, 377 insertions(+)
- create mode 100644 tests/config_dpb_inherit_test.py
+ config/config_mgmt.py            |  97 ++++++++++++
+ tests/config_dpb_inherit_test.py | 322 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 419 insertions(+)
 
 diff --git a/config/config_mgmt.py b/config/config_mgmt.py
-index b16ffd8..b8139c8 100644
+index b16ffd89..59d37685 100644
 --- a/config/config_mgmt.py
 +++ b/config/config_mgmt.py
 @@ -428,6 +428,10 @@ class ConfigMgmtDPB(ConfigMgmt):
          '''
          MAX_WAIT = 60
          try:
-+            # new ports inherit mtu and fec of the ports they replace, read
-+            # them from the data tree before the old ports are deleted.
++            # new ports inherit mtu, fec and dhcp_rate_limit of the ports
++            # they replace, read them before the old ports are deleted.
 +            portJson = self._inheritPortAttrs(delPorts=delPorts, \
 +                portJson=portJson)
              # delete Port and get the Config diff, deps and True/False
              delConfigToLoad, deps, ret = self._deletePorts(ports=delPorts, \
                  force=force)
-@@ -465,6 +469,86 @@ class ConfigMgmtDPB(ConfigMgmt):
+@@ -465,6 +469,99 @@ class ConfigMgmtDPB(ConfigMgmt):
  
          return None, True
  
 +    def _inheritPortAttrs(self, delPorts=list(), portJson=dict()):
 +        '''
-+        Copy mtu and fec of the ports being deleted to the ports being added.
-+        The new ports get the highest mtu of the old ports, and the fec of the
-+        first old port (in lane order) whose fec is active, i.e. set and not
-+        'none', provided the target port accepts that fec. A target mode that
-+        generates rs (PAM4) keeps rs instead of inheriting, since those lanes
-+        do not accept a legacy fec such as 'fc'. RS-FEC is not defined for
-+        10GBASE-R or 1G, so 10G children never inherit 'rs' and 1G children
-+        never inherit an active fec; in those cases, or when no old port had
-+        an active fec, a new port keeps the fec that platform.json gives it,
-+        else gets 'none'. Without an mtu on any old port, the new ports get no
-+        mtu (default).
++        Copy mtu, fec and dhcp_rate_limit of the ports being deleted to the
++        ports being added. The new ports get the highest mtu of the old ports,
++        the fec of the first old port (in lane order) whose fec is active, i.e.
++        set and not 'none', provided the target port accepts that fec, and the
++        dhcp_rate_limit of the first old port (in lane order) that has one. A
++        target mode that generates rs (PAM4) keeps rs instead of inheriting,
++        since those lanes do not accept a legacy fec such as 'fc'. RS-FEC is
++        not defined for 10GBASE-R or 1G, so 10G children never inherit 'rs'
++        and 1G children never inherit an active fec; in those cases, or when
++        no old port had an active fec, a new port keeps the fec that
++        platform.json gives it, else gets 'none'. Without an mtu or a
++        dhcp_rate_limit on any old port, the new ports get no such key
++        (default). Other per-port fields are not inherited: admin_status,
++        description, autoneg, adv_speeds, adv_interface_types, interface_type,
++        link_training, tpid, dom_polling, pfc_asym and the coherent-optics
++        settings remain follow-ups.
 +
 +        Parameters:
 +            delPorts (list): ports to be deleted.
@@ -59,7 +70,8 @@ index b16ffd8..b8139c8 100644
 +                platform.json.
 +
 +        Returns:
-+            portJson (dict): copy of portJson with mtu and fec set.
++            portJson (dict): copy of portJson with mtu, fec and dhcp_rate_limit
++                set where the old ports had them.
 +        '''
 +        oldPorts = self.sy.getData().get('PORT', dict())
 +        old = [oldPorts[port] for port in delPorts if port in oldPorts]
@@ -100,6 +112,9 @@ index b16ffd8..b8139c8 100644
 +        fecs = [entry['fec'] for entry in old \
 +            if entry.get('fec') and entry['fec'] != 'none']
 +        fec = fecs[0] if fecs else None
++        dhcpRateLimits = [str(entry['dhcp_rate_limit']) for entry in old \
++            if entry.get('dhcp_rate_limit') is not None]
++        dhcpRateLimit = dhcpRateLimits[0] if dhcpRateLimits else None
 +
 +        newJson = dict(portJson)
 +        newJson['PORT'] = dict()
@@ -111,11 +126,15 @@ index b16ffd8..b8139c8 100644
 +                entry['fec'] = fec
 +            elif not entry.get('fec'):
 +                entry['fec'] = 'none'
++            if dhcpRateLimit is not None:
++                entry['dhcp_rate_limit'] = dhcpRateLimit
 +            newJson['PORT'][port] = entry
 +        resolvedFecs = sorted({e.get('fec') for e in newJson['PORT'].values()})
 +        resolvedFec = resolvedFecs[0] if len(resolvedFecs) == 1 else (resolvedFecs or None)
-+        self.sysLog(doPrint=True, msg='Ports {} inherit mtu {} fec {} from {}'.\
-+            format(list(newJson['PORT'].keys()), mtu, resolvedFec, delPorts))
++        self.sysLog(doPrint=True, msg='Ports {} inherit mtu {} fec {} '
++            'dhcp_rate_limit {} from {}'.format(
++                list(newJson['PORT'].keys()), mtu, resolvedFec,
++                dhcpRateLimit, delPorts))
 +
 +        return newJson
 +
@@ -124,19 +143,20 @@ index b16ffd8..b8139c8 100644
          Delete ports and dependencies from data tree, validate and return resultant
 diff --git a/tests/config_dpb_inherit_test.py b/tests/config_dpb_inherit_test.py
 new file mode 100644
-index 0000000..6028565
+index 00000000..fbf7e39b
 --- /dev/null
 +++ b/tests/config_dpb_inherit_test.py
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,322 @@
 +'''
-+Dynamic Port Breakout: the ports that breakOutPort() adds inherit mtu and fec
-+from the ports it deletes. The highest mtu of the old ports wins, and the fec
-+of the first old port (in lane order) whose fec is set and not 'none', when
-+the target mode accepts it. A target mode that generates rs (PAM4) keeps rs
-+instead of inheriting an old fec, 10G children never inherit rs, and 1G
-+children never inherit an active fec. Otherwise, or without an active fec on
-+any old port, a new port keeps the fec from platform.json (rs for 50G+ per
-+lane) or gets 'none'.
++Dynamic Port Breakout: the ports that breakOutPort() adds inherit mtu, fec and
++dhcp_rate_limit from the ports it deletes. The highest mtu of the old ports
++wins, the fec of the first old port (in lane order) whose fec is set and not
++'none', when the target mode accepts it, and the dhcp_rate_limit of the first
++old port (in lane order) that has one. A target mode that generates rs (PAM4)
++keeps rs instead of inheriting an old fec, 10G children never inherit rs, and
++1G children never inherit an active fec. Otherwise, or without an active fec
++on any old port, a new port keeps the fec from platform.json (rs for 50G+ per
++lane) or gets 'none'. Other per-port fields are not inherited.
 +'''
 +import json
 +import os
@@ -209,7 +229,7 @@ index 0000000..6028565
 +    return added
 +
 +
-+class TestDpbInheritMtuFec(object):
++class TestDpbInheritPortAttrs(object):
 +    def test_1x100G_to_4x25G_inherits_parent(self):
 +        cmdpb = dpb(base_config({
 +            'Ethernet8': port('Eth3', '73,74,75,76', '100000', mtu='9216', fec='rs'),
@@ -229,12 +249,33 @@ index 0000000..6028565
 +        # the caller's portJson is not changed
 +        assert portJson == original
 +
++    def test_dhcp_rate_limit_inherited_without_other_user_fields(self):
++        cmdpb = dpb(base_config({
++            'Ethernet8': port('Eth3', '73,74,75,76', '100000', mtu='9216',
++                              fec='rs', dhcp_rate_limit='150', autoneg='on',
++                              description='uplink', adv_speeds='all'),
++        }))
++        deps, ret = break_out(cmdpb, ['Ethernet8'],
++                              child_ports(8, [73, 74, 75, 76], '25000', 1))
++
++        assert ret is True
++        for name, entry in added_ports(cmdpb).items():
++            assert entry['dhcp_rate_limit'] == '150', name
++            # admin_status, description, autoneg and advertised speeds are
++            # per-port user settings, not inherited by this patch.
++            for field in ('admin_status', 'description', 'autoneg',
++                          'adv_speeds'):
++                assert field not in entry, (name, field)
++
 +    def test_4x25G_to_1x100G_highest_mtu_first_active_fec_in_lane_order(self):
 +        cmdpb = dpb(base_config({
 +            'Ethernet8': port('Eth3/1', '73', '25000', mtu='1500', fec='none'),
-+            'Ethernet9': port('Eth3/2', '74', '25000', mtu='9216'),
-+            'Ethernet10': port('Eth3/3', '75', '25000', mtu='9100', fec='rs'),
-+            'Ethernet11': port('Eth3/4', '76', '25000', fec='fc'),
++            'Ethernet9': port('Eth3/2', '74', '25000', mtu='9216',
++                              dhcp_rate_limit='200'),
++            'Ethernet10': port('Eth3/3', '75', '25000', mtu='9100', fec='rs',
++                               dhcp_rate_limit='300'),
++            'Ethernet11': port('Eth3/4', '76', '25000', fec='fc',
++                               dhcp_rate_limit='500'),
 +        }))
 +        portJson = child_ports(8, [73, 74, 75, 76], '100000', 4)
 +
@@ -247,8 +288,10 @@ index 0000000..6028565
 +        assert list(added) == ['Ethernet8']
 +        assert added['Ethernet8']['mtu'] == '9216'
 +        assert added['Ethernet8']['fec'] == 'rs'
++        # The first old port in lane order that has a dhcp_rate_limit wins.
++        assert added['Ethernet8']['dhcp_rate_limit'] == '200'
 +
-+    def test_nothing_set_gives_no_mtu_and_fec_none(self):
++    def test_nothing_set_gives_no_mtu_fec_none_and_no_dhcp_rate_limit(self):
 +        cmdpb = dpb(base_config({
 +            'Ethernet8': port('Eth3', '73,74,75,76', '100000'),
 +        }))
@@ -258,6 +301,7 @@ index 0000000..6028565
 +        for name, entry in added_ports(cmdpb).items():
 +            assert 'mtu' not in entry, name
 +            assert entry['fec'] == 'none', name
++            assert 'dhcp_rate_limit' not in entry, name
 +
 +    def test_explicit_fec_none_is_kept(self):
 +        cmdpb = dpb(base_config({
@@ -399,12 +443,15 @@ index 0000000..6028565
 +        # -f deletes the ACL binding, -l merges the default config for the
 +        # new ports; the inherited mtu/fec take priority over its PORT fields.
 +        config = base_config({
-+            'Ethernet8': port('Eth3', '73,74,75,76', '100000', mtu='9216', fec='rs'),
++            'Ethernet8': port('Eth3', '73,74,75,76', '100000', mtu='9216',
++                              fec='rs', dhcp_rate_limit='150'),
 +        })
 +        config['ACL_TABLE'] = {'ACL1': {'policy_desc': 'ACL1', 'type': 'L3',
 +                                        'stage': 'INGRESS', 'ports': ['Ethernet8']}}
 +        default = {
-+            'PORT': {'Ethernet8': {'mtu': '1500', 'fec': 'none', 'description': 'def8'}},
++            'PORT': {'Ethernet8': {'mtu': '1500', 'fec': 'none',
++                                   'dhcp_rate_limit': '999',
++                                   'description': 'def8'}},
 +            'ACL_TABLE': {'ACL1': {'ports': ['Ethernet9']}},
 +        }
 +        cmdpb = dpb(config, default)
@@ -419,5 +466,6 @@ index 0000000..6028565
 +        add = cmdpb.writeConfigDB.call_args_list[2][0][0]
 +        for name, entry in add['PORT'].items():
 +            assert (entry['mtu'], entry['fec']) == ('9216', 'rs'), name
++            assert entry['dhcp_rate_limit'] == '150', name
 +        assert add['PORT']['Ethernet8']['description'] == 'def8'
 +        assert add['ACL_TABLE']['ACL1']['ports'] == ['Ethernet9']
