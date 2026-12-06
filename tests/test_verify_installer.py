@@ -11,6 +11,7 @@ import io
 import lzma
 import os
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -70,7 +71,7 @@ def deb(modules):
 
 def build(path, machine='marvell-teralynx', platforms_asic=(SSX,), debs=None,
           kver=KVER, dockerfs_in_zip=True, trailing=b'', zip_hook=None, dockerfs=None,
-          link_debs=True, extra_platform_files=None):
+          link_debs=True, extra_platform_files=None, platform_hook=None):
     if debs is None:
         debs = {SSX: {'platform-modules-silverstone-x_0.2.2_amd64.deb':
                       deb({'optoe.ko': ko(KVER), 'fpga.ko': ko(KVER)})}}
@@ -85,6 +86,8 @@ def build(path, machine='marvell-teralynx', platforms_asic=(SSX,), debs=None,
                 pfiles['./%s/%s' % (p, n)] = b
     pfiles.update(extra_platform_files or {})
     platform_tar = tar_bytes(pfiles, 'gz')
+    if platform_hook:
+        platform_tar = platform_hook(platform_tar)
     if dockerfs is None:
         dockerfs = tar_bytes({'./overlay2/l/abc': b'layer', './image/repositories.json': b'{}'}, 'gz')
     zbuf = io.BytesIO()
@@ -227,6 +230,38 @@ class VerifyInstallerTest(unittest.TestCase):
         build(self.bin, dockerfs_in_zip=False)
         out = self.assertPasses()
         self.assertIn('dockerfs.tar.gz next to fs.zip', out)
+
+    def test_dockerfs_gzip_footer_corruption(self):
+        # Valid tar end marker, then a damaged gzip trailer: only a full read
+        # of the compression stream sees it. fs.zip CRCs match the bad bytes.
+        good = gzip.compress(tar_bytes({'./overlay2/l/abc': b'layer'}) + bytes(100000))
+        for bad, error in ((good[:-8], 'EOFError'),
+                           (good[:-8] + bytes([good[-8] ^ 1]) + good[-7:], 'CRC check failed')):
+            with self.subTest(error=error):
+                build(self.bin, dockerfs=bad)
+                out = self.assertFails('dockerfs.tar.gz: decompresses and untars')
+                self.assertIn(error, out)
+
+    def test_platform_tar_gzip_crc_corruption(self):
+        def flip_crc(data):
+            return data[:-8] + bytes([data[-8] ^ 1]) + data[-7:]
+        build(self.bin, platform_hook=flip_crc)
+        out = self.assertFails('platform.tar.gz: decompresses and untars')
+        self.assertIn('CRC check failed', out)
+
+    @unittest.skipUnless(shutil.which('zstd'), 'needs the zstd tool')
+    def test_zstd_dockerfs(self):
+        raw = tar_bytes({'./overlay2/l/abc': os.urandom(4096)}) + bytes(100000)
+        good = subprocess.run(['zstd', '-q', '-c'], input=raw, stdout=subprocess.PIPE,
+                              check=True).stdout
+        build(self.bin, dockerfs=good)
+        self.assertIn('PASS  dockerfs.tar.gz: decompresses and untars (1 members)',
+                      self.assertPasses())
+        # The last 4 bytes of the frame are its content checksum. Depending on
+        # how much zstd has written by then, the tar read or the exit status
+        # catches it; test_zstd_nonzero_after_valid_tar covers the latter.
+        build(self.bin, dockerfs=good[:-4] + bytes([good[-4] ^ 1]) + good[-3:])
+        self.assertFails('dockerfs.tar.gz: decompresses and untars')
 
     def test_truncated_dockerfs(self):
         good = tar_bytes({'./overlay2/l/abc': os.urandom(4096)}, 'gz')

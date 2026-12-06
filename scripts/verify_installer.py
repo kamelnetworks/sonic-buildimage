@@ -284,6 +284,14 @@ def check_platform_tar(report, path, platforms, kver):
     sonic_debian_extension.sh puts the packages in ./common/ and links them
     from ./<platform>/<pkg>.deb (a relative symlink, ../common/<pkg>.deb).
     """
+    # The member listing below stops at the tar end marker, so first read the
+    # whole compression stream, including the gzip CRC and size footer.
+    count, err, skip = scan_tar(path)
+    if skip:
+        report.skip('%s: not scanned (%s)' % (PLATFORM_TAR, skip))
+    else:
+        report.check(err is None, '%s: decompresses and untars (%d members)%s' %
+                     (PLATFORM_TAR, count or 0, '' if err is None else ': ' + err))
     try:
         with tarfile.open(path, 'r:*') as tar:
             members = {os.path.normpath(m.name): m for m in tar.getmembers()}
