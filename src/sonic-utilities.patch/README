@@ -21,18 +21,21 @@ files lost the column in #140). It deliberately adds no database version,
 so a config migrated here never records a version upstream doesn't know;
 tests/test_db_migrator_valid_speeds_patch.py guards that.
 
-0005 makes the ports that 'config interface breakout' creates inherit mtu
-and fec from the ports they replace, as decided on #197 and refined in #225:
-the highest mtu of the old ports, and the fec of the first old port in lane
-order whose fec is set and not 'none', provided the target speed accepts it.
-A target mode that generates rs (PAM4) keeps that rs instead of inheriting an
-old fec (review blocker 1 on #200); 10G children never inherit rs and 1G
-children never inherit an active fec (#225). Otherwise, or without an active
-fec, a new port keeps the fec that platform.json gives it or gets 'none';
-without an mtu on any old port, no mtu is written. admin_status, description,
-dhcp_rate_limit and SFLOW_SESSION are not inherited (follow-ups on #197).
-The patch is independent of 0004 (#136); keep both when resolving series
-conflicts.
+0005 makes the ports that 'config interface breakout' creates inherit mtu,
+fec and dhcp_rate_limit from the ports they replace, as decided on #197,
+refined in #225 and extended in #252: the highest mtu of the old ports, the
+fec of the first old port in lane order whose fec is set and not 'none'
+(provided the target speed accepts it), and the dhcp_rate_limit of the first
+old port in lane order that has one. A target mode that generates rs (PAM4)
+keeps that rs instead of inheriting an old fec (review blocker 1 on #200); 10G
+children never inherit rs and 1G children never inherit an active fec (#225).
+Otherwise, or without an active fec, a new port keeps the fec that
+platform.json gives it or gets 'none'; without an mtu or a dhcp_rate_limit on
+any old port, no such key is written. admin_status, description, autoneg,
+link_training, advertised speeds/interface types, tpid, DOM polling, PFC and
+the coherent-optics settings are not inherited (follow-ups on #197/#252), and
+SFLOW_SESSION is a separate-table follow-up. The patch is independent of 0004
+(#136); keep both when resolving series conflicts.
 
 0006 clamps a saved VLAN mtu above the Bridge's 9100 to 9100 (#174).
 sonic-vlan.yang previously allowed up to 9216 and vlanmgrd passed that to
@@ -69,9 +72,9 @@ success. The carried tests/config_dpb_asicdb_test.py covers missing OIDs,
 refused ports, the corrective breakout that reuses a refused parent name,
 the add-failure error type, the bounded wait and the breakOutPort call order
 with mock DBs. The 0005 tests/config_dpb_inherit_test.py fixture also stubs
-this added-port wait, like it stubs the deletion wait, so its 14 mtu/fec cases
-never touch ASIC_DB or wait for the timeout. Keep it after the other patches
-when resolving series conflicts.
+this added-port wait, like it stubs the deletion wait, so its 15 mtu/fec/
+dhcp_rate_limit cases never touch ASIC_DB or wait for the timeout. Keep it
+after the other patches when resolving series conflicts.
 
 0009 adds a db_migrator step that populates BREAKOUT_CFG for ports that exist
 in PORT but have no row (#165, #103). A config saved by an image that had no
