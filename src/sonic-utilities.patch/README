@@ -100,3 +100,11 @@ tests/test_sonic_utilities_patch.py exercises exact, extra-port, missing and
 ambiguous matches with mock DBs, and guards that it stays wired into
 common_migration_ops. Keep it after the other patches when resolving series
 conflicts.
+0010 makes sonic-installer carry the SSH host keys and the management MAC
+override across image changes (#280, #282). Both files live outside /etc/sonic,
+so config-setup's backup/first-boot migration does not see them. install,
+set-default and set-next-boot copy them into the target image's overlay upperdir,
+remove fresh-image host keys first so only the running image's fingerprint is
+presented, and preserve file modes without logging key material. The new image's
+installer/install.sh carries the same state during an in-place install, because
+when upgrading from an older image only the new image's installer payload runs.

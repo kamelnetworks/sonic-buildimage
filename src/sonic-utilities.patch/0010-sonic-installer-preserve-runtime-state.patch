@@ -1,0 +1,184 @@
+From 6ff97d507851f32ae1e6ebfba8e3633fe0b955c9 Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Mon, 7 Dec 2026 17:57:42 +0000
+Subject: [PATCH] sonic-installer: preserve SSH host keys and mgmt MAC on image
+ changes
+
+The SSH host keys and /etc/network/interfaces.d/eth0-mac are outside /etc/sonic, so config-setup's backup/first-boot migration does not carry them across sonic-installer install, set-default or set-next-boot. Copy them into the target image's overlay upperdir before boot, dropping any fresh-image host keys first so known_hosts keeps one fingerprint. Preserve file modes. Do not print key contents.
+
+The new image's installer script has the same logic because during an upgrade from an older image only the new image's installer payload is executed; this CLI change covers rollback/set-default and installs started from this image.
+---
+ sonic_installer/main.py       | 58 ++++++++++++++++++++++++++++++++++
+ tests/test_sonic_installer.py | 59 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 117 insertions(+)
+
+diff --git a/sonic_installer/main.py b/sonic_installer/main.py
+index ed890e5d..7df07087 100644
+--- a/sonic_installer/main.py
++++ b/sonic_installer/main.py
+@@ -313,6 +313,61 @@ def update_sonic_environment(bootloader, binary_image_version):
+             umount(new_image_mount)
+ 
+ 
++def preserve_image_runtime_state(bootloader, image, source_root="/"):
++    """Copy identity state that config-setup does not carry into an image.
++
++    The SSH host keys and the provisioning-written management MAC override live
++    outside /etc/sonic, so config-setup's backup/first-boot migration never sees
++    them. Copy them into the target image's overlay upperdir so upgrade and
++    rollback keep the running image's identity.
++
++    Only file contents are copied; the key material is never printed.
++    """
++    if image == bootloader.get_current_image():
++        return 0
++
++    target_rw = os.path.join(bootloader.get_image_path(image), UPPERDIR_NAME)
++    copied = 0
++
++    try:
++        source_ssh = os.path.join(source_root, "etc", "ssh")
++        if os.path.isdir(source_ssh):
++            host_keys = [name for name in os.listdir(source_ssh)
++                         if name.startswith("ssh_host_") and
++                         os.path.isfile(os.path.join(source_ssh, name))]
++            if host_keys:
++                target_ssh = os.path.join(target_rw, "etc", "ssh")
++                os.makedirs(target_ssh, exist_ok=True)
++                # Drop keys generated while building the target image. Otherwise
++                # a key type absent from the running image could become the
++                # fingerprint presented after the upgrade.
++                for name in os.listdir(target_ssh):
++                    if name.startswith("ssh_host_"):
++                        os.remove(os.path.join(target_ssh, name))
++                for name in host_keys:
++                    shutil.copy2(os.path.join(source_ssh, name),
++                                 os.path.join(target_ssh, name))
++                    copied += 1
++
++        source_mgmt_mac = os.path.join(source_root, "etc", "network",
++                                       "interfaces.d", "eth0-mac")
++        if os.path.isfile(source_mgmt_mac):
++            target_mgmt_mac_dir = os.path.join(target_rw, "etc", "network",
++                                               "interfaces.d")
++            os.makedirs(target_mgmt_mac_dir, exist_ok=True)
++            shutil.copy2(source_mgmt_mac,
++                         os.path.join(target_mgmt_mac_dir, "eth0-mac"))
++            copied += 1
++    except OSError as err:
++        echo_and_log("Warning: failed to preserve runtime state for {}: {}".format(image, err),
++                     LOG_WARN, fg="yellow")
++        return 0
++
++    if copied:
++        click.echo("Preserved SSH host keys/management MAC override for {}".format(image))
++    return copied
++
++
+ def get_docker_opts():
+     """ Get options dockerd is started with """
+     with open("/var/run/docker.pid") as pid_file:
+@@ -675,6 +730,7 @@ def install(url, force, skip_platform_check=False, skip_migration=False, skip_pa
+             run_command(['config-setup', 'backup'])
+ 
+         update_sonic_environment(bootloader, binary_image_version)
++        preserve_image_runtime_state(bootloader, binary_image_version)
+ 
+         if not bootloader.supports_package_migration(binary_image_version) and not skip_package_migration:
+             echo_and_log("Warning: SONiC package migration is not supported for this bootloader/image", fg="yellow")
+@@ -719,6 +775,7 @@ def set_default(image):
+     if image not in bootloader.get_installed_images():
+         echo_and_log('Error: Image does not exist', LOG_ERR)
+         raise click.Abort()
++    preserve_image_runtime_state(bootloader, image)
+     bootloader.set_default_image(image)
+ 
+ 
+@@ -735,6 +792,7 @@ def set_next_boot(image):
+     if image not in bootloader.get_installed_images():
+         echo_and_log('Error: Image does not exist', LOG_ERR)
+         sys.exit(1)
++    preserve_image_runtime_state(bootloader, image)
+     bootloader.set_next_image(image)
+ 
+ # Set fips for image
+diff --git a/tests/test_sonic_installer.py b/tests/test_sonic_installer.py
+index 8829a571..da414905 100644
+--- a/tests/test_sonic_installer.py
++++ b/tests/test_sonic_installer.py
+@@ -3,6 +3,7 @@ import sys
+ import pytest
+ from contextlib import contextmanager
+ from sonic_installer.main import (
++    preserve_image_runtime_state,
+     sonic_installer,
+     SWAP_MEM_SIZE_DEFAULT,
+     TOTAL_MEM_THRESHOLD_DEFAULT,
+@@ -18,6 +19,64 @@ def test_run_command():
+     assert e.value.code == 6
+ 
+ 
++def test_preserve_image_runtime_state(tmp_path):
++    source_root = tmp_path / "running"
++    source_ssh = source_root / "etc" / "ssh"
++    source_mgmt = source_root / "etc" / "network" / "interfaces.d"
++    source_ssh.mkdir(parents=True)
++    source_mgmt.mkdir(parents=True)
++
++    private_key = source_ssh / "ssh_host_ed25519_key"
++    private_key.write_text("test-private-key\n")
++    private_key.chmod(0o600)
++    public_key = source_ssh / "ssh_host_ed25519_key.pub"
++    public_key.write_text("ssh-ed25519 AAAATEST\n")
++    public_key.chmod(0o644)
++    mgmt_mac = source_mgmt / "eth0-mac"
++    mgmt_mac.write_text("hwaddress ether 02:00:00:00:00:01\n")
++    mgmt_mac.chmod(0o644)
++
++    target_image = tmp_path / "image-SONiC-OS-202411"
++    target_rw = target_image / "rw"
++    target_ssh = target_rw / "etc" / "ssh"
++    target_ssh.mkdir(parents=True)
++    (target_ssh / "ssh_host_rsa_key").write_text("stale\n")
++
++    bootloader = Mock()
++    bootloader.get_current_image = Mock(return_value="SONiC-OS-202611")
++    bootloader.get_image_path = Mock(return_value=str(target_image))
++
++    copied = preserve_image_runtime_state(
++        bootloader, "SONiC-OS-202411", source_root=str(source_root))
++
++    assert copied == 3
++    assert (target_ssh / "ssh_host_ed25519_key").read_text() == "test-private-key\n"
++    assert (target_ssh / "ssh_host_ed25519_key.pub").read_text() == "ssh-ed25519 AAAATEST\n"
++    assert not (target_ssh / "ssh_host_rsa_key").exists()
++    assert (target_rw / "etc" / "network" / "interfaces.d" / "eth0-mac").read_text() == \
++        "hwaddress ether 02:00:00:00:00:01\n"
++    assert (target_ssh / "ssh_host_ed25519_key").stat().st_mode & 0o777 == 0o600
++    assert (target_ssh / "ssh_host_ed25519_key.pub").stat().st_mode & 0o777 == 0o644
++
++
++def test_preserve_image_runtime_state_skips_current_image(tmp_path):
++    source_root = tmp_path / "running"
++    source_ssh = source_root / "etc" / "ssh"
++    source_ssh.mkdir(parents=True)
++    (source_ssh / "ssh_host_ed25519_key").write_text("test-private-key\n")
++
++    target_image = tmp_path / "image-SONiC-OS-202611"
++    bootloader = Mock()
++    bootloader.get_current_image = Mock(return_value="SONiC-OS-202611")
++    bootloader.get_image_path = Mock(return_value=str(target_image))
++
++    copied = preserve_image_runtime_state(
++        bootloader, "SONiC-OS-202611", source_root=str(source_root))
++
++    assert copied == 0
++    assert not target_image.exists()
++
++
+ @patch("sonic_installer.main.check_image_install_free_disk_space", return_value=True)
+ @pytest.mark.parametrize("resolv_conf_symlink_target", [
+     "/run/resolvconf/resolv.conf",       # absolute symlink
+-- 
+2.47.3
+
