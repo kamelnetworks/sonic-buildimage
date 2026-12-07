@@ -97,6 +97,16 @@ class IpmiTextTest(unittest.TestCase):
         self.assertEqual(psu.get_current(), 60.0)
         self.assertEqual(psu.get_power(), 720.0)
 
+    def test_psu_fan_target_follows_actual_speed(self):
+        fan = self.make_device(fan_module.Fan)
+        fan.is_psu_fan = True
+        fan.psu_index = 1
+        with patch.object(fan, 'get_speed', return_value=31):
+            self.assertEqual(fan.get_target_speed(), 31)
+        self.assertEqual(fan.get_speed_tolerance(), 10)
+        # The PSU/BMC has no readable target register for this fan (#262).
+        self.process.communicate.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()
