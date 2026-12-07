@@ -42,6 +42,10 @@ checks the behaviour the patches add:
     (including the one-lane-group mode plus an extra port on the parent's
     remaining lanes), skips ports missing from platform.json, is idempotent,
     and is a no-op without platform.json.
+  - 0010: 'show muxcable debugdumpregisters' and 'show muxcable queueinfo'
+    check CONFIG_DB MUX_CABLE before waiting on xcvrd, so a port without a
+    Y-cable prints 'Not Y-cable port' and returns instead of timing out after
+    100 s (#273).
 
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
@@ -743,6 +747,22 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         warnings = log.warnings()
         self.assertTrue(any('Ethernet32' in message and '0 platform.json mode(s)' in message
                             for message in warnings), warnings)
+
+    def test_muxcable_commands_skip_non_mux_ports(self):
+        patch_name = '0010-show-muxcable-skip-non-mux-ports.patch'
+        self.assertIn(patch_name, self.touched)
+        self.assertTrue({'show/muxcable.py', 'tests/muxcable_test.py'} <=
+                        set(self.touched[patch_name]), self.touched[patch_name])
+
+        muxcable = self.patched('show/muxcable.py')
+        self.assertIn('def is_port_in_mux_cable_config(port):', muxcable)
+        for function in ('debugdumpregisters', 'queueinfo'):
+            start = muxcable.index('def {}(db, port'.format(function))
+            body = muxcable[start:muxcable.index('\n@muxcable.command', start)]
+            check = body.index('is_port_in_mux_cable_config(port)')
+            self.assertLess(check, body.index('update_and_get_response_for_xcvr_cmd('),
+                            '{} waits for xcvrd before checking the mux table'.format(function))
+            self.assertIn('Not Y-cable port', body)
 
     def test_ntp_add_uses_hostname_validation(self):
         main = self.patched('config/main.py')

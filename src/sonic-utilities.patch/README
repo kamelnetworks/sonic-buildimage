@@ -100,3 +100,15 @@ tests/test_sonic_utilities_patch.py exercises exact, extra-port, missing and
 ambiguous matches with mock DBs, and guards that it stays wired into
 common_migration_ops. Keep it after the other patches when resolving series
 conflicts.
+
+0010 makes 'show muxcable debugdumpregisters' and 'show muxcable queueinfo'
+check CONFIG_DB MUX_CABLE before sending the vendor command. On a switch with
+no Y-cable, the port is absent and xcvrd never answers the XCVRD_GET_BER
+request, so both commands previously waited for their 100 s timeout and
+printed nothing (#273). They now print 'Not Y-cable port' and return
+immediately; ports present in MUX_CABLE keep the existing timeout and output.
+The new is_port_in_mux_cable_config() helper only reads CONFIG_DB, so it does
+not need the platform port mapping that is also unavailable on these
+switches. tests/muxcable_test.py covers both commands against a non-mux port
+and asserts that update_and_get_response_for_xcvr_cmd() is never called. Keep
+it after the other patches when resolving series conflicts.
