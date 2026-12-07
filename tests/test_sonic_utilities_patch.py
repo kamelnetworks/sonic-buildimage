@@ -856,6 +856,8 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         system_health = self.patched('show/system_health.py')
         self.assertIn('def get_system_health_status_from_state_db():', system_health)
         self.assertIn("SYSTEM_HEALTH_SNAPSHOT_FIELD = 'stats_json'", system_health)
+        self.assertIn('System health data is not available yet', system_health)
+        self.assertIn('Permission denied reading system health data from STATE_DB', system_health)
         self.assertNotIn('Root privileges are required', system_health)
 
         healthd = (ROOT / 'src/system-health/scripts/healthd').read_text()
@@ -868,7 +870,9 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         self.assertIn('install -d -m 1777 /tmp/cache', swss)
         finalizer = (ROOT / 'files/image_config/warmboot-finalizer/finalize-warmboot.sh').read_text()
         self.assertIn('function restore_counters_permissions()', finalizer)
+        self.assertIn('chown root:root "$cache_root"', finalizer)
         self.assertIn('chmod 1777 "$cache_root"', finalizer)
+        self.assertNotIn('chown -R admin:admin /tmp/cache', finalizer)
         self.assertIn('restore_counters_permissions /tmp/cache', finalizer)
 
 

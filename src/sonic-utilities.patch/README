@@ -123,4 +123,5 @@ command or repeating privileged platform/docker checks (#260). Root keeps the
 existing live-check path. The image's healthd writes the snapshot and the
 warm-boot finalizer backports upstream sonic-net/sonic-buildimage#30464, which
 restores per-user cache ownership and shared directory modes after warm boot;
-the shared root stays sticky (1777) to match tmpfiles/swss/UserCache.
+the shared root stays root:root 1777 and app directories 0777 to match
+tmpfiles/swss/UserCache.

@@ -36,3 +36,52 @@ def test_generated_sonic_cache_tmpfiles_entry_is_valid(tmp_path):
     assert fields[0] == 'd'
     assert fields[1] == '/tmp/cache'
     assert fields[2] == '1777'
+
+
+FINALIZER = ROOT / 'files/image_config/warmboot-finalizer/finalize-warmboot.sh'
+
+
+def get_restore_permissions_function():
+    text = FINALIZER.read_text()
+    start = text.index('function restore_counters_permissions()')
+    end = text.index('\nfunction ', start + 1)
+    return text[start:end]
+
+
+def test_warm_boot_restores_root_owned_shared_cache(tmp_path):
+    text = FINALIZER.read_text()
+    assert 'chown -R admin:admin /tmp/cache' not in text
+
+    cache = tmp_path / 'cache'
+    app = cache / 'portstat'
+    (app / '1000').mkdir(parents=True)
+    (app / '1001-tag').mkdir()
+    (app / 'not-a-uid').mkdir()
+
+    # find -exec runs chown through PATH, so a shim records both direct and
+    # recursive ownership changes without needing root in the test.
+    bindir = tmp_path / 'bin'
+    bindir.mkdir()
+    chown = bindir / 'chown'
+    chown.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHOWN_LOG"\n')
+    chown.chmod(0o755)
+    log = tmp_path / 'chown.log'
+
+    script = tmp_path / 'run.sh'
+    script.write_text(
+        'set -eu\n' + get_restore_permissions_function() + '\n'
+        'restore_counters_permissions "$1"\n')
+    env = os.environ.copy()
+    env['PATH'] = '{}:{}'.format(bindir, env['PATH'])
+    env['CHOWN_LOG'] = str(log)
+    subprocess.run(['bash', str(script), str(cache)], check=True,
+                   cwd=tmp_path, env=env)
+
+    calls = log.read_text().splitlines()
+    assert 'root:root {}'.format(cache) in calls
+    assert 'root:root {}'.format(app) in calls
+    assert '-R 1000 {}'.format(app / '1000') in calls
+    assert '-R 1001 {}'.format(app / '1001-tag') in calls
+    assert not any('not-a-uid' in call for call in calls)
+    assert (cache.stat().st_mode & 0o7777) == 0o1777
+    assert (app.stat().st_mode & 0o7777) == 0o777

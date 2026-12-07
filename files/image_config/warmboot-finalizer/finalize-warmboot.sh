@@ -216,9 +216,12 @@ function restore_counters_permissions()
     local cache_entry
     local cache_uid
 
-    # Keep the shared root sticky, as tmpfiles/swss/UserCache create it. App
-    # directories stay 0777 so every user can create their own child.
+    # Keep the shared root root-owned and sticky, as tmpfiles/swss/UserCache
+    # create it. App directories stay 0777 so every user can create their own
+    # child; per-user entries below are restored to their numeric owner.
+    chown root:root "$cache_root"
     chmod 1777 "$cache_root"
+    find "$cache_root" -mindepth 1 -maxdepth 1 -type d -exec chown root:root {} +
     find "$cache_root" -mindepth 1 -maxdepth 1 -type d -exec chmod 0777 {} +
 
     # UserCache names each per-user entry <uid> or <uid>-<tag>.
@@ -238,7 +241,6 @@ function restore_counters_folder()
     cache_counters_folder="/host/counters"
     if [[ -d $cache_counters_folder/cache ]]; then
         cp -rf $cache_counters_folder/cache /tmp/
-        chown -R admin:admin /tmp/cache
         restore_counters_permissions /tmp/cache
         rm -rf $cache_counters_folder
     fi
