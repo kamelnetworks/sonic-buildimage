@@ -102,7 +102,8 @@ common_migration_ops. Keep it after the other patches when resolving series
 conflicts.
 
 0010 makes 'show queue/priority-group watermark' and 'show priority-group
-drop counters' skip COUNTERS_DB name-map entries whose port or index no longer
-exists (#278). DPB used to leave stale COUNTERS_PG_NAME_MAP rows pointing at
-removed port OIDs, which made both tools raise KeyError; the scripts now omit
-those rows and keep showing the valid ports.
+drop counters' skip only the DPB stale-port case (#278): a name-map entry whose
+port OID resolves but is absent from COUNTERS_PORT_NAME_MAP. The scripts omit
+those rows, print one warning on stderr, and keep showing the valid ports.
+Missing port-map, index or queue-type entries for a live port still produce
+upstream's error and exit 1, including an invalid queue type.

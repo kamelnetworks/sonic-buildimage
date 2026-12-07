@@ -1,114 +1,42 @@
 diff --git a/scripts/pg-drop b/scripts/pg-drop
-index 31c7b23..479581f 100755
+index 31c7b23..7238653 100755
 --- a/scripts/pg-drop
 +++ b/scripts/pg-drop
-@@ -60,11 +60,7 @@ class PgDropStat(object):
-             """
-                 Get port ID using pg object ID
-             """
--            port_id = self.get_counters_mapdata(COUNTERS_PG_PORT_MAP, oid, namespace)
--            if not port_id:
--                print("Port is not available for oid '{}'".format(oid))
--                sys.exit(1)
--            return port_id
-+            return self.get_counters_mapdata(COUNTERS_PG_PORT_MAP, oid, namespace)
+@@ -87,10 +87,23 @@ class PgDropStat(object):
+             print("COUNTERS_PG_NAME_MAP is empty!")
+             sys.exit(1)
  
-         # Get all ports
-         self.counter_port_name_map = self.get_counters_mapall(COUNTERS_PORT_NAME_MAP)
-@@ -89,8 +85,13 @@ class PgDropStat(object):
- 
++        stale_counter_entries = 0
          for ns in self.ns_list:
              for pg in counter_pg_name_map[ns]:
 -                port = self.port_name_map[ns][get_port_id(counter_pg_name_map[ns][pg], ns)]
 -                self.port_pg_map[port][pg] = counter_pg_name_map[ns][pg]
 +                pg_oid = counter_pg_name_map[ns][pg]
 +                port_oid = get_port_id(pg_oid, ns)
-+                # DPB may leave a PG name/port/index entry for a removed port.
-+                if port_oid not in self.port_name_map[ns] or self.get_pg_index(pg_oid, ns) is None:
++                # DPB may leave a PG name-map entry for a removed port.  Skip
++                # only that stale-port case; a live port's missing index is an
++                # error when the counter is rendered below.
++                if port_oid not in self.port_name_map[ns]:
++                    stale_counter_entries += 1
 +                    continue
 +                port = self.port_name_map[ns][port_oid]
 +                self.port_pg_map[port][pg] = pg_oid
++
++        if stale_counter_entries:
++            print("Warning: skipped {} counter map entries for removed port OIDs".format(
++                stale_counter_entries), file=sys.stderr)
  
          self.pg_drop_types = {
              "pg_drop"       : {"message" : "Ingress PG dropped packets:",
-@@ -118,15 +119,11 @@ class PgDropStat(object):
- 
-     def get_pg_index(self, oid, namespace):
-         """
--            return PG index (0-7)
-+            return PG index (0-7), or None when the entry is stale
- 
-             oid - object ID for entry in redis
-         """
--        pg_index = self.get_counters_mapdata(COUNTERS_PG_INDEX_MAP, oid, namespace)
--        if not pg_index:
--            print("Priority group index is not available for oid '{}'".format(oid))
--            sys.exit(1)
--        return pg_index
-+        return self.get_counters_mapdata(COUNTERS_PG_INDEX_MAP, oid, namespace)
- 
-     def build_header(self, pg_drop_type):
-         """
-@@ -174,7 +171,10 @@ class PgDropStat(object):
-         for name, obj_id in port_obj.items():
-             full_table_id = table_prefix + obj_id
-             old_collected_data = port_drop_ckpt.get(name,{})[full_table_id] if len(port_drop_ckpt) > 0 else 0
--            idx = int(idx_func(obj_id, namespace))
-+            idx_value = idx_func(obj_id, namespace)
-+            if idx_value is None:
-+                continue
-+            idx = int(idx_value)
-             pos = self.header_idx_to_pos[idx]
-             counter_data = self.get_counters_mapdata(full_table_id, counter_name, namespace)
-             if counter_data is None:
 diff --git a/scripts/watermarkstat b/scripts/watermarkstat
-index d47c1ab..7df70c4 100755
+index d47c1ab..aa4bc7c 100755
 --- a/scripts/watermarkstat
 +++ b/scripts/watermarkstat
-@@ -98,34 +98,21 @@ class Watermarkstat(object):
- 
-         def get_queue_type(table_id):
-             queue_type = self.db.get(self.db.COUNTERS_DB, COUNTERS_QUEUE_TYPE_MAP, table_id)
--            if queue_type is None:
--                print("Queue Type is not available in table '{}'".format(table_id), file=sys.stderr)
--                sys.exit(1)
--            elif queue_type == SAI_QUEUE_TYPE_MULTICAST:
-+            # A stale queue OID has no type entry any more.  Skip it instead
-+            # of failing the whole show command.
-+            if queue_type == SAI_QUEUE_TYPE_MULTICAST:
-                 return QUEUE_TYPE_MC
-             elif queue_type == SAI_QUEUE_TYPE_UNICAST:
-                 return QUEUE_TYPE_UC
-             elif queue_type == SAI_QUEUE_TYPE_ALL:
-                 return QUEUE_TYPE_ALL
--            else:
--                print("Queue Type '{} in table '{}' is invalid".format(queue_type, table_id), file=sys.stderr)
--                sys.exit(1)
-+            return None
- 
-         def get_queue_port(table_id):
--            port_table_id = self.db.get(self.db.COUNTERS_DB, COUNTERS_QUEUE_PORT_MAP, table_id)
--            if port_table_id is None:
--                print("Port is not available in table '{}'".format(table_id), file=sys.stderr)
--                sys.exit(1)
--
--            return port_table_id
-+            return self.db.get(self.db.COUNTERS_DB, COUNTERS_QUEUE_PORT_MAP, table_id)
- 
-         def get_pg_port(table_id):
--            port_table_id = self.db.get(self.db.COUNTERS_DB, COUNTERS_PG_PORT_MAP, table_id)
--            if port_table_id is None:
--                print("Port is not available in table '{}'".format(table_id), file=sys.stderr)
--                sys.exit(1)
--
--            return port_table_id
-+            return self.db.get(self.db.COUNTERS_DB, COUNTERS_PG_PORT_MAP, table_id)
- 
-         # Get all ports
-         self.counter_port_name_map = self.db.get_all(self.db.COUNTERS_DB, COUNTERS_PORT_NAME_MAP)
-@@ -153,15 +140,21 @@ class Watermarkstat(object):
+@@ -152,16 +152,25 @@ class Watermarkstat(object):
+             print("COUNTERS_QUEUE_NAME_MAP is empty!", file=sys.stderr)
              sys.exit(1)
  
++        stale_counter_entries = 0
          for queue in counter_queue_name_map:
 -            port = self.port_name_map[get_queue_port(counter_queue_name_map[queue])]
 -            if get_queue_type(counter_queue_name_map[queue]) == QUEUE_TYPE_UC:
@@ -121,8 +49,10 @@ index d47c1ab..7df70c4 100755
 -                self.port_all_queues_map[port][queue] = counter_queue_name_map[queue]
 +            queue_oid = counter_queue_name_map[queue]
 +            port_oid = get_queue_port(queue_oid)
-+            # Skip a queue whose port or index is no longer in COUNTERS_DB.
-+            if port_oid not in self.port_name_map or self.get_queue_index(queue_oid) is None:
++            # DPB may leave a name-map entry that resolves to a port which has
++            # already been removed.  That is the only case we skip.
++            if port_oid not in self.port_name_map:
++                stale_counter_entries += 1
 +                continue
 +            port = self.port_name_map[port_oid]
 +            queue_type = get_queue_type(queue_oid)
@@ -137,7 +67,7 @@ index d47c1ab..7df70c4 100755
  
          # Get PGs for each port
          counter_pg_name_map = self.db.get_all(self.db.COUNTERS_DB, COUNTERS_PG_NAME_MAP)
-@@ -170,8 +163,13 @@ class Watermarkstat(object):
+@@ -170,8 +179,20 @@ class Watermarkstat(object):
              sys.exit(1)
  
          for pg in counter_pg_name_map:
@@ -145,51 +75,23 @@ index d47c1ab..7df70c4 100755
 -            self.port_pg_map[port][pg] = counter_pg_name_map[pg]
 +            pg_oid = counter_pg_name_map[pg]
 +            port_oid = get_pg_port(pg_oid)
-+            # DPB may leave a PG name/port/index entry for a removed port.
-+            if port_oid not in self.port_name_map or self.get_pg_index(pg_oid) is None:
++            # DPB may leave a PG name-map entry for a removed port.  Skip
++            # only that stale-port case; a live port's missing index is an
++            # error when the counter is rendered below.
++            if port_oid not in self.port_name_map:
++                stale_counter_entries += 1
 +                continue
 +            port = self.port_name_map[port_oid]
 +            self.port_pg_map[port][pg] = pg_oid
++
++        if stale_counter_entries:
++            print("Warning: skipped {} counter map entries for removed port OIDs".format(
++                stale_counter_entries), file=sys.stderr)
  
          # Get all buffer pools
          self.buffer_pool_name_to_oid_map = self.db.get_all(self.db.COUNTERS_DB, COUNTERS_BUFFER_POOL_NAME_MAP)
-@@ -214,20 +212,10 @@ class Watermarkstat(object):
-         }
- 
-     def get_queue_index(self, table_id):
--        queue_index = self.db.get(self.db.COUNTERS_DB, COUNTERS_QUEUE_INDEX_MAP, table_id)
--        if queue_index is None:
--            print("Queue index is not available in table '{}'".format(table_id), file=sys.stderr)
--            sys.exit(1)
--
--        return queue_index
-+        return self.db.get(self.db.COUNTERS_DB, COUNTERS_QUEUE_INDEX_MAP, table_id)
- 
-     def get_pg_index(self, table_id):
--        pg_index = self.db.get(self.db.COUNTERS_DB, COUNTERS_PG_INDEX_MAP, table_id)
--        if pg_index is None:
--            print("Priority group index is not available in table '{}'".format(table_id), file=sys.stderr)
--            sys.exit(1)
--
--        return pg_index
-+        return self.db.get(self.db.COUNTERS_DB, COUNTERS_PG_INDEX_MAP, table_id)
- 
-     def build_header(self, wm_type, counter_type):
-         if wm_type is None:
-@@ -274,7 +262,10 @@ class Watermarkstat(object):
- 
-         for name, obj_id in port_obj.items():
-             full_table_id = table_prefix + obj_id
--            idx = int(idx_func(obj_id))
-+            idx_value = idx_func(obj_id)
-+            if idx_value is None:
-+                continue
-+            idx = int(idx_value)
-             pos = self.header_idx_to_pos[idx]
-             counter_data = self.db.get(self.db.COUNTERS_DB, full_table_id, watermark)
-             if counter_data is None or counter_data == '':
 diff --git a/tests/pgdropstat_test.py b/tests/pgdropstat_test.py
-index 09e6dc5..2375594 100644
+index 09e6dc5..956b671 100644
 --- a/tests/pgdropstat_test.py
 +++ b/tests/pgdropstat_test.py
 @@ -1,3 +1,4 @@
@@ -222,29 +124,7 @@ index 09e6dc5..2375594 100644
      def test_show_pg_drop_pg_port_map(self, replace_counter_db3_file):
          runner = CliRunner()
  
-@@ -100,8 +119,9 @@ class TestPgDropstat(object):
-         assert result.exit_code == 1
-         print(result.exit_code)
- 
--        assert "Port is not available for oid" in result.output
--        print(result.exit_code)
-+        # Every PG has a stale port map entry, so no header can be built.
-+        assert result.output == "Header info is not available!\n"
-+        print(result.output)
- 
-     def test_show_pg_drop_pg_index_map(self, replace_counter_db4_file):
-         runner = CliRunner()
-@@ -110,7 +130,8 @@ class TestPgDropstat(object):
-         assert result.exit_code == 1
-         print(result.exit_code)
- 
--        assert "Priority group index is not available for oid" in result.output
-+        # Every PG has a stale index map entry, so no header can be built.
-+        assert result.output == "Header info is not available!\n"
-         print(result.output)
- 
-     def test_show_pg_drop_port_name_map(self, replace_counter_db_file):
-@@ -146,6 +167,14 @@ class TestPgDropstat(object):
+@@ -146,6 +165,14 @@ class TestPgDropstat(object):
      def test_show_pg_drop_show(self):
          self.executor(clear_before_show = False)
  
