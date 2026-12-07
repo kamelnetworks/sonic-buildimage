@@ -43,9 +43,6 @@ MAX_OUTLET = 30200
 MAX_INLET = 32000
 SPEED_TOLERANCE = 10
 
-IPMI_PSU_TARGET_SPEED_CMD = "0x3E {} {} 1 0x3B"   # IPMT_OEM_NETFN + 0x3E + {bus} + {8 bit address} + {read count} + 0x3B:PSU FAN SPEED REG
-PSU_I2C_BUS = "0x06"
-PSU_I2C_ADDR = ["0xB0", "0xB2"]    # PSU1 and PSU2 I2C ADDR
 PSU_FAN = "PSU{}_Fan"
 PSU_MAX_RPM = 26500
 
@@ -182,24 +179,23 @@ class Fan(FanBase):
 
             0   : when PWM mode is use
             pwm : when pwm mode is not use
+
+            A PSU fan is controlled by the PSU/BMC and has no settable
+            target. Report its actual speed, as the other Celestica platforms
+            do, so thermalctld does not compare it with a target of 0.
         """
+        if self.is_psu_fan:
+            return self.get_speed()
 
         elapsed = time.time() - self.refresh_target_speed_time
 
         if elapsed < FAN_TARGET_SPEED_INTERVAL:
             return self.target
 
-        if self.is_psu_fan == False:
-            get_target_speed_cmd = IPMI_FAN_TARGET_SPEED_CMD.format(FAN_TARGET_SPEED_REG[self.fan_tray_index]) #raw speed: 0-255
-            status, get_target_speed_res = self._api_helper.ipmi_raw(
-                IPMI_OEM_NETFN, get_target_speed_cmd)
-            target = int(round(float(int(get_target_speed_res, 16)) * 100 / 255))
-        else:
-            # TODO: This returns 0 always
-            get_target_speed_cmd = IPMI_PSU_TARGET_SPEED_CMD.format(PSU_I2C_BUS, PSU_I2C_ADDR[self.psu_index]) # raw speed: 0-100
-            status, get_target_speed_res = self._api_helper.ipmi_raw(
-                IPMI_OEM_NETFN, get_target_speed_cmd)
-            target = int(get_target_speed_res, 16)
+        get_target_speed_cmd = IPMI_FAN_TARGET_SPEED_CMD.format(FAN_TARGET_SPEED_REG[self.fan_tray_index]) #raw speed: 0-255
+        status, get_target_speed_res = self._api_helper.ipmi_raw(
+            IPMI_OEM_NETFN, get_target_speed_cmd)
+        target = int(round(float(int(get_target_speed_res, 16)) * 100 / 255))
 
         self.target = target
         self.refresh_target_speed_time = time.time()
