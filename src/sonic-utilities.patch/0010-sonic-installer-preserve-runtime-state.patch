@@ -1,25 +1,41 @@
-From 6ff97d507851f32ae1e6ebfba8e3633fe0b955c9 Mon Sep 17 00:00:00 2001
+From 310284cc8e7f3008b929da266e22568d3c2a87b0 Mon Sep 17 00:00:00 2001
 From: Christian Svensson <blue@cmd.nu>
 Date: Mon, 7 Dec 2026 17:57:42 +0000
 Subject: [PATCH] sonic-installer: preserve SSH host keys and mgmt MAC on image
  changes
 
-The SSH host keys and /etc/network/interfaces.d/eth0-mac are outside /etc/sonic, so config-setup's backup/first-boot migration does not carry them across sonic-installer install, set-default or set-next-boot. Copy them into the target image's overlay upperdir before boot, dropping any fresh-image host keys first so known_hosts keeps one fingerprint. Preserve file modes. Do not print key contents.
+The SSH host keys and /etc/network/interfaces.d/eth0-mac are outside /etc/sonic, so config-setup's backup/first-boot migration does not carry them across sonic-installer install, set-default or set-next-boot. Copy them into the target image's overlay upperdir before boot, dropping any fresh-image host keys first so known_hosts keeps one fingerprint, and remove a stale target eth0-mac when the running image has none. Preserve file modes without logging key contents.
+
+Create private key destinations with the source mode and write through that descriptor, rather than shutil.copy2's owner-only-then-chmod window that leaves a 0600 key briefly readable as 0644 under root's umask. The test records the destination mode before metadata is applied and requires it never to be more permissive than the source.
 
 The new image's installer script has the same logic because during an upgrade from an older image only the new image's installer payload is executed; this CLI change covers rollback/set-default and installs started from this image.
 ---
- sonic_installer/main.py       | 58 ++++++++++++++++++++++++++++++++++
- tests/test_sonic_installer.py | 59 +++++++++++++++++++++++++++++++++++
- 2 files changed, 117 insertions(+)
+ sonic_installer/main.py       | 78 +++++++++++++++++++++++++++++
+ tests/test_sonic_installer.py | 94 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 172 insertions(+)
 
 diff --git a/sonic_installer/main.py b/sonic_installer/main.py
-index ed890e5d..7df07087 100644
+index ed890e5d..2e59b6af 100644
 --- a/sonic_installer/main.py
 +++ b/sonic_installer/main.py
-@@ -313,6 +313,61 @@ def update_sonic_environment(bootloader, binary_image_version):
+@@ -313,6 +313,81 @@ def update_sonic_environment(bootloader, binary_image_version):
              umount(new_image_mount)
  
  
++def _copy_state_file(source, target):
++    """Copy a file without ever creating the destination more permissively.
++
++    shutil.copy2() opens the destination with the process umask (022 for root),
++    so a 0600 private key is briefly 0644 and can be opened by a local user.
++    Create it with the source mode before writing, then copy metadata.
++    """
++    source_mode = os.stat(source).st_mode & 0o777
++    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, source_mode)
++    with os.fdopen(fd, "wb") as dst, open(source, "rb") as src:
++        shutil.copyfileobj(src, dst)
++    shutil.copystat(source, target)
++
++
 +def preserve_image_runtime_state(bootloader, image, source_root="/"):
 +    """Copy identity state that config-setup does not carry into an image.
 +
@@ -52,20 +68,26 @@ index ed890e5d..7df07087 100644
 +                    if name.startswith("ssh_host_"):
 +                        os.remove(os.path.join(target_ssh, name))
 +                for name in host_keys:
-+                    shutil.copy2(os.path.join(source_ssh, name),
-+                                 os.path.join(target_ssh, name))
++                    _copy_state_file(os.path.join(source_ssh, name),
++                                     os.path.join(target_ssh, name))
 +                    copied += 1
 +
 +        source_mgmt_mac = os.path.join(source_root, "etc", "network",
 +                                       "interfaces.d", "eth0-mac")
++        target_mgmt_mac_dir = os.path.join(target_rw, "etc", "network",
++                                           "interfaces.d")
++        target_mgmt_mac = os.path.join(target_mgmt_mac_dir, "eth0-mac")
 +        if os.path.isfile(source_mgmt_mac):
-+            target_mgmt_mac_dir = os.path.join(target_rw, "etc", "network",
-+                                               "interfaces.d")
 +            os.makedirs(target_mgmt_mac_dir, exist_ok=True)
-+            shutil.copy2(source_mgmt_mac,
-+                         os.path.join(target_mgmt_mac_dir, "eth0-mac"))
++            _copy_state_file(source_mgmt_mac, target_mgmt_mac)
 +            copied += 1
++        elif os.path.isfile(target_mgmt_mac):
++            # An operator removed the override on the running image. Do not
++            # resurrect an older target image's stale MAC on rollback.
++            os.remove(target_mgmt_mac)
 +    except OSError as err:
++        # Unlike install.sh, set-default/set-next-boot must not fail after the
++        # boot target was chosen; first boot can regenerate missing keys.
 +        echo_and_log("Warning: failed to preserve runtime state for {}: {}".format(image, err),
 +                     LOG_WARN, fg="yellow")
 +        return 0
@@ -78,7 +100,7 @@ index ed890e5d..7df07087 100644
  def get_docker_opts():
      """ Get options dockerd is started with """
      with open("/var/run/docker.pid") as pid_file:
-@@ -675,6 +730,7 @@ def install(url, force, skip_platform_check=False, skip_migration=False, skip_pa
+@@ -675,6 +750,7 @@ def install(url, force, skip_platform_check=False, skip_migration=False, skip_pa
              run_command(['config-setup', 'backup'])
  
          update_sonic_environment(bootloader, binary_image_version)
@@ -86,7 +108,7 @@ index ed890e5d..7df07087 100644
  
          if not bootloader.supports_package_migration(binary_image_version) and not skip_package_migration:
              echo_and_log("Warning: SONiC package migration is not supported for this bootloader/image", fg="yellow")
-@@ -719,6 +775,7 @@ def set_default(image):
+@@ -719,6 +795,7 @@ def set_default(image):
      if image not in bootloader.get_installed_images():
          echo_and_log('Error: Image does not exist', LOG_ERR)
          raise click.Abort()
@@ -94,7 +116,7 @@ index ed890e5d..7df07087 100644
      bootloader.set_default_image(image)
  
  
-@@ -735,6 +792,7 @@ def set_next_boot(image):
+@@ -735,6 +812,7 @@ def set_next_boot(image):
      if image not in bootloader.get_installed_images():
          echo_and_log('Error: Image does not exist', LOG_ERR)
          sys.exit(1)
@@ -103,10 +125,13 @@ index ed890e5d..7df07087 100644
  
  # Set fips for image
 diff --git a/tests/test_sonic_installer.py b/tests/test_sonic_installer.py
-index 8829a571..da414905 100644
+index 8829a571..d4851f92 100644
 --- a/tests/test_sonic_installer.py
 +++ b/tests/test_sonic_installer.py
-@@ -3,6 +3,7 @@ import sys
+@@ -1,8 +1,10 @@
+ import os
++import shutil
+ import sys
  import pytest
  from contextlib import contextmanager
  from sonic_installer.main import (
@@ -114,11 +139,11 @@ index 8829a571..da414905 100644
      sonic_installer,
      SWAP_MEM_SIZE_DEFAULT,
      TOTAL_MEM_THRESHOLD_DEFAULT,
-@@ -18,6 +19,64 @@ def test_run_command():
+@@ -18,6 +20,98 @@ def test_run_command():
      assert e.value.code == 6
  
  
-+def test_preserve_image_runtime_state(tmp_path):
++def test_preserve_image_runtime_state(tmp_path, monkeypatch):
 +    source_root = tmp_path / "running"
 +    source_ssh = source_root / "etc" / "ssh"
 +    source_mgmt = source_root / "etc" / "network" / "interfaces.d"
@@ -145,10 +170,24 @@ index 8829a571..da414905 100644
 +    bootloader.get_current_image = Mock(return_value="SONiC-OS-202611")
 +    bootloader.get_image_path = Mock(return_value=str(target_image))
 +
++    copy_modes = []
++    real_copystat = shutil.copystat
++
++    def record_modes(source, target):
++        source_mode = os.stat(source).st_mode & 0o777
++        target_mode = os.stat(target).st_mode & 0o777
++        copy_modes.append((source_mode, target_mode))
++        real_copystat(source, target)
++
++    monkeypatch.setattr(shutil, "copystat", record_modes)
++
 +    copied = preserve_image_runtime_state(
 +        bootloader, "SONiC-OS-202411", source_root=str(source_root))
 +
 +    assert copied == 3
++    assert copy_modes
++    for source_mode, target_mode in copy_modes:
++        assert target_mode & ~source_mode == 0
 +    assert (target_ssh / "ssh_host_ed25519_key").read_text() == "test-private-key\n"
 +    assert (target_ssh / "ssh_host_ed25519_key.pub").read_text() == "ssh-ed25519 AAAATEST\n"
 +    assert not (target_ssh / "ssh_host_rsa_key").exists()
@@ -156,6 +195,26 @@ index 8829a571..da414905 100644
 +        "hwaddress ether 02:00:00:00:00:01\n"
 +    assert (target_ssh / "ssh_host_ed25519_key").stat().st_mode & 0o777 == 0o600
 +    assert (target_ssh / "ssh_host_ed25519_key.pub").stat().st_mode & 0o777 == 0o644
++
++
++def test_preserve_image_runtime_state_removes_stale_mgmt_mac(tmp_path):
++    source_root = tmp_path / "running"
++    source_root.mkdir()
++
++    target_image = tmp_path / "image-SONiC-OS-202411"
++    target_mgmt = target_image / "rw" / "etc" / "network" / "interfaces.d"
++    target_mgmt.mkdir(parents=True)
++    (target_mgmt / "eth0-mac").write_text("hwaddress ether 02:00:00:00:00:99\n")
++
++    bootloader = Mock()
++    bootloader.get_current_image = Mock(return_value="SONiC-OS-202611")
++    bootloader.get_image_path = Mock(return_value=str(target_image))
++
++    copied = preserve_image_runtime_state(
++        bootloader, "SONiC-OS-202411", source_root=str(source_root))
++
++    assert copied == 0
++    assert not (target_mgmt / "eth0-mac").exists()
 +
 +
 +def test_preserve_image_runtime_state_skips_current_image(tmp_path):

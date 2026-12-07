@@ -42,11 +42,16 @@ preserve_sonic_state()
     fi
 
     source_mgmt_mac="$source_root/etc/network/interfaces.d/eth0-mac"
+    target_mgmt_mac="$target_rw/etc/network/interfaces.d/eth0-mac"
     if [ -f "$source_mgmt_mac" ]; then
         echo "Preserving the management MAC override in the new image"
         mkdir -p "$target_rw/etc/network/interfaces.d" || return 1
-        cp -p "$source_mgmt_mac" "$target_rw/etc/network/interfaces.d/" || return 1
+        cp -p "$source_mgmt_mac" "$target_mgmt_mac" || return 1
         copied=$((copied + 1))
+    elif [ -f "$target_mgmt_mac" ]; then
+        # The operator removed the override on the running image; do not
+        # resurrect it from a stale target overlay.
+        rm -f "$target_mgmt_mac" || return 1
     fi
 
     if [ "$copied" -eq 0 ]; then

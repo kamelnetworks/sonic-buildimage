@@ -100,6 +100,7 @@ tests/test_sonic_utilities_patch.py exercises exact, extra-port, missing and
 ambiguous matches with mock DBs, and guards that it stays wired into
 common_migration_ops. Keep it after the other patches when resolving series
 conflicts.
+
 0010 makes sonic-installer carry the SSH host keys and the management MAC
 override across image changes (#280, #282). Both files live outside /etc/sonic,
 so config-setup's backup/first-boot migration does not see them. install,

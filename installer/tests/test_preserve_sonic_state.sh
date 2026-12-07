@@ -38,9 +38,15 @@ cmp "$source_root/etc/network/interfaces.d/eth0-mac" \
 [ "$(stat -c %a "$target_rw/etc/ssh/ssh_host_ed25519_key.pub")" = 644 ]
 [ "$(stat -c %a "$target_rw/etc/network/interfaces.d/eth0-mac")" = 644 ]
 
-# With no state in the source root nothing is created.
+# With no state in the source root nothing is created, but a stale target
+# MAC override is removed.
 empty_source="$tmp/empty"
 mkdir -p "$empty_source"
+stale_mac_dir="$tmp/stale-image/rw/etc/network/interfaces.d"
+mkdir -p "$stale_mac_dir"
+printf 'hwaddress ether 02:00:00:00:00:99\n' > "$stale_mac_dir/eth0-mac"
+preserve_sonic_state "$tmp/stale-image/rw" "$empty_source"
+[ ! -e "$stale_mac_dir/eth0-mac" ]
 preserve_sonic_state "$tmp/empty-image/rw" "$empty_source"
 [ ! -e "$tmp/empty-image/rw" ]
 
