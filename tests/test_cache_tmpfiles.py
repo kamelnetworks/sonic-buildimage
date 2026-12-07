@@ -51,12 +51,15 @@ def get_restore_permissions_function():
 def test_warm_boot_restores_root_owned_shared_cache(tmp_path):
     text = FINALIZER.read_text()
     assert 'chown -R admin:admin /tmp/cache' not in text
+    assert 'chmod 0777' not in text
 
     cache = tmp_path / 'cache'
-    app = cache / 'portstat'
-    (app / '1000').mkdir(parents=True)
-    (app / '1001-tag').mkdir()
-    (app / 'not-a-uid').mkdir()
+    user_1000 = cache / '1000'
+    user_1001 = cache / '1001-tag'
+    legacy = cache / 'portstat'
+    for path in (user_1000 / 'portstat', user_1001 / 'portstat',
+                 legacy / '1000', legacy / 'not-a-uid'):
+        path.mkdir(parents=True)
 
     # find -exec runs chown through PATH, so a shim records both direct and
     # recursive ownership changes without needing root in the test.
@@ -79,9 +82,11 @@ def test_warm_boot_restores_root_owned_shared_cache(tmp_path):
 
     calls = log.read_text().splitlines()
     assert 'root:root {}'.format(cache) in calls
-    assert 'root:root {}'.format(app) in calls
-    assert '-R 1000 {}'.format(app / '1000') in calls
-    assert '-R 1001 {}'.format(app / '1001-tag') in calls
+    assert '-R 1000 {}'.format(user_1000) in calls
+    assert '-R 1001 {}'.format(user_1001) in calls
+    assert '-R root:root {}'.format(legacy) in calls
     assert not any('not-a-uid' in call for call in calls)
     assert (cache.stat().st_mode & 0o7777) == 0o1777
-    assert (app.stat().st_mode & 0o7777) == 0o777
+    for path in (user_1000, user_1001, legacy):
+        assert (path.stat().st_mode & 0o7777) == 0o700
+        assert (path / 'portstat').exists() or (path / '1000').exists()

@@ -1,10 +1,10 @@
 diff --git a/tests/usercache_test.py b/tests/usercache_test.py
 new file mode 100644
-index 0000000..bd51ec2
+index 0000000..ba77efb
 --- /dev/null
 +++ b/tests/usercache_test.py
-@@ -0,0 +1,53 @@
-+"""Shared UserCache permissions (buildimage #260)."""
+@@ -0,0 +1,119 @@
++"""UserCache trust boundary and permissions (buildimage #260)."""
 +import os
 +import stat
 +
@@ -12,88 +12,321 @@ index 0000000..bd51ec2
 +
 +
 +def mode(path):
-+    return stat.S_IMODE(os.stat(path).st_mode)
++    return stat.S_IMODE(os.lstat(path).st_mode)
 +
 +
-+def test_cache_root_and_app_directory_are_shared(tmp_path, monkeypatch):
++def test_cache_uses_user_directory_as_trust_boundary(tmp_path, monkeypatch):
 +    cache_root = tmp_path / 'cache'
++    uid = os.getuid()
 +    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
-+    monkeypatch.setattr(os, 'getuid', lambda: 1000)
 +
 +    cache = UserCache('portstat')
 +
-+    assert cache.get_directory() == str(cache_root / 'portstat' / '1000')
++    user_dir = cache_root / str(uid)
++    app_dir = user_dir / 'portstat'
++    assert cache.get_directory() == str(app_dir)
 +    assert mode(cache_root) == 0o1777
-+    assert mode(cache_root / 'portstat') == 0o777
-+    assert (cache_root / 'portstat' / '1000').is_dir()
++    assert mode(user_dir) == 0o700
++    assert mode(app_dir) == 0o700
++    assert mode(cache_root) == 0o1777
++    assert mode(user_dir) & (stat.S_IWGRP | stat.S_IWOTH) == 0
++    assert mode(app_dir) & (stat.S_IWGRP | stat.S_IWOTH) == 0
 +
 +
-+def test_restrictive_shared_directories_are_repaired(tmp_path, monkeypatch):
++def test_tagged_and_untagged_users_get_separate_directories(tmp_path, monkeypatch):
 +    cache_root = tmp_path / 'cache'
-+    app_dir = cache_root / 'portstat'
-+    app_dir.mkdir(parents=True)
++    uid = os.getuid()
++    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
++
++    untagged = UserCache('portstat')
++    tagged = UserCache('portstat', tag='clear')
++
++    assert untagged.get_directory() == str(cache_root / str(uid) / 'portstat')
++    assert tagged.get_directory() == str(cache_root / f'{uid}-clear' / 'portstat')
++    assert os.path.isdir(untagged.get_directory())
++    assert os.path.isdir(tagged.get_directory())
++
++
++def test_restrictive_shared_root_is_repaired(tmp_path, monkeypatch):
++    cache_root = tmp_path / 'cache'
++    cache_root.mkdir()
 +    os.chmod(cache_root, 0o755)
-+    os.chmod(app_dir, 0o755)
++    uid = os.getuid()
 +    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
-+    monkeypatch.setattr(os, 'getuid', lambda: 1001)
 +
 +    cache = UserCache('portstat')
 +
-+    assert cache.get_directory() == str(app_dir / '1001')
++    assert cache.get_directory() == str(cache_root / str(uid) / 'portstat')
 +    assert mode(cache_root) == 0o1777
-+    assert mode(app_dir) == 0o777
-+    assert (app_dir / '1001').is_dir()
++    assert mode(cache_root / str(uid)) == 0o700
 +
 +
-+def test_users_get_separate_cache_directories(tmp_path, monkeypatch):
++def test_other_uid_precreating_user_dir_forces_private_fallback(tmp_path, monkeypatch):
 +    cache_root = tmp_path / 'cache'
++    cache_root.mkdir()
++    os.chmod(cache_root, 0o1777)
++    actual_uid = os.getuid()
++    other_uid = actual_uid + 1000
++    other_dir = cache_root / str(other_uid)
++    other_dir.mkdir()
++
++    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
++    monkeypatch.setattr(os, 'getuid', lambda: other_uid)
++
++    cache = UserCache('portstat')
++
++    assert not cache.get_directory().startswith(str(cache_root))
++    assert mode(cache.get_directory()) == 0o700
++    assert other_dir.is_dir()
++
++
++def test_symlink_in_place_of_user_dir_forces_private_fallback(tmp_path, monkeypatch):
++    cache_root = tmp_path / 'cache'
++    cache_root.mkdir()
++    os.chmod(cache_root, 0o1777)
++    victim = tmp_path / 'victim'
++    victim.mkdir()
++    uid = os.getuid()
++    user_dir = cache_root / str(uid)
++    os.symlink(victim, user_dir)
++
 +    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
 +
-+    monkeypatch.setattr(os, 'getuid', lambda: 1000)
-+    first = UserCache('portstat')
-+    monkeypatch.setattr(os, 'getuid', lambda: 1001)
-+    second = UserCache('portstat')
++    cache = UserCache('portstat')
 +
-+    assert first.get_directory() != second.get_directory()
-+    assert os.path.isdir(first.get_directory())
-+    assert os.path.isdir(second.get_directory())
++    assert not cache.get_directory().startswith(str(cache_root))
++    assert mode(cache.get_directory()) == 0o700
++    assert os.path.islink(user_dir)
++    assert victim.is_dir()
++
++
++def test_symlinked_cache_file_is_not_followed(tmp_path, monkeypatch):
++    cache_root = tmp_path / 'cache'
++    cache_root.mkdir()
++    os.chmod(cache_root, 0o1777)
++    actual_uid = os.getuid()
++    other_uid = actual_uid + 1000
++    app_dir = cache_root / str(other_uid) / 'portstat'
++    app_dir.mkdir(parents=True)
++    victim = tmp_path / 'root-owned-file'
++    victim.write_text('keep me')
++    os.symlink(victim, app_dir / 'cachefile')
++
++    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
++    monkeypatch.setattr(os, 'getuid', lambda: other_uid)
++
++    cache = UserCache('portstat')
++    cache_file = os.path.join(cache.get_directory(), 'cachefile')
++    with open(cache_file, 'w') as f:
++        f.write('new cache')
++
++    assert not os.path.islink(cache_file)
++    assert victim.read_text() == 'keep me'
++    assert not cache.get_directory().startswith(str(cache_root))
 diff --git a/utilities_common/cli.py b/utilities_common/cli.py
-index c053816..4b119bf 100644
+index c053816..f803195 100644
 --- a/utilities_common/cli.py
 +++ b/utilities_common/cli.py
-@@ -945,13 +945,34 @@ class UserCache:
+@@ -2,9 +2,11 @@ import configparser
+ import datetime
+ import os
+ import re
++import stat
+ import subprocess
+ import sys
+ import shutil
++import tempfile
  
-         prev_umask = os.umask(0)
-         try:
--            os.makedirs(self.cache_directory_app, exist_ok=True)
-+            # /tmp/cache is shared by every CLI user.  A root-owned sticky,
-+            # world-writable directory lets each user create their app
-+            # directory; app directories stay world-writable so every user can
-+            # create their own <uid>[-tag] child even when another user ran the
-+            # command first.
-+            os.makedirs(cache_dir, mode=0o1777, exist_ok=True)
-+            self._set_shared_directory_mode(cache_dir, 0o1777)
-+            os.makedirs(self.cache_directory_app, mode=0o777, exist_ok=True)
-+            self._set_shared_directory_mode(self.cache_directory_app, 0o777)
-         finally:
-             os.umask(prev_umask)
- 
-         self.cache_directory = os.path.join(self.cache_directory_app, self.cache_directory_suffix)
-         os.makedirs(self.cache_directory, exist_ok=True)
- 
-+    @staticmethod
-+    def _set_shared_directory_mode(path, mode):
-+        """Repair a shared cache directory left with a restrictive mode.
+ import click
+ import json
+@@ -937,20 +939,147 @@ class UserCache:
+             tag (str): Tag the user cache. Different tags correspond
+              to different cache directories even for the same user.
+         """
+-        cache_dir = os.environ.get("SONIC_CLI_CACHE_DIR", self.CACHE_DIR)
++        self.cache_dir = os.environ.get("SONIC_CLI_CACHE_DIR", self.CACHE_DIR)
+         self.uid = os.getuid()
+         self.app_name = os.path.basename(sys.argv[0]) if app_name is None else app_name
+         self.cache_directory_suffix = str(self.uid) if tag is None else f"{self.uid}-{tag}"
+-        self.cache_directory_app = os.path.join(cache_dir, self.app_name)
++        self.cache_directory_app = None
++        self.cache_directory = None
++        self._fallback_directory = None
 +
-+        An older boot or an older UserCache could leave /tmp/cache or an app
-+        directory as 0755.  The owner can still repair it; another user cannot,
-+        and boot/finalize-warmboot create it with the shared modes instead.
++        if not self._prepare_cache_root(self.cache_dir):
++            self._use_fallback()
++            return
++
++        # The per-user directory directly under the sticky cache root is the
++        # trust boundary.  Nothing below it can be replaced by another user.
++        user_directory = os.path.join(self.cache_dir, self.cache_directory_suffix)
++        if not self._prepare_private_directory(user_directory):
++            self._use_fallback()
++            return
++
++        app_directory = os.path.join(user_directory, self.app_name)
++        if not self._prepare_private_directory(app_directory):
++            self._use_fallback()
++            return
++
++        self.cache_directory_app = app_directory
++        self.cache_directory = app_directory
++
++    @staticmethod
++    def _check_directory(path, uid):
++        """Return True/False for a trusted directory, None if it is absent.
++
++        A cache directory is trusted only when it is a real directory (not a
++        symlink), belongs to the caller, and has no group/other write bits.
 +        """
 +        try:
-+            os.chmod(path, mode)
++            st = os.lstat(path)
++        except FileNotFoundError:
++            return None
 +        except OSError:
-+            pass
++            return False
 +
++        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
++            return False
++        if st.st_uid != uid:
++            return False
++        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
++            return False
++        return True
+ 
+-        prev_umask = os.umask(0)
++    @staticmethod
++    def _remove_path(path):
+         try:
+-            os.makedirs(self.cache_directory_app, exist_ok=True)
+-        finally:
+-            os.umask(prev_umask)
++            st = os.lstat(path)
++        except FileNotFoundError:
++            return
++        except OSError:
++            return
++
++        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
++            shutil.rmtree(path, ignore_errors=True)
++        else:
++            try:
++                os.unlink(path)
++            except FileNotFoundError:
++                pass
+ 
+-        self.cache_directory = os.path.join(self.cache_directory_app, self.cache_directory_suffix)
+-        os.makedirs(self.cache_directory, exist_ok=True)
++    def _prepare_cache_root(self, cache_dir):
++        """Create the root-owned sticky shared cache root."""
++        try:
++            os.makedirs(cache_dir, mode=0o1777, exist_ok=True)
++            st = os.lstat(cache_dir)
++        except OSError:
++            return False
++
++        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
++            if self.uid != 0:
++                return False
++            self._remove_path(cache_dir)
++            try:
++                os.makedirs(cache_dir, mode=0o1777)
++                st = os.lstat(cache_dir)
++            except OSError:
++                return False
++
++        if st.st_uid in (0, self.uid):
++            try:
++                os.chmod(cache_dir, 0o1777)
++            except OSError:
++                return False
++        elif not ((st.st_mode & stat.S_IWOTH) and (st.st_mode & stat.S_ISVTX)):
++            return False
++
++        return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)
++
++    def _prepare_private_directory(self, path):
++        """Create or validate a non-shared directory owned by the caller."""
++        trusted = self._check_directory(path, self.uid)
++
++        if trusted is None:
++            try:
++                os.mkdir(path, 0o700)
++            except FileExistsError:
++                trusted = self._check_directory(path, self.uid)
++                if trusted is not True:
++                    if self.uid != 0:
++                        return False
++                    self._remove_path(path)
++                    try:
++                        os.mkdir(path, 0o700)
++                    except OSError:
++                        return False
++            except OSError:
++                return False
++        elif trusted:
++            try:
++                os.chmod(path, 0o700)
++            except OSError:
++                return False
++            return True
++        else:
++            # A symlink, another user's directory, or a writable-by-others
++            # directory must never be used.  Root can recreate it; a normal
++            # user falls back to a private temporary directory.
++            if self.uid != 0:
++                return False
++            self._remove_path(path)
++            try:
++                os.mkdir(path, 0o700)
++            except OSError:
++                return False
++
++        try:
++            os.chmod(path, 0o700)
++        except OSError:
++            return False
++        return self._check_directory(path, self.uid) is True
++
++    def _use_fallback(self):
++        self._fallback_directory = tempfile.mkdtemp(prefix="sonic-{}-".format(self.app_name))
++        self.cache_directory_app = self._fallback_directory
++        self.cache_directory = self._fallback_directory
+ 
      def get_directory(self):
          """ Return the cache directory path """
-         return self.cache_directory
+@@ -958,8 +1087,32 @@ class UserCache:
+ 
+     def remove(self):
+         """ Remove the content of the cache directory """
+-        shutil.rmtree(self.cache_directory)
++        self._remove_path(self.cache_directory)
+ 
+     def remove_all(self):
+         """ Remove the content of the cache for all users """
+-        shutil.rmtree(self.cache_directory_app)
++        if self._fallback_directory is not None:
++            self._remove_path(self._fallback_directory)
++            return
++
++        try:
++            entries = os.listdir(self.cache_dir)
++        except OSError:
++            return
++
++        for entry in entries:
++            path = os.path.join(self.cache_dir, entry)
++            st = None
++            try:
++                st = os.lstat(path)
++            except OSError:
++                continue
++            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
++                continue
++
++            # Remove the app from every per-user directory, and also clean up
++            # the legacy /tmp/cache/<app>/<uid> layout.
++            if entry == self.app_name:
++                self._remove_path(path)
++            elif re.match(r'^\d+(-.*)?$', entry):
++                self._remove_path(os.path.join(path, self.app_name))
