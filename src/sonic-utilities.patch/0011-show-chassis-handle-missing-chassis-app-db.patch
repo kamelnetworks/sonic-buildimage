@@ -1,0 +1,215 @@
+diff --git a/scripts/voqutil b/scripts/voqutil
+index 0f1fe18..c99565e 100755
+--- a/scripts/voqutil
++++ b/scripts/voqutil
+@@ -40,6 +40,8 @@ SYSTEM_PORT_SPEED = "speed"
+ SYSTEM_PORT_SWITCH_ID = "switch_id"
+ SYSTEM_PORT_OPER_STATUS = "oper_status"
+ 
++CHASSIS_APP_DB = 'CHASSIS_APP_DB'
++
+ SYSTEM_NEIGH_TABLE_PREFIX = swsscommon.CHASSIS_APP_SYSTEM_NEIGH_TABLE_NAME + "|"
+ SYSTEM_NEIGH_MAC = "neigh"
+ SYSTEM_NEIGH_ENCAP_INDEX = "encap_index"
+@@ -125,11 +127,25 @@ def port_oper_speed_get(db, system_port_name):
+     return '{}G'.format(oper_speed[:-3])
+ 
+ 
++def chassis_app_db_available(chassis_app_db):
++    """Return whether the database config exposes CHASSIS_APP_DB.
++
++    The chassis databases are removed from database_config.json on platforms
++    that are not a VOQ chassis, so the connector has no CHASSIS_APP_DB
++    attribute there.  Do not use that attribute for the check: a real
++    SonicV2Connector only gets it when the database is configured.
++    """
++    try:
++        return CHASSIS_APP_DB in chassis_app_db.get_db_list()
++    except AttributeError:
++        return hasattr(chassis_app_db, CHASSIS_APP_DB)
++
++
+ def chassis_app_db_keys_get_system_neigh(chassis_app_db):
+     """
+     Get CHASSIS_APP_DB SYSTEM_NEIGH table Keys
+     """
+-    system_neigh_keys = chassis_app_db.keys(chassis_app_db.CHASSIS_APP_DB, SYSTEM_NEIGH_TABLE_PREFIX+"*")
++    system_neigh_keys = chassis_app_db.keys(CHASSIS_APP_DB, SYSTEM_NEIGH_TABLE_PREFIX+"*")
+ 
+     return system_neigh_keys
+ 
+@@ -138,7 +154,7 @@ def chassis_app_db_system_neigh_status_get(chassis_app_db, system_neigh_name, st
+     Get the system neigh status
+     """
+     full_table_id = SYSTEM_NEIGH_TABLE_PREFIX + system_neigh_name
+-    status = chassis_app_db.get(chassis_app_db.CHASSIS_APP_DB, full_table_id, status_type)
++    status = chassis_app_db.get(CHASSIS_APP_DB, full_table_id, status_type)
+     if status is None:
+         return "N/A"
+     return status
+@@ -148,9 +164,9 @@ def chassis_app_db_keys_get_system_lag(chassis_app_db, system_lag_name):
+     Get CHASSIS_APP_DB SYSTEM_LAG_TABLE Keys
+     """
+     if system_lag_name is None or system_lag_name == "":
+-        chassis_app_db_keys = chassis_app_db.keys(chassis_app_db.CHASSIS_APP_DB, SYSTEM_LAG_TABLE_PREFIX+"*")
++        chassis_app_db_keys = chassis_app_db.keys(CHASSIS_APP_DB, SYSTEM_LAG_TABLE_PREFIX+"*")
+     else:
+-        chassis_app_db_keys = chassis_app_db.keys(chassis_app_db.CHASSIS_APP_DB, SYSTEM_LAG_TABLE_PREFIX+"%s" % system_lag_name)
++        chassis_app_db_keys = chassis_app_db.keys(CHASSIS_APP_DB, SYSTEM_LAG_TABLE_PREFIX+"%s" % system_lag_name)
+ 
+     return chassis_app_db_keys
+ 
+@@ -159,7 +175,7 @@ def chassis_app_db_system_lag_status_get(chassis_app_db, system_lag_name, status
+     Get the system lag status
+     """
+     full_table_id = SYSTEM_LAG_TABLE_PREFIX + system_lag_name
+-    status = chassis_app_db.get(chassis_app_db.CHASSIS_APP_DB, full_table_id, status_type)
++    status = chassis_app_db.get(CHASSIS_APP_DB, full_table_id, status_type)
+     if status is None:
+         return "N/A"
+     return status
+@@ -169,11 +185,11 @@ def chassis_app_db_keys_get_system_lag_member(chassis_app_db, system_lag_name, s
+     Get CHASSIS_APP_DB SYSTEM_LAG_MEMBER_TABLE Keys for a given system lag
+     """
+     if system_lag_name is None or system_lag_name == "":
+-        chassis_app_db_keys = chassis_app_db.keys(chassis_app_db.CHASSIS_APP_DB, SYSTEM_LAG_MEMBER_TABLE_PREFIX+"*")
++        chassis_app_db_keys = chassis_app_db.keys(CHASSIS_APP_DB, SYSTEM_LAG_MEMBER_TABLE_PREFIX+"*")
+     elif system_lag_member_name is None or system_lag_member_name == "":
+-        chassis_app_db_keys = chassis_app_db.keys(chassis_app_db.CHASSIS_APP_DB, SYSTEM_LAG_MEMBER_TABLE_PREFIX+"%s*" % system_lag_name)
++        chassis_app_db_keys = chassis_app_db.keys(CHASSIS_APP_DB, SYSTEM_LAG_MEMBER_TABLE_PREFIX+"%s*" % system_lag_name)
+     else:
+-        chassis_app_db_keys = chassis_app_db.keys(chassis_app_db.CHASSIS_APP_DB, SYSTEM_LAG_MEMBER_TABLE_PREFIX+"%s:%s" % system_lag_name, system_lag_member_name)
++        chassis_app_db_keys = chassis_app_db.keys(CHASSIS_APP_DB, SYSTEM_LAG_MEMBER_TABLE_PREFIX+"%s:%s" % system_lag_name, system_lag_member_name)
+ 
+     return chassis_app_db_keys
+ 
+@@ -248,11 +264,17 @@ class SystemNeighStatus(object):
+         self.ipaddress = ipaddress
+         self.asicname = asicname
+         self.table = []
++        self.chassis_app_db_available = True
+ 
+     def display_systemneigh_status(self):
+ 
+         self.get_systemneigh_status()
+ 
++        if not self.chassis_app_db_available:
++            print("System neighbors are not supported on this platform: "
++                  "CHASSIS_APP_DB is not available")
++            return
++
+         # Sorting and tabulating the result table.
+         sorted_table = natsorted(self.table)
+         print(tabulate(sorted_table, header_system_neigh, tablefmt="simple", stralign='right'))
+@@ -289,7 +311,16 @@ class SystemNeighStatus(object):
+ 
+     def get_systemneigh_status(self):
+         self.db = swsscommon.SonicV2Connector(use_unix_socket_path=False)
+-        self.db.connect(self.db.CHASSIS_APP_DB, False)
++        self.chassis_app_db_available = chassis_app_db_available(self.db)
++        if not self.chassis_app_db_available:
++            self.chassis_app_db_keys_system_neigh = []
++            return
++        try:
++            self.db.connect(CHASSIS_APP_DB, False)
++        except Exception:
++            self.chassis_app_db_available = False
++            self.chassis_app_db_keys_system_neigh = []
++            return
+         self.chassis_app_db_keys_system_neigh = chassis_app_db_keys_get_system_neigh(self.db)
+         if self.chassis_app_db_keys_system_neigh:
+             self.table += self.generate_systemneigh_status()
+@@ -313,9 +344,14 @@ class SystemLagStatus(object):
+         self.asicname = asicname
+         self.hostname = hostname
+         self.table = []
++        self.chassis_app_db_available = True
+ 
+     def display_systemlag_status(self):
+         self.get_systemlag_status()
++        if not self.chassis_app_db_available:
++            print("System LAGs are not supported on this platform: "
++                  "CHASSIS_APP_DB is not available")
++            return
+         sorted_table = natsorted(self.table)
+         print(tabulate(sorted_table,
+                        header_system_lag,
+@@ -357,7 +393,16 @@ class SystemLagStatus(object):
+ 
+     def get_systemlag_status(self):
+         self.db = swsscommon.SonicV2Connector(use_unix_socket_path=False)
+-        self.db.connect(self.db.CHASSIS_APP_DB, False)
++        self.chassis_app_db_available = chassis_app_db_available(self.db)
++        if not self.chassis_app_db_available:
++            self.chassis_app_db_keys_system_lag = []
++            return
++        try:
++            self.db.connect(CHASSIS_APP_DB, False)
++        except Exception:
++            self.chassis_app_db_available = False
++            self.chassis_app_db_keys_system_lag = []
++            return
+         self.chassis_app_db_keys_system_lag = chassis_app_db_keys_get_system_lag(self.db, None)
+         if self.chassis_app_db_keys_system_lag:
+             self.table += self.generate_systemlag_status()
+diff --git a/tests/voqutil_no_chassis_db_test.py b/tests/voqutil_no_chassis_db_test.py
+new file mode 100644
+index 0000000..82e2a1c
+--- /dev/null
++++ b/tests/voqutil_no_chassis_db_test.py
+@@ -0,0 +1,55 @@
++"""VOQ chassis commands on a platform without CHASSIS_APP_DB (buildimage #261)."""
++import importlib.machinery
++import importlib.util
++import os
++import sys
++
++import pytest
++
++
++def load_voqutil():
++    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'scripts', 'voqutil')
++    loader = importlib.machinery.SourceFileLoader('voqutil_no_chassis_db', path)
++    spec = importlib.util.spec_from_file_location('voqutil_no_chassis_db', path, loader=loader)
++    module = importlib.util.module_from_spec(spec)
++    loader.exec_module(module)
++    return module
++
++
++voqutil = load_voqutil()
++
++
++class NoChassisAppDbConnector:
++    """A real non-chassis database config has no CHASSIS_APP_DB."""
++
++    def __init__(self, *args, **kwargs):
++        pass
++
++    def get_db_list(self):
++        return ['APPL_DB', 'ASIC_DB', 'CONFIG_DB', 'STATE_DB']
++
++    def connect(self, db_name, retry_on=True):
++        raise AssertionError('must not connect to {}'.format(db_name))
++
++
++@pytest.fixture
++def no_chassis_app_db(monkeypatch):
++    monkeypatch.setattr(voqutil.swsscommon, 'SonicV2Connector',
++                        lambda *args, **kwargs: NoChassisAppDbConnector())
++
++
++@pytest.mark.parametrize('command, message', [
++    ('system_neighbors', 'System neighbors are not supported on this platform'),
++    ('system_lags', 'System LAGs are not supported on this platform'),
++])
++def test_missing_chassis_app_db_is_reported_without_traceback(no_chassis_app_db, capsys, command, message):
++    if command == 'system_neighbors':
++        status = voqutil.SystemNeighStatus(None, None)
++        status.display_systemneigh_status()
++    else:
++        status = voqutil.SystemLagStatus(None, None, None)
++        status.display_systemlag_status()
++
++    output = capsys.readouterr().out
++    assert message in output
++    assert 'CHASSIS_APP_DB is not available' in output

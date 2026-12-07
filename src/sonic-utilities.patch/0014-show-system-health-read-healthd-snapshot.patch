@@ -1,0 +1,175 @@
+diff --git a/show/system_health.py b/show/system_health.py
+index 0a8e193..80f888b 100644
+--- a/show/system_health.py
++++ b/show/system_health.py
+@@ -1,5 +1,7 @@
++import json
+ import os
+ import sys
++from types import SimpleNamespace
+ 
+ import click
+ from tabulate import tabulate
+@@ -13,6 +15,49 @@ CHASSIS_SERVER = 'redis_chassis.server'
+ CHASSIS_SERVER_PORT = 6380
+ CHASSIS_STATE_DB = 13
+ 
++SYSTEM_HEALTH_TABLE = 'SYSTEM_HEALTH_INFO'
++SYSTEM_HEALTH_SNAPSHOT_FIELD = 'stats_json'
++
++
++def get_system_health_status_from_state_db():
++    """Return the last healthd check result for an unprivileged caller.
++
++    healthd already performs the privileged check and records a complete
++    snapshot in STATE_DB.  Reading that snapshot keeps the show path free of
++    platform, docker and LED access that need root.
++    """
++    try:
++        db = SonicV2Connector(use_unix_socket_path=True)
++        db.connect(db.STATE_DB)
++        snapshot = db.get(db.STATE_DB, SYSTEM_HEALTH_TABLE,
++                          SYSTEM_HEALTH_SNAPSHOT_FIELD)
++    except Exception:
++        return None
++
++    if not snapshot:
++        return None
++
++    try:
++        data = json.loads(snapshot)
++        stat = data['stat']
++        led = data.get('led', 'N/A')
++        if not isinstance(stat, dict) or not isinstance(led, str):
++            return None
++        ignore = data.get('ignore', {})
++        if not isinstance(ignore, dict):
++            ignore = {}
++        ignore_services = ignore.get('services', [])
++        ignore_devices = ignore.get('devices', [])
++        if not isinstance(ignore_services, list) or not isinstance(ignore_devices, list):
++            return None
++    except (TypeError, ValueError, KeyError):
++        return None
++
++    manager = SimpleNamespace(config=SimpleNamespace(
++        ignore_services=ignore_services, ignore_devices=ignore_devices))
++    chassis = SimpleNamespace(get_status_led=lambda: led)
++    return manager, chassis, stat
++
+ 
+ def get_system_health_status():
+     if os.environ.get("UTILITIES_UNIT_TESTING") == "1":
+@@ -24,20 +69,38 @@ def get_system_health_status():
+         Chassis = MockerChassis
+     else:
+         if os.geteuid():
+-            click.echo("Root privileges are required for this operation")
+-            exit(1)
+-        from health_checker.manager import HealthCheckerManager
+-        from sonic_platform.chassis import Chassis
++            status = get_system_health_status_from_state_db()
++            if status is not None:
++                return status
+ 
++        try:
++            from health_checker.manager import HealthCheckerManager
++            from sonic_platform.chassis import Chassis
++        except ImportError as e:
++            if os.geteuid():
++                click.echo("System health data is not available from STATE_DB yet: {}".format(e))
++            else:
++                click.echo("Failed to get system health status: {}".format(e))
++            sys.exit(1)
+ 
+-    manager = HealthCheckerManager()
+-    if not manager.config.config_file_exists():
+-        click.echo("System health configuration file not found, exit...")
+-        exit(1)
++    try:
++        manager = HealthCheckerManager()
++        if not manager.config.config_file_exists():
++            click.echo("System health configuration file not found, exit...")
++            exit(1)
+ 
+-    chassis = Chassis()
+-    stat = manager.check(chassis)
+-    chassis.initizalize_system_led()
++        chassis = Chassis()
++        stat = manager.check(chassis)
++        chassis.initizalize_system_led()
++    except SystemExit:
++        raise
++    except Exception as e:
++        if os.geteuid():
++            click.echo("System health data is not available from STATE_DB yet; "
++                       "live check failed: {}".format(e))
++        else:
++            click.echo("Failed to get system health status: {}".format(e))
++        sys.exit(1)
+ 
+     return manager, chassis, stat
+ 
+diff --git a/tests/system_health_test.py b/tests/system_health_test.py
+index 90bbe91..e2fb102 100644
+--- a/tests/system_health_test.py
++++ b/tests/system_health_test.py
+@@ -430,6 +430,58 @@ swss            OK                OK                  -              -
+                         dpu_list = get_all_dpu_options()
+                         print(dpu_list)
+ 
++    def test_non_root_reads_healthd_snapshot(self):
++        stat = {
++            'Services': {'pmon': {'status': 'OK', 'message': '', 'type': 'Process'}},
++            'Hardware': {'fan1': {'status': 'OK', 'message': '', 'type': 'Fan'}},
++        }
++        snapshot = json.dumps({
++            'stat': stat,
++            'led': 'green',
++            'ignore': {'services': ['snmp'], 'devices': ['psu.voltage']},
++        })
++
++        class Connector(object):
++            STATE_DB = 'STATE_DB'
++
++            def connect(self, db_name):
++                pass
++
++            def get(self, db_name, key, field):
++                assert db_name == self.STATE_DB
++                assert key == 'SYSTEM_HEALTH_INFO'
++                assert field == 'stats_json'
++                return snapshot
++
++        with mock.patch("show.system_health.SonicV2Connector", return_value=Connector()), \
++                mock.patch.dict(os.environ, {'UTILITIES_UNIT_TESTING': '0'}), \
++                mock.patch("show.system_health.os.geteuid", return_value=1000):
++            from show.system_health import get_system_health_status
++            manager, chassis, result = get_system_health_status()
++
++        assert result == stat
++        assert chassis.get_status_led() == 'green'
++        assert manager.config.ignore_services == ['snmp']
++        assert manager.config.ignore_devices == ['psu.voltage']
++
++    def test_non_root_summary_does_not_require_root(self):
++        stat = {'Services': {}, 'Hardware': {}}
++
++        class Chassis(object):
++            def get_status_led(self):
++                return 'green'
++
++        with mock.patch.dict(os.environ, {'UTILITIES_UNIT_TESTING': '0'}), \
++                mock.patch("show.system_health.os.geteuid", return_value=1000), \
++                mock.patch("show.system_health.get_system_health_status",
++                           return_value=(mock.Mock(), Chassis(), stat)):
++            runner = CliRunner()
++            result = runner.invoke(show.cli.commands["system-health"].commands["summary"])
++
++        assert result.exit_code == 0
++        assert 'Root privileges are required' not in result.output
++        assert 'System status LED  green' in result.output
++
+     @classmethod
+     def teardown_class(cls):
+         print("TEARDOWN")
