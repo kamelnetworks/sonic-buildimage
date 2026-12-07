@@ -40,10 +40,9 @@ THERMAL_INFO = [
     {'name': 'PSU2_Temp3', 'temp': 'na'},  # 12
     {'name': 'TEMP_SW_U52', 'temp': 'na'},  # 13
     {'name': 'TEMP_SW_U16', 'temp': 'na'},  # 14
-    {'name': 'I89_CORE_Temp', 'temp': 'na'},  # 15
-    {'name': 'I89_AVDD_Temp', 'temp': 'na'},  # 16
-    {'name': 'QSFP_DD_Temp1', 'temp': 'na'},  # 17
-    {'name': 'QSFP_DD_Temp2', 'temp': 'na'},  # 18
+    {'name': 'I89_AVDD_Temp', 'temp': 'na'},  # 15
+    {'name': 'QSFP_DD_Temp1', 'temp': 'na'},  # 16
+    {'name': 'QSFP_DD_Temp2', 'temp': 'na'},  # 17
 ]
 
 thermal_temp_dict = {
@@ -76,8 +75,6 @@ thermal_temp_dict = {
                     "max": {"B2F": NULL_VAL, "F2B": 58}, "high_critical_threshold": {"B2F": NULL_VAL, "F2B": 62}},
     "TEMP_SW_U16": {"low_critical_threshold": NULL_VAL, "min": NULL_VAL,
                     "max": NULL_VAL, "high_critical_threshold": NULL_VAL},
-    "I89_CORE_Temp": {"low_critical_threshold": NULL_VAL, "min": NULL_VAL,
-                     "max": NULL_VAL, "high_critical_threshold": 125},
     "I89_AVDD_Temp": {"low_critical_threshold": NULL_VAL, "min": NULL_VAL,
                      "max": NULL_VAL, "high_critical_threshold": 125},
     "QSFP_DD_Temp1": {"low_critical_threshold": NULL_VAL, "min": NULL_VAL,
@@ -108,6 +105,9 @@ class Thermal(ThermalBase):
         Complete other path information according to the corresponding BUS path
         """
         global temp_result
+
+        # Do not keep a previous reading when the BMC stops exposing a sensor.
+        self._thermal_info["temp"] = "na"
 
         if self.index == 0:
             with open(FAN_STATUS_FILE, 'r') as file:
@@ -142,11 +142,12 @@ class Thermal(ThermalBase):
         """
         self.__get_thermal_info()
         temperature = self._thermal_info.get("temp", "na")
-        if temperature != "na":
-            temperature = float(temperature)
-        else:
-            temperature = 0
-        return float("{:.3f}".format(temperature))
+        if temperature == "na":
+            return None
+        try:
+            return float("{:.3f}".format(float(temperature)))
+        except (TypeError, ValueError):
+            return None
 
     def get_high_threshold(self):
         """
