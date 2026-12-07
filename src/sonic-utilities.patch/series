@@ -7,3 +7,4 @@
 0007-warm-reboot-add-lifecycle-hooks-and-lacp-fast-rate-check.patch
 0008-config-interface-breakout-verify-ports-in-asic-db.patch
 0009-db_migrator-populate-missing-BREAKOUT_CFG-rows.patch
+0010-watermark-pg-drop-skip-stale-oids.patch

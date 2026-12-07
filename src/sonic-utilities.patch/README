@@ -100,3 +100,9 @@ tests/test_sonic_utilities_patch.py exercises exact, extra-port, missing and
 ambiguous matches with mock DBs, and guards that it stays wired into
 common_migration_ops. Keep it after the other patches when resolving series
 conflicts.
+
+0010 makes 'show queue/priority-group watermark' and 'show priority-group
+drop counters' skip COUNTERS_DB name-map entries whose port or index no longer
+exists (#278). DPB used to leave stale COUNTERS_PG_NAME_MAP rows pointing at
+removed port OIDs, which made both tools raise KeyError; the scripts now omit
+those rows and keep showing the valid ports.
