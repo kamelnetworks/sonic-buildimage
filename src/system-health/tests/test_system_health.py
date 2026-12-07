@@ -1905,3 +1905,30 @@ def test_get_all_service_list_multi_asic(mock_config_db, mock_run, mock_docker_c
     # Global-scope services should remain
     assert 'radv.service' in result
     assert 'database.service' in result
+
+
+def test_healthd_writes_complete_snapshot_for_unprivileged_show():
+    stat = {
+        'Services': {
+            'pmon': {'status': 'OK', 'message': '', 'type': 'Process'},
+            'syncd': {'status': 'Not OK', 'message': 'syncd is not running', 'type': 'Process'},
+        },
+        'Hardware': {'fan1': {'status': 'OK', 'message': '', 'type': 'Fan'}},
+    }
+    config = MagicMock()
+    config.ignore_services = {'snmp', 'telemetry'}
+    config.ignore_devices = {'psu.voltage'}
+    chassis = MagicMock()
+    chassis.get_status_led.return_value = 'green'
+
+    daemon = HealthDaemon()
+    daemon._db = MagicMock()
+    daemon._process_stat(chassis, config, stat)
+
+    fields = {call_args.args[2]: call_args.args[3]
+              for call_args in daemon._db.set.call_args_list}
+    snapshot = json.loads(fields['stats_json'])
+    assert snapshot['stat'] == stat
+    assert snapshot['led'] == 'green'
+    assert snapshot['ignore']['services'] == ['snmp', 'telemetry']
+    assert snapshot['ignore']['devices'] == ['psu.voltage']

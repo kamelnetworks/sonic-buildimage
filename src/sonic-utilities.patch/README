@@ -100,3 +100,26 @@ tests/test_sonic_utilities_patch.py exercises exact, extra-port, missing and
 ambiguous matches with mock DBs, and guards that it stays wired into
 common_migration_ops. Keep it after the other patches when resolving series
 conflicts.
+
+0010-0012 fix CUJ-14 commands that traceback or wait on unsupported
+hardware (#261, #273). 0010 backports the upstream 'show bmp tables'
+KeyError fix (sonic-net/sonic-utilities#4709): a switch without a BMP
+configuration shows all three tables as false instead of reading a missing
+'table' key. 0011 stops voqutil's system-neighbor and system-LAG commands from
+using a CHASSIS_APP_DB attribute that a non-chassis database config does not
+define; they report that the command is not supported there and exit. 0012
+checks the MUX_CABLE config table before the two vendor register commands so a
+port without a Y-cable returns "Not Y-cable port" instead of waiting 100 s for
+an xcvrd reply that never comes.
+
+0013 makes UserCache repair its shared directories to /tmp/cache 1777 (sticky)
+and <app> 0777, so the first command run by one user does not lock every other
+user out of the counter caches (#260). It complements the image boot changes
+that create /tmp/cache with those modes before any user command.
+
+0014 lets a non-root 'show system-health' read the complete check snapshot that
+healthd now writes to STATE_DB SYSTEM_HEALTH_INFO, instead of refusing the
+command or repeating privileged platform/docker checks (#260). Root keeps the
+existing live-check path. The image's healthd writes the snapshot and the
+warm-boot finalizer backports upstream sonic-net/sonic-buildimage#30464, which
+restores per-user cache ownership and shared directory modes after warm boot.

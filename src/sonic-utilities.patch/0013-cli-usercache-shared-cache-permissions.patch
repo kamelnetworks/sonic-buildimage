@@ -1,0 +1,99 @@
+diff --git a/tests/usercache_test.py b/tests/usercache_test.py
+new file mode 100644
+index 0000000..bd51ec2
+--- /dev/null
++++ b/tests/usercache_test.py
+@@ -0,0 +1,53 @@
++"""Shared UserCache permissions (buildimage #260)."""
++import os
++import stat
++
++from utilities_common.cli import UserCache
++
++
++def mode(path):
++    return stat.S_IMODE(os.stat(path).st_mode)
++
++
++def test_cache_root_and_app_directory_are_shared(tmp_path, monkeypatch):
++    cache_root = tmp_path / 'cache'
++    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
++    monkeypatch.setattr(os, 'getuid', lambda: 1000)
++
++    cache = UserCache('portstat')
++
++    assert cache.get_directory() == str(cache_root / 'portstat' / '1000')
++    assert mode(cache_root) == 0o1777
++    assert mode(cache_root / 'portstat') == 0o777
++    assert (cache_root / 'portstat' / '1000').is_dir()
++
++
++def test_restrictive_shared_directories_are_repaired(tmp_path, monkeypatch):
++    cache_root = tmp_path / 'cache'
++    app_dir = cache_root / 'portstat'
++    app_dir.mkdir(parents=True)
++    os.chmod(cache_root, 0o755)
++    os.chmod(app_dir, 0o755)
++    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
++    monkeypatch.setattr(os, 'getuid', lambda: 1001)
++
++    cache = UserCache('portstat')
++
++    assert cache.get_directory() == str(app_dir / '1001')
++    assert mode(cache_root) == 0o1777
++    assert mode(app_dir) == 0o777
++    assert (app_dir / '1001').is_dir()
++
++
++def test_users_get_separate_cache_directories(tmp_path, monkeypatch):
++    cache_root = tmp_path / 'cache'
++    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
++
++    monkeypatch.setattr(os, 'getuid', lambda: 1000)
++    first = UserCache('portstat')
++    monkeypatch.setattr(os, 'getuid', lambda: 1001)
++    second = UserCache('portstat')
++
++    assert first.get_directory() != second.get_directory()
++    assert os.path.isdir(first.get_directory())
++    assert os.path.isdir(second.get_directory())
+diff --git a/utilities_common/cli.py b/utilities_common/cli.py
+index c053816..4b119bf 100644
+--- a/utilities_common/cli.py
++++ b/utilities_common/cli.py
+@@ -945,13 +945,34 @@ class UserCache:
+ 
+         prev_umask = os.umask(0)
+         try:
+-            os.makedirs(self.cache_directory_app, exist_ok=True)
++            # /tmp/cache is shared by every CLI user.  A root-owned sticky,
++            # world-writable directory lets each user create their app
++            # directory; app directories stay world-writable so every user can
++            # create their own <uid>[-tag] child even when another user ran the
++            # command first.
++            os.makedirs(cache_dir, mode=0o1777, exist_ok=True)
++            self._set_shared_directory_mode(cache_dir, 0o1777)
++            os.makedirs(self.cache_directory_app, mode=0o777, exist_ok=True)
++            self._set_shared_directory_mode(self.cache_directory_app, 0o777)
+         finally:
+             os.umask(prev_umask)
+ 
+         self.cache_directory = os.path.join(self.cache_directory_app, self.cache_directory_suffix)
+         os.makedirs(self.cache_directory, exist_ok=True)
+ 
++    @staticmethod
++    def _set_shared_directory_mode(path, mode):
++        """Repair a shared cache directory left with a restrictive mode.
++
++        An older boot or an older UserCache could leave /tmp/cache or an app
++        directory as 0755.  The owner can still repair it; another user cannot,
++        and boot/finalize-warmboot create it with the shared modes instead.
++        """
++        try:
++            os.chmod(path, mode)
++        except OSError:
++            pass
++
+     def get_directory(self):
+         """ Return the cache directory path """
+         return self.cache_directory
