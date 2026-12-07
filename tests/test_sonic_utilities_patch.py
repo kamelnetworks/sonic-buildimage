@@ -863,11 +863,12 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         self.assertIn("'ignore':", healthd)
 
         boot = (ROOT / 'files/build_templates/sonic_debian_extension.j2').read_text()
-        self.assertIn('/tmp/cache 1777 root root', boot)
+        self.assertIn(r"printf 'd\t/tmp/cache 1777 root root -\n'", boot)
         swss = (ROOT / 'files/scripts/swss.sh').read_text()
         self.assertIn('install -d -m 1777 /tmp/cache', swss)
         finalizer = (ROOT / 'files/image_config/warmboot-finalizer/finalize-warmboot.sh').read_text()
         self.assertIn('function restore_counters_permissions()', finalizer)
+        self.assertIn('chmod 1777 "$cache_root"', finalizer)
         self.assertIn('restore_counters_permissions /tmp/cache', finalizer)
 
 

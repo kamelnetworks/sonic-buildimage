@@ -103,7 +103,7 @@ conflicts.
 
 0010-0012 fix CUJ-14 commands that traceback or wait on unsupported
 hardware (#261, #273). 0010 backports the upstream 'show bmp tables'
-KeyError fix (sonic-net/sonic-utilities#4709): a switch without a BMP
+KeyError fix (sonic-net/sonic-utilities#4709, still open upstream): a switch without a BMP
 configuration shows all three tables as false instead of reading a missing
 'table' key. 0011 stops voqutil's system-neighbor and system-LAG commands from
 using a CHASSIS_APP_DB attribute that a non-chassis database config does not
@@ -122,4 +122,5 @@ healthd now writes to STATE_DB SYSTEM_HEALTH_INFO, instead of refusing the
 command or repeating privileged platform/docker checks (#260). Root keeps the
 existing live-check path. The image's healthd writes the snapshot and the
 warm-boot finalizer backports upstream sonic-net/sonic-buildimage#30464, which
-restores per-user cache ownership and shared directory modes after warm boot.
+restores per-user cache ownership and shared directory modes after warm boot;
+the shared root stays sticky (1777) to match tmpfiles/swss/UserCache.

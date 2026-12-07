@@ -1,5 +1,5 @@
 diff --git a/show/system_health.py b/show/system_health.py
-index 0a8e193..2b5c40d 100644
+index 0a8e193..80f888b 100644
 --- a/show/system_health.py
 +++ b/show/system_health.py
 @@ -1,5 +1,7 @@
@@ -60,7 +60,7 @@ index 0a8e193..2b5c40d 100644
  
  def get_system_health_status():
      if os.environ.get("UTILITIES_UNIT_TESTING") == "1":
-@@ -24,20 +69,31 @@ def get_system_health_status():
+@@ -24,20 +69,38 @@ def get_system_health_status():
          Chassis = MockerChassis
      else:
          if os.geteuid():
@@ -76,7 +76,10 @@ index 0a8e193..2b5c40d 100644
 +            from health_checker.manager import HealthCheckerManager
 +            from sonic_platform.chassis import Chassis
 +        except ImportError as e:
-+            click.echo("Failed to get system health status: {}".format(e))
++            if os.geteuid():
++                click.echo("System health data is not available from STATE_DB yet: {}".format(e))
++            else:
++                click.echo("Failed to get system health status: {}".format(e))
 +            sys.exit(1)
  
 -    manager = HealthCheckerManager()
@@ -98,7 +101,11 @@ index 0a8e193..2b5c40d 100644
 +    except SystemExit:
 +        raise
 +    except Exception as e:
-+        click.echo("Failed to get system health status: {}".format(e))
++        if os.geteuid():
++            click.echo("System health data is not available from STATE_DB yet; "
++                       "live check failed: {}".format(e))
++        else:
++            click.echo("Failed to get system health status: {}".format(e))
 +        sys.exit(1)
  
      return manager, chassis, stat

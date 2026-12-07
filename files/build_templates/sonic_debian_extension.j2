@@ -170,7 +170,7 @@ sudo bash -c "echo \"q	/tmp 1777 root root -\" > $FILESYSTEM_ROOT/etc/tmpfiles.d
 sudo bash -c "echo \"q	/var/tmp 1777 root root -\" >> $FILESYSTEM_ROOT/etc/tmpfiles.d/tmp.conf"
 # Shared CLI cache. Sticky world-writable so any user can create their app
 # directory, while only its owner (or root) can remove it.
-sudo bash -c "echo \"d\t/tmp/cache 1777 root root -\" > $FILESYSTEM_ROOT/etc/tmpfiles.d/sonic-cache.conf"
+sudo bash -c "printf 'd\t/tmp/cache 1777 root root -\n' > $FILESYSTEM_ROOT/etc/tmpfiles.d/sonic-cache.conf"
 
 # Install a patched version of ifupdown2  (and its dependencies via 'apt-get -y install -f')
 install_deb_package $debs_path/ifupdown2_*.deb

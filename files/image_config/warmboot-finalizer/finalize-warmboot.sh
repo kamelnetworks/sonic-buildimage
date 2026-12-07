@@ -216,7 +216,9 @@ function restore_counters_permissions()
     local cache_entry
     local cache_uid
 
-    chmod 0777 "$cache_root"
+    # Keep the shared root sticky, as tmpfiles/swss/UserCache create it. App
+    # directories stay 0777 so every user can create their own child.
+    chmod 1777 "$cache_root"
     find "$cache_root" -mindepth 1 -maxdepth 1 -type d -exec chmod 0777 {} +
 
     # UserCache names each per-user entry <uid> or <uid>-<tag>.
