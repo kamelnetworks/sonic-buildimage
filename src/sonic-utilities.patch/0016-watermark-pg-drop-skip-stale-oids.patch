@@ -91,7 +91,7 @@ index d47c1ab..aa4bc7c 100755
          # Get all buffer pools
          self.buffer_pool_name_to_oid_map = self.db.get_all(self.db.COUNTERS_DB, COUNTERS_BUFFER_POOL_NAME_MAP)
 diff --git a/tests/pgdropstat_test.py b/tests/pgdropstat_test.py
-index 09e6dc5..956b671 100644
+index 09e6dc5..df2abd6 100644
 --- a/tests/pgdropstat_test.py
 +++ b/tests/pgdropstat_test.py
 @@ -1,3 +1,4 @@
@@ -99,13 +99,20 @@ index 09e6dc5..956b671 100644
  import os
  import sys
  import pytest
-@@ -93,6 +94,24 @@ class TestPgDropstat(object):
+@@ -93,6 +94,31 @@ class TestPgDropstat(object):
  
          copyfile(backup, mock_file)
  
 +    @pytest.fixture(scope='function')
 +    def replace_counter_db_stale_file(self):
-+        mock_file, backup = self.replace_file("pgdrop_input/counters_db.json", "counters_db.json")
++        # pgdrop_input/counters_db.json is the empty-PORT_NAME_MAP fixture used
++        # by test_show_pg_drop_port_name_map.  Start from the normal worker DB
++        # and add only the stale entries, restoring it afterwards.
++        from .mock_tables import dbconnector
++
++        mock_file = os.path.join(dbconnector.INPUT_DIR, "counters_db.json")
++        backup = mock_file + ".bak"
++        copyfile(mock_file, backup)
 +
 +        with open(mock_file, 'r') as f:
 +            data = json.load(f)
@@ -124,7 +131,7 @@ index 09e6dc5..956b671 100644
      def test_show_pg_drop_pg_port_map(self, replace_counter_db3_file):
          runner = CliRunner()
  
-@@ -146,6 +165,14 @@ class TestPgDropstat(object):
+@@ -146,6 +172,14 @@ class TestPgDropstat(object):
      def test_show_pg_drop_show(self):
          self.executor(clear_before_show = False)
  
