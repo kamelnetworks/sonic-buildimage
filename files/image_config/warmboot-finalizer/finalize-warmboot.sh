@@ -216,19 +216,25 @@ function restore_counters_permissions()
     local cache_entry
     local cache_uid
 
-    # Keep the shared root sticky, as tmpfiles/swss/UserCache create it. App
-    # directories stay 0777 so every user can create their own child.
+    # /tmp/cache itself stays root-owned and sticky.  UserCache puts the
+    # trust boundary at the next level: <uid>[-tag]/<app>.
+    chown root:root "$cache_root"
     chmod 1777 "$cache_root"
-    find "$cache_root" -mindepth 1 -maxdepth 1 -type d -exec chmod 0777 {} +
 
-    # UserCache names each per-user entry <uid> or <uid>-<tag>.
     while IFS= read -r -d '' cache_entry; do
         cache_uid=$(basename "$cache_entry")
         cache_uid=${cache_uid%%-*}
         if [[ "$cache_uid" =~ ^[0-9]+$ ]]; then
             chown -R "$cache_uid" "$cache_entry"
+            chmod 0700 "$cache_entry"
+        else
+            # Legacy /tmp/cache/<app>/<uid> layout: keep it private and owned
+            # by root; the new UserCache ignores it.
+            chown -R root:root "$cache_entry"
+            chmod 0700 "$cache_entry"
         fi
-    done < <(find "$cache_root" -mindepth 2 -maxdepth 2 -print0)
+        find "$cache_entry" -type d -exec chmod 0700 {} +
+    done < <(find "$cache_root" -mindepth 1 -maxdepth 1 -type d -print0)
 }
 
 function restore_counters_folder()
@@ -238,7 +244,6 @@ function restore_counters_folder()
     cache_counters_folder="/host/counters"
     if [[ -d $cache_counters_folder/cache ]]; then
         cp -rf $cache_counters_folder/cache /tmp/
-        chown -R admin:admin /tmp/cache
         restore_counters_permissions /tmp/cache
         rm -rf $cache_counters_folder
     fi

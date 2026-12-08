@@ -1,5 +1,5 @@
 diff --git a/show/system_health.py b/show/system_health.py
-index 0a8e193..80f888b 100644
+index 0a8e193..ce7be7b 100644
 --- a/show/system_health.py
 +++ b/show/system_health.py
 @@ -1,5 +1,7 @@
@@ -10,12 +10,24 @@ index 0a8e193..80f888b 100644
  
  import click
  from tabulate import tabulate
-@@ -13,6 +15,49 @@ CHASSIS_SERVER = 'redis_chassis.server'
+@@ -13,6 +15,63 @@ CHASSIS_SERVER = 'redis_chassis.server'
  CHASSIS_SERVER_PORT = 6380
  CHASSIS_STATE_DB = 13
  
 +SYSTEM_HEALTH_TABLE = 'SYSTEM_HEALTH_INFO'
 +SYSTEM_HEALTH_SNAPSHOT_FIELD = 'stats_json'
++
++
++class SystemHealthStateDbPermissionError(Exception):
++    """The caller cannot read STATE_DB (for example, it is not in redis)."""
++
++
++def _is_permission_error(error):
++    if isinstance(error, PermissionError) or getattr(error, 'errno', None) == 13:
++        return True
++    text = str(error).lower()
++    return any(marker in text for marker in (
++        'permission denied', 'access denied', 'errno 13', 'error 13', 'eacces'))
 +
 +
 +def get_system_health_status_from_state_db():
@@ -30,7 +42,9 @@ index 0a8e193..80f888b 100644
 +        db.connect(db.STATE_DB)
 +        snapshot = db.get(db.STATE_DB, SYSTEM_HEALTH_TABLE,
 +                          SYSTEM_HEALTH_SNAPSHOT_FIELD)
-+    except Exception:
++    except Exception as e:
++        if _is_permission_error(e):
++            raise SystemHealthStateDbPermissionError(str(e)) from e
 +        return None
 +
 +    if not snapshot:
@@ -60,7 +74,7 @@ index 0a8e193..80f888b 100644
  
  def get_system_health_status():
      if os.environ.get("UTILITIES_UNIT_TESTING") == "1":
-@@ -24,20 +69,38 @@ def get_system_health_status():
+@@ -24,20 +83,42 @@ def get_system_health_status():
          Chassis = MockerChassis
      else:
          if os.geteuid():
@@ -68,18 +82,26 @@ index 0a8e193..80f888b 100644
 -            exit(1)
 -        from health_checker.manager import HealthCheckerManager
 -        from sonic_platform.chassis import Chassis
-+            status = get_system_health_status_from_state_db()
++            try:
++                status = get_system_health_status_from_state_db()
++            except Exception as e:
++                if isinstance(e, SystemHealthStateDbPermissionError) or _is_permission_error(e):
++                    click.echo("Permission denied reading system health data from STATE_DB; "
++                               "add the user to the redis group or run with sudo.")
++                else:
++                    click.echo("Unable to read system health data from STATE_DB: {}".format(e))
++                sys.exit(1)
 +            if status is not None:
 +                return status
++            click.echo("System health data is not available yet; healthd has not "
++                       "completed its first check. Try again shortly, or run with sudo.")
++            sys.exit(1)
  
 +        try:
 +            from health_checker.manager import HealthCheckerManager
 +            from sonic_platform.chassis import Chassis
 +        except ImportError as e:
-+            if os.geteuid():
-+                click.echo("System health data is not available from STATE_DB yet: {}".format(e))
-+            else:
-+                click.echo("Failed to get system health status: {}".format(e))
++            click.echo("Failed to get system health status: {}".format(e))
 +            sys.exit(1)
  
 -    manager = HealthCheckerManager()
@@ -101,20 +123,25 @@ index 0a8e193..80f888b 100644
 +    except SystemExit:
 +        raise
 +    except Exception as e:
-+        if os.geteuid():
-+            click.echo("System health data is not available from STATE_DB yet; "
-+                       "live check failed: {}".format(e))
-+        else:
-+            click.echo("Failed to get system health status: {}".format(e))
++        click.echo("Failed to get system health status: {}".format(e))
 +        sys.exit(1)
  
      return manager, chassis, stat
  
 diff --git a/tests/system_health_test.py b/tests/system_health_test.py
-index 90bbe91..e2fb102 100644
+index 90bbe91..bbb1113 100644
 --- a/tests/system_health_test.py
 +++ b/tests/system_health_test.py
-@@ -430,6 +430,58 @@ swss            OK                OK                  -              -
+@@ -3,6 +3,8 @@ import os
+ import json
+ from unittest import mock
+ 
++import pytest
++
+ import click
+ from click.testing import CliRunner
+ from .mock_tables import dbconnector
+@@ -430,6 +432,129 @@ swss            OK                OK                  -              -
                          dpu_list = get_all_dpu_options()
                          print(dpu_list)
  
@@ -169,6 +196,77 @@ index 90bbe91..e2fb102 100644
 +        assert result.exit_code == 0
 +        assert 'Root privileges are required' not in result.output
 +        assert 'System status LED  green' in result.output
++
++    def test_non_root_without_snapshot_never_runs_live_check(self):
++        runner = CliRunner()
++        for command in ('summary', 'detail'):
++            with mock.patch.dict(os.environ, {'UTILITIES_UNIT_TESTING': '0'}), \
++                    mock.patch("show.system_health.os.geteuid", return_value=1000), \
++                    mock.patch("show.system_health.get_system_health_status_from_state_db",
++                               return_value=None):
++                result = runner.invoke(
++                    show.cli.commands["system-health"].commands[command])
++
++            assert result.exit_code == 1, command
++            assert 'not available yet' in result.output
++            assert 'Try again shortly' in result.output
++            assert 'Failed to get system health status' not in result.output
++            assert 'Permission denied' not in result.output
++
++    def test_non_root_state_db_permission_error_is_reported(self):
++        class Connector(object):
++            STATE_DB = 'STATE_DB'
++
++            def connect(self, db_name):
++                raise PermissionError(13, 'Permission denied')
++
++            def get(self, db_name, key, field):
++                raise AssertionError('get must not run after connect fails')
++
++        runner = CliRunner()
++        with mock.patch.dict(os.environ, {'UTILITIES_UNIT_TESTING': '0'}), \
++                mock.patch("show.system_health.os.geteuid", return_value=1000), \
++                mock.patch("show.system_health.SonicV2Connector", return_value=Connector()):
++            result = runner.invoke(
++                show.cli.commands["system-health"].commands["summary"])
++
++        assert result.exit_code == 1
++        assert 'Permission denied reading system health data from STATE_DB' in result.output
++        assert 'not available yet' not in result.output
++
++    def test_non_root_state_db_read_error_is_reported(self):
++        runner = CliRunner()
++        with mock.patch.dict(os.environ, {'UTILITIES_UNIT_TESTING': '0'}), \
++                mock.patch("show.system_health.os.geteuid", return_value=1000), \
++                mock.patch("show.system_health.get_system_health_status_from_state_db",
++                           side_effect=RuntimeError('unexpected read failure')):
++            result = runner.invoke(
++                show.cli.commands["system-health"].commands["summary"])
++
++        assert result.exit_code == 1
++        assert 'Unable to read system health data from STATE_DB' in result.output
++        assert 'unexpected read failure' in result.output
++        assert 'not available yet' not in result.output
++
++    def test_state_db_permission_error_detection(self):
++        from show.system_health import (
++            SystemHealthStateDbPermissionError, _is_permission_error,
++            get_system_health_status_from_state_db)
++
++        assert _is_permission_error(PermissionError(13, 'Permission denied'))
++        assert _is_permission_error(
++            RuntimeError('Error 13 connecting to redis /var/run/redis/redis.sock: Permission denied'))
++        assert not _is_permission_error(RuntimeError('Connection refused'))
++
++        class Connector(object):
++            STATE_DB = 'STATE_DB'
++
++            def connect(self, db_name):
++                raise RuntimeError('Error 13 connecting to redis: Permission denied')
++
++        with mock.patch("show.system_health.SonicV2Connector", return_value=Connector()):
++            with pytest.raises(SystemHealthStateDbPermissionError):
++                get_system_health_status_from_state_db()
 +
      @classmethod
      def teardown_class(cls):

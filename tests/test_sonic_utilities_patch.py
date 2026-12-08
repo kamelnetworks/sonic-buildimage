@@ -849,13 +849,18 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
             self.assertTrue(files <= set(self.touched[name]), (name, self.touched[name]))
 
         cli = self.patched('utilities_common/cli.py')
-        self.assertIn('os.makedirs(cache_dir, mode=0o1777, exist_ok=True)', cli)
-        self.assertIn('_set_shared_directory_mode(cache_dir, 0o1777)', cli)
-        self.assertIn('_set_shared_directory_mode(self.cache_directory_app, 0o777)', cli)
+        self.assertIn('def _prepare_cache_root(self, cache_dir):', cli)
+        self.assertIn('user_directory = os.path.join(self.cache_dir, self.cache_directory_suffix)', cli)
+        self.assertIn('app_directory = os.path.join(user_directory, self.app_name)', cli)
+        self.assertIn('os.mkdir(path, 0o700)', cli)
+        self.assertIn('self._check_directory(path, self.uid)', cli)
+        self.assertNotIn('0o777', cli)
 
         system_health = self.patched('show/system_health.py')
         self.assertIn('def get_system_health_status_from_state_db():', system_health)
         self.assertIn("SYSTEM_HEALTH_SNAPSHOT_FIELD = 'stats_json'", system_health)
+        self.assertIn('System health data is not available yet', system_health)
+        self.assertIn('Permission denied reading system health data from STATE_DB', system_health)
         self.assertNotIn('Root privileges are required', system_health)
 
         healthd = (ROOT / 'src/system-health/scripts/healthd').read_text()
@@ -868,7 +873,11 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         self.assertIn('install -d -m 1777 /tmp/cache', swss)
         finalizer = (ROOT / 'files/image_config/warmboot-finalizer/finalize-warmboot.sh').read_text()
         self.assertIn('function restore_counters_permissions()', finalizer)
+        self.assertIn('chown root:root "$cache_root"', finalizer)
         self.assertIn('chmod 1777 "$cache_root"', finalizer)
+        self.assertIn('chown -R "$cache_uid" "$cache_entry"', finalizer)
+        self.assertIn('find "$cache_entry" -type d -exec chmod 0700 {} +', finalizer)
+        self.assertNotIn('chown -R admin:admin /tmp/cache', finalizer)
         self.assertIn('restore_counters_permissions /tmp/cache', finalizer)
 
 
