@@ -880,6 +880,30 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         self.assertNotIn('chown -R admin:admin /tmp/cache', finalizer)
         self.assertIn('restore_counters_permissions /tmp/cache', finalizer)
 
+    def test_watermark_and_pg_drop_skip_stale_oids(self):
+        patch_name = '0016-watermark-pg-drop-skip-stale-oids.patch'
+        self.assertIn(patch_name, self.touched)
+        for rel in ('scripts/watermarkstat', 'scripts/pg-drop',
+                    'tests/watermarkstat_test.py', 'tests/pgdropstat_test.py'):
+            self.assertIn(rel, self.touched[patch_name])
+
+        watermark = self.patched('scripts/watermarkstat')
+        self.assertIn('if port_oid not in self.port_name_map:', watermark)
+        self.assertIn('Warning: skipped {} counter map entries for removed port OIDs', watermark)
+        self.assertIn("Queue Type is not available in table", watermark)
+        self.assertIn("Queue index is not available in table", watermark)
+        self.assertIn("Priority group index is not available in table", watermark)
+        self.assertIn("print(\"Port is not available in table", watermark)
+
+        pgdrop = self.patched('scripts/pg-drop')
+        self.assertIn('if port_oid not in self.port_name_map[ns]:', pgdrop)
+        self.assertIn('Warning: skipped {} counter map entries for removed port OIDs', pgdrop)
+        self.assertIn("Port is not available for oid", pgdrop)
+        self.assertIn("Priority group index is not available for oid", pgdrop)
+
+        self.assertIn('stale_counter_oids', self.patched('tests/watermarkstat_test.py'))
+        self.assertIn('replace_counter_db_stale_file', self.patched('tests/pgdropstat_test.py'))
+
 
 if __name__ == '__main__':
     unittest.main()

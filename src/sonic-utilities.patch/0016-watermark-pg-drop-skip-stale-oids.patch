@@ -1,0 +1,206 @@
+diff --git a/scripts/pg-drop b/scripts/pg-drop
+index 31c7b23..7238653 100755
+--- a/scripts/pg-drop
++++ b/scripts/pg-drop
+@@ -87,10 +87,23 @@ class PgDropStat(object):
+             print("COUNTERS_PG_NAME_MAP is empty!")
+             sys.exit(1)
+ 
++        stale_counter_entries = 0
+         for ns in self.ns_list:
+             for pg in counter_pg_name_map[ns]:
+-                port = self.port_name_map[ns][get_port_id(counter_pg_name_map[ns][pg], ns)]
+-                self.port_pg_map[port][pg] = counter_pg_name_map[ns][pg]
++                pg_oid = counter_pg_name_map[ns][pg]
++                port_oid = get_port_id(pg_oid, ns)
++                # DPB may leave a PG name-map entry for a removed port.  Skip
++                # only that stale-port case; a live port's missing index is an
++                # error when the counter is rendered below.
++                if port_oid not in self.port_name_map[ns]:
++                    stale_counter_entries += 1
++                    continue
++                port = self.port_name_map[ns][port_oid]
++                self.port_pg_map[port][pg] = pg_oid
++
++        if stale_counter_entries:
++            print("Warning: skipped {} counter map entries for removed port OIDs".format(
++                stale_counter_entries), file=sys.stderr)
+ 
+         self.pg_drop_types = {
+             "pg_drop"       : {"message" : "Ingress PG dropped packets:",
+diff --git a/scripts/watermarkstat b/scripts/watermarkstat
+index d47c1ab..aa4bc7c 100755
+--- a/scripts/watermarkstat
++++ b/scripts/watermarkstat
+@@ -152,16 +152,25 @@ class Watermarkstat(object):
+             print("COUNTERS_QUEUE_NAME_MAP is empty!", file=sys.stderr)
+             sys.exit(1)
+ 
++        stale_counter_entries = 0
+         for queue in counter_queue_name_map:
+-            port = self.port_name_map[get_queue_port(counter_queue_name_map[queue])]
+-            if get_queue_type(counter_queue_name_map[queue]) == QUEUE_TYPE_UC:
+-                self.port_uc_queues_map[port][queue] = counter_queue_name_map[queue]
+-
+-            elif get_queue_type(counter_queue_name_map[queue]) == QUEUE_TYPE_MC:
+-                self.port_mc_queues_map[port][queue] = counter_queue_name_map[queue]
+-
+-            elif get_queue_type(counter_queue_name_map[queue]) == QUEUE_TYPE_ALL:
+-                self.port_all_queues_map[port][queue] = counter_queue_name_map[queue]
++            queue_oid = counter_queue_name_map[queue]
++            port_oid = get_queue_port(queue_oid)
++            # DPB may leave a name-map entry that resolves to a port which has
++            # already been removed.  That is the only case we skip.
++            if port_oid not in self.port_name_map:
++                stale_counter_entries += 1
++                continue
++            port = self.port_name_map[port_oid]
++            queue_type = get_queue_type(queue_oid)
++            if queue_type == QUEUE_TYPE_UC:
++                self.port_uc_queues_map[port][queue] = queue_oid
++
++            elif queue_type == QUEUE_TYPE_MC:
++                self.port_mc_queues_map[port][queue] = queue_oid
++
++            elif queue_type == QUEUE_TYPE_ALL:
++                self.port_all_queues_map[port][queue] = queue_oid
+ 
+         # Get PGs for each port
+         counter_pg_name_map = self.db.get_all(self.db.COUNTERS_DB, COUNTERS_PG_NAME_MAP)
+@@ -170,8 +179,20 @@ class Watermarkstat(object):
+             sys.exit(1)
+ 
+         for pg in counter_pg_name_map:
+-            port = self.port_name_map[get_pg_port(counter_pg_name_map[pg])]
+-            self.port_pg_map[port][pg] = counter_pg_name_map[pg]
++            pg_oid = counter_pg_name_map[pg]
++            port_oid = get_pg_port(pg_oid)
++            # DPB may leave a PG name-map entry for a removed port.  Skip
++            # only that stale-port case; a live port's missing index is an
++            # error when the counter is rendered below.
++            if port_oid not in self.port_name_map:
++                stale_counter_entries += 1
++                continue
++            port = self.port_name_map[port_oid]
++            self.port_pg_map[port][pg] = pg_oid
++
++        if stale_counter_entries:
++            print("Warning: skipped {} counter map entries for removed port OIDs".format(
++                stale_counter_entries), file=sys.stderr)
+ 
+         # Get all buffer pools
+         self.buffer_pool_name_to_oid_map = self.db.get_all(self.db.COUNTERS_DB, COUNTERS_BUFFER_POOL_NAME_MAP)
+diff --git a/tests/pgdropstat_test.py b/tests/pgdropstat_test.py
+index 09e6dc5..956b671 100644
+--- a/tests/pgdropstat_test.py
++++ b/tests/pgdropstat_test.py
+@@ -1,3 +1,4 @@
++import json
+ import os
+ import sys
+ import pytest
+@@ -93,6 +94,24 @@ class TestPgDropstat(object):
+ 
+         copyfile(backup, mock_file)
+ 
++    @pytest.fixture(scope='function')
++    def replace_counter_db_stale_file(self):
++        mock_file, backup = self.replace_file("pgdrop_input/counters_db.json", "counters_db.json")
++
++        with open(mock_file, 'r') as f:
++            data = json.load(f)
++        stale_pg_oid = "oid:0x1a00000000dead"
++        stale_port_oid = "oid:0x10000000000dead"
++        data["COUNTERS_PG_NAME_MAP"]["Ethernet112:0"] = stale_pg_oid
++        data["COUNTERS_PG_PORT_MAP"][stale_pg_oid] = stale_port_oid
++        data["COUNTERS_PG_INDEX_MAP"][stale_pg_oid] = "0"
++        with open(mock_file, 'w') as f:
++            json.dump(data, f)
++
++        yield
++
++        copyfile(backup, mock_file)
++
+     def test_show_pg_drop_pg_port_map(self, replace_counter_db3_file):
+         runner = CliRunner()
+ 
+@@ -146,6 +165,14 @@ class TestPgDropstat(object):
+     def test_show_pg_drop_show(self):
+         self.executor(clear_before_show = False)
+ 
++    def test_show_pg_drop_ignores_stale_pg_oid(self, replace_counter_db_stale_file):
++        runner = CliRunner()
++
++        result = runner.invoke(show.cli.commands["priority-group"].commands["drop"].commands["counters"])
++
++        assert result.exit_code == 0
++        assert result.output == show_pg_dropped_packet_stat
++
+     def test_show_pg_drop_clear(self):
+         self.executor(clear_before_show = True)
+ 
+diff --git a/tests/watermarkstat_test.py b/tests/watermarkstat_test.py
+index 73572d9..6e29e26 100644
+--- a/tests/watermarkstat_test.py
++++ b/tests/watermarkstat_test.py
+@@ -1,9 +1,12 @@
++import json
+ import os
++import shutil
+ import sys
+ import pytest
+ import show.main as show
+ from click.testing import CliRunner
+ from wm_input.wm_test_vectors import testData
++from .mock_tables import dbconnector
+ 
+ test_path = os.path.dirname(os.path.abspath(__file__))
+ modules_path = os.path.dirname(test_path)
+@@ -21,6 +24,34 @@ def q_multicast_wm_neg():
+     print("Teardown watermarkstat sample data: no queue multicast watermark counters")
+ 
+ 
++@pytest.fixture(scope="function")
++def stale_counter_oids():
++    counters_db = os.path.join(dbconnector.INPUT_DIR, "counters_db.json")
++    backup = counters_db + ".bak"
++    shutil.copyfile(counters_db, backup)
++    with open(counters_db, 'r') as f:
++        data = json.load(f)
++
++    stale_pg_oid = "oid:0x1a00000000dead"
++    stale_queue_oid = "oid:0x15000000000dead"
++    stale_port_oid = "oid:0x10000000000dead"
++    data["COUNTERS_PG_NAME_MAP"]["Ethernet112:0"] = stale_pg_oid
++    data["COUNTERS_PG_PORT_MAP"][stale_pg_oid] = stale_port_oid
++    data["COUNTERS_PG_INDEX_MAP"][stale_pg_oid] = "0"
++    data["COUNTERS_QUEUE_NAME_MAP"]["Ethernet112:0"] = stale_queue_oid
++    data["COUNTERS_QUEUE_PORT_MAP"][stale_queue_oid] = stale_port_oid
++    data["COUNTERS_QUEUE_INDEX_MAP"][stale_queue_oid] = "0"
++    data["COUNTERS_QUEUE_TYPE_MAP"][stale_queue_oid] = "SAI_QUEUE_TYPE_UNICAST"
++
++    with open(counters_db, 'w') as f:
++        json.dump(data, f)
++    try:
++        yield
++    finally:
++        shutil.copyfile(backup, counters_db)
++        os.remove(backup)
++
++
+ class TestWatermarkstat(object):
+     @classmethod
+     def setup_class(cls):
+@@ -77,6 +108,12 @@ class TestWatermarkstat(object):
+     def test_show_pg_headroom_persistent_wm_json(self):
+         self.executor(testData['show_pg_pwm_hdrm_json'])
+ 
++    def test_show_pg_shared_wm_ignores_stale_oids(self, stale_counter_oids):
++        self.executor(testData['show_pg_wm_shared'])
++
++    def test_show_queue_unicast_wm_ignores_stale_oids(self, stale_counter_oids):
++        self.executor(testData['show_q_wm_unicast'])
++
+     def test_show_queue_unicast_persistent_wm(self):
+         self.executor(testData['show_q_pwm_unicast'])
+ 
