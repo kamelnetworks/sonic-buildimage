@@ -1,9 +1,26 @@
+diff --git a/tests/icmp_test.py b/tests/icmp_test.py
+index bb01d40..05e7a94 100644
+--- a/tests/icmp_test.py
++++ b/tests/icmp_test.py
+@@ -148,9 +148,9 @@ class TestIcmpStats(object):
+         shutil.rmtree(self._cache_root, ignore_errors=True)
+ 
+     def _baseline_path(self):
+-        # Mirrors IcmpShow._baseline_path(): <CACHE>/icmpstat/<uid>/icmpstat
+-        return os.path.join(self._cache_root, "icmpstat",
+-                            str(os.getuid()), ICMP_STATS_CACHE_FILE)
++        # Mirrors IcmpShow._baseline_path(): <CACHE>/<uid>/icmpstat/icmpstat
++        return os.path.join(self._cache_root, str(os.getuid()),
++                            "icmpstat", ICMP_STATS_CACHE_FILE)
+ 
+     @staticmethod
+     def _stats_cmd():
 diff --git a/tests/usercache_test.py b/tests/usercache_test.py
 new file mode 100644
-index 0000000..7bd9bd9
+index 0000000..770374a
 --- /dev/null
 +++ b/tests/usercache_test.py
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,151 @@
 +"""UserCache trust boundary and permissions (buildimage #260)."""
 +import os
 +import shutil
@@ -83,8 +100,10 @@ index 0000000..7bd9bd9
 +    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
 +
 +    cache = UserCache('portstat')
++    second = UserCache('portstat')
 +
 +    assert cache.get_directory() == str(cache_root / str(uid) / 'portstat')
++    assert second.get_directory() == cache.get_directory()
 +    assert mode(cache_root) == 0o1777
 +    assert mode(cache_root / str(uid)) == 0o700
 +
@@ -100,6 +119,7 @@ index 0000000..7bd9bd9
 +
 +    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
 +    monkeypatch.setattr(os, 'getuid', lambda: other_uid)
++    monkeypatch.setattr(os, 'geteuid', lambda: other_uid)
 +
 +    cache = UserCache('portstat')
 +
@@ -142,6 +162,7 @@ index 0000000..7bd9bd9
 +
 +    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
 +    monkeypatch.setattr(os, 'getuid', lambda: other_uid)
++    monkeypatch.setattr(os, 'geteuid', lambda: other_uid)
 +
 +    cache = UserCache('portstat')
 +    cache_file = os.path.join(cache.get_directory(), 'cachefile')
@@ -152,7 +173,7 @@ index 0000000..7bd9bd9
 +    assert victim.read_text() == 'keep me'
 +    assert not cache.get_directory().startswith(str(cache_root))
 diff --git a/utilities_common/cli.py b/utilities_common/cli.py
-index c053816..6a7584e 100644
+index c053816..2948355 100644
 --- a/utilities_common/cli.py
 +++ b/utilities_common/cli.py
 @@ -2,9 +2,11 @@ import configparser
@@ -167,13 +188,17 @@ index c053816..6a7584e 100644
  
  import click
  import json
-@@ -937,20 +939,170 @@ class UserCache:
+@@ -937,20 +939,174 @@ class UserCache:
              tag (str): Tag the user cache. Different tags correspond
               to different cache directories even for the same user.
          """
 -        cache_dir = os.environ.get("SONIC_CLI_CACHE_DIR", self.CACHE_DIR)
 +        self.cache_dir = os.environ.get("SONIC_CLI_CACHE_DIR", self.CACHE_DIR)
          self.uid = os.getuid()
++        # The effective uid is the identity that creates and owns the cache
++        # entries.  Tests sometimes override os.getuid() to get a stable path,
++        # while the files are still created by the real test process.
++        self.owner_uid = os.geteuid()
          self.app_name = os.path.basename(sys.argv[0]) if app_name is None else app_name
          self.cache_directory_suffix = str(self.uid) if tag is None else f"{self.uid}-{tag}"
 -        self.cache_directory_app = os.path.join(cache_dir, self.app_name)
@@ -252,7 +277,7 @@ index c053816..6a7584e 100644
 +            return False
 +
 +        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-+            if self.uid != 0:
++            if self.owner_uid != 0:
 +                return False
 +            self._remove_path(cache_dir)
 +            try:
@@ -261,7 +286,7 @@ index c053816..6a7584e 100644
 +            except OSError:
 +                return False
 +
-+        if st.st_uid == self.uid:
++        if st.st_uid == self.owner_uid:
 +            # The caller owns the root (a test directory or an older local
 +            # cache); only the owner can and should repair its mode.
 +            try:
@@ -272,7 +297,7 @@ index c053816..6a7584e 100644
 +            # On the image /tmp/cache is root:root 1777.  A non-root caller
 +            # must accept it as-is; chmod would fail with EPERM and must not
 +            # force every command onto the temporary fallback.
-+            if self.uid != 0:
++            if self.owner_uid != 0:
 +                if not ((st.st_mode & stat.S_IWOTH) and (st.st_mode & stat.S_ISVTX)):
 +                    return False
 +            else:
@@ -282,7 +307,7 @@ index c053816..6a7584e 100644
 +                    return False
 +        else:
 +            # Root must not trust a shared cache root owned by somebody else.
-+            if self.uid != 0:
++            if self.owner_uid != 0:
 +                return False
 +            self._remove_path(cache_dir)
 +            try:
@@ -298,15 +323,15 @@ index c053816..6a7584e 100644
 -        os.makedirs(self.cache_directory, exist_ok=True)
 +    def _prepare_private_directory(self, path):
 +        """Create or validate a non-shared directory owned by the caller."""
-+        trusted = self._check_directory(path, self.uid)
++        trusted = self._check_directory(path, self.owner_uid)
 +
 +        if trusted is None:
 +            try:
 +                os.mkdir(path, 0o700)
 +            except FileExistsError:
-+                trusted = self._check_directory(path, self.uid)
++                trusted = self._check_directory(path, self.owner_uid)
 +                if trusted is not True:
-+                    if self.uid != 0:
++                    if self.owner_uid != 0:
 +                        return False
 +                    self._remove_path(path)
 +                    try:
@@ -325,7 +350,7 @@ index c053816..6a7584e 100644
 +            # A symlink, another user's directory, or a writable-by-others
 +            # directory must never be used.  Root can recreate it; a normal
 +            # user falls back to a private temporary directory.
-+            if self.uid != 0:
++            if self.owner_uid != 0:
 +                return False
 +            self._remove_path(path)
 +            try:
@@ -337,7 +362,7 @@ index c053816..6a7584e 100644
 +            os.chmod(path, 0o700)
 +        except OSError:
 +            return False
-+        return self._check_directory(path, self.uid) is True
++        return self._check_directory(path, self.owner_uid) is True
 +
 +    def _use_fallback(self):
 +        self._fallback_directory = tempfile.mkdtemp(prefix="sonic-{}-".format(self.app_name))
@@ -346,7 +371,7 @@ index c053816..6a7584e 100644
  
      def get_directory(self):
          """ Return the cache directory path """
-@@ -958,8 +1110,32 @@ class UserCache:
+@@ -958,8 +1114,32 @@ class UserCache:
  
      def remove(self):
          """ Remove the content of the cache directory """

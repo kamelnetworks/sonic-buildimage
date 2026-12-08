@@ -841,7 +841,8 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
     def test_cuj14_usercache_and_system_health(self):
         for name, files in {
             '0013-cli-usercache-shared-cache-permissions.patch':
-                {'utilities_common/cli.py', 'tests/usercache_test.py'},
+                {'utilities_common/cli.py', 'tests/usercache_test.py',
+                 'tests/icmp_test.py'},
             '0014-show-system-health-read-healthd-snapshot.patch':
                 {'show/system_health.py', 'tests/system_health_test.py'},
         }.items():
@@ -850,10 +851,11 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
 
         cli = self.patched('utilities_common/cli.py')
         self.assertIn('def _prepare_cache_root(self, cache_dir):', cli)
+        self.assertIn('self.owner_uid = os.geteuid()', cli)
         self.assertIn('user_directory = os.path.join(self.cache_dir, self.cache_directory_suffix)', cli)
         self.assertIn('app_directory = os.path.join(user_directory, self.app_name)', cli)
         self.assertIn('os.mkdir(path, 0o700)', cli)
-        self.assertIn('self._check_directory(path, self.uid)', cli)
+        self.assertIn('self._check_directory(path, self.owner_uid)', cli)
         self.assertNotIn('0o777', cli)
 
         system_health = self.patched('show/system_health.py')
