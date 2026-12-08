@@ -151,6 +151,23 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(sensor.get_reading(), (True, 31))
         self.assertEqual(self.ipmitool.calls.count('raw 4 35 1 31'), 1)
 
+    def test_drop_sensor_reading_keeps_static_cache_entries(self):
+        """Retrying one failed presence read must not wipe thresholds/factors."""
+        self.use_ipmitool(sensor_responses())
+        sensor = ipmihelper.IpmiSensor(1)
+
+        self.assertEqual(sensor.get_reading(), (True, 30))
+        self.assertEqual(sensor.get_threshold("UpperCritical"), (True, 80))
+        factor_calls = self.ipmitool.calls.count('raw 4 35 1 30')
+
+        ipmihelper.drop_cached_sensor_reading(1)
+
+        self.assertEqual(sensor.get_reading(), (True, 30))
+        self.assertEqual(sensor.get_threshold("UpperCritical"), (True, 80))
+        self.assertEqual(self.ipmitool.calls.count('raw 4 45 1'), 2)
+        self.assertEqual(self.ipmitool.calls.count('raw 4 39 1'), 1)
+        self.assertEqual(self.ipmitool.calls.count('raw 4 35 1 30'), factor_calls)
+
     def test_discrete_reading_has_no_factors_and_is_cached(self):
         self.use_ipmitool({'raw 4 45 83': ' 00 c0 01 80'})
         sensor = ipmihelper.IpmiSensor(0x53, is_discrete=True)

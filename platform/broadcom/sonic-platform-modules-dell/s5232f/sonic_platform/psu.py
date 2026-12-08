@@ -13,7 +13,7 @@ try:
     import time
 
     from sonic_platform_base.psu_base import PsuBase
-    from sonic_platform.ipmihelper import IpmiSensor, IpmiFru, clear_cache
+    from sonic_platform.ipmihelper import IpmiSensor, IpmiFru, drop_cached_sensor_reading
     from sonic_platform.fan import Fan
 except ImportError as e:
     raise ImportError(str(e) + "- required module not found")
@@ -34,15 +34,21 @@ class Psu(PsuBase):
 
     # The BMC/KCS can still be coming up during psud's first poll. A failed
     # reading is not evidence that the PSU is absent, so retry it before
-    # reporting presence. Each failed ipmitool reply is cached briefly by
-    # ipmihelper, so drop the cache before the next attempt.
+    # reporting presence. Restrict that to a short startup window and stop
+    # retrying once this sensor has produced a valid reading: a persistent
+    # invalid reply in steady state must cost exactly one read per caller, as
+    # before. Each failed ipmitool reply is cached briefly by ipmihelper, so
+    # drop only this sensor's reading entry before the next attempt.
     STATE_READ_ATTEMPTS = 3
     STATE_READ_RETRY_DELAY = 1
+    STATE_READ_RETRY_WINDOW = 10
 
     def __init__(self, psu_index):
         PsuBase.__init__(self)
         # PSU is 1-based in DellEMC platforms
         self.index = psu_index + 1
+        self._state_read_valid = False
+        self._state_retry_start = time.monotonic()
         self.state_sensor = IpmiSensor(self.SENSOR_MAPPING[self.index]["State"],
                                        is_discrete=True)
         self.voltage_sensor = IpmiSensor(self.SENSOR_MAPPING[self.index]["Voltage"])
@@ -64,14 +70,23 @@ class Psu(PsuBase):
         return "PSU{}".format(self.index)
 
     def _get_state_reading(self):
-        """Read the PSU state sensor, retrying a BMC reply that is not ready."""
+        """Read the PSU state sensor, retrying only a not-yet-ready BMC at boot."""
         is_valid, state = self.state_sensor.get_reading()
+        if is_valid:
+            self._state_read_valid = True
+            return is_valid, state
+
+        if self._state_read_valid or \
+                time.monotonic() - self._state_retry_start >= self.STATE_READ_RETRY_WINDOW:
+            return is_valid, state
+
         for _ in range(1, self.STATE_READ_ATTEMPTS):
-            if is_valid:
-                break
-            clear_cache()
+            drop_cached_sensor_reading(self.state_sensor.id)
             time.sleep(self.STATE_READ_RETRY_DELAY)
             is_valid, state = self.state_sensor.get_reading()
+            if is_valid:
+                self._state_read_valid = True
+                break
         return is_valid, state
 
     def get_presence(self):

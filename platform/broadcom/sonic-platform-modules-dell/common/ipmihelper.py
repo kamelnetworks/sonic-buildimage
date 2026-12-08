@@ -125,6 +125,18 @@ def _run_ipmitool(command):
     return result
 
 
+def drop_cached_sensor_reading(sensor_id):
+    """
+    Forget only this sensor's Get Sensor Reading reply.
+
+    A failed sensor read is cached briefly like any other reply. Retrying at
+    the platform layer needs a fresh BMC query, but must not discard unrelated
+    factor/threshold/FRU cache entries or the discrete-state tracking that
+    invalidates FRU data on a presence transition.
+    """
+    _cache.pop((NetFn_SensorEvent, Cmd_GetSensorReading, int(sensor_id)), None)
+
+
 def get_ipmitool_raw_output(args):
     """
     Returns a list the elements of which are the individual bytes of

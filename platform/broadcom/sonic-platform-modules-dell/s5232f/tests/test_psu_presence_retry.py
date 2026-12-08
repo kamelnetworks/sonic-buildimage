@@ -36,40 +36,74 @@ class PsuPresenceRetryTest(unittest.TestCase):
     def test_transient_invalid_reading_is_retried(self):
         psu = psu_module.Psu(0)
         psu.state_sensor = MagicMock()
+        psu.state_sensor.id = psu.SENSOR_MAPPING[psu.index]["State"]
         psu.state_sensor.get_reading.side_effect = [(False, 0), (True, 1)]
 
         with patch.object(psu_module.time, 'sleep') as sleep, \
-                patch.object(psu_module, 'clear_cache') as clear_cache:
+                patch.object(psu_module, 'drop_cached_sensor_reading') as drop_cache:
             self.assertTrue(psu.get_presence())
 
         self.assertEqual(psu.state_sensor.get_reading.call_count, 2)
-        clear_cache.assert_called_once_with()
+        drop_cache.assert_called_once_with(psu.state_sensor.id)
         sleep.assert_called_once_with(psu.STATE_READ_RETRY_DELAY)
 
     def test_all_invalid_readings_end_as_absent(self):
         psu = psu_module.Psu(0)
         psu.state_sensor = MagicMock()
+        psu.state_sensor.id = psu.SENSOR_MAPPING[psu.index]["State"]
         psu.state_sensor.get_reading.side_effect = [(False, 0)] * psu.STATE_READ_ATTEMPTS
 
         with patch.object(psu_module.time, 'sleep') as sleep, \
-                patch.object(psu_module, 'clear_cache') as clear_cache:
+                patch.object(psu_module, 'drop_cached_sensor_reading') as drop_cache:
             self.assertFalse(psu.get_presence())
 
         self.assertEqual(psu.state_sensor.get_reading.call_count, psu.STATE_READ_ATTEMPTS)
-        self.assertEqual(clear_cache.call_count, psu.STATE_READ_ATTEMPTS - 1)
+        self.assertEqual(drop_cache.call_count, psu.STATE_READ_ATTEMPTS - 1)
         self.assertEqual(sleep.call_count, psu.STATE_READ_ATTEMPTS - 1)
 
     def test_valid_absent_reading_is_not_retried(self):
         psu = psu_module.Psu(0)
         psu.state_sensor = MagicMock()
+        psu.state_sensor.id = psu.SENSOR_MAPPING[psu.index]["State"]
         psu.state_sensor.get_reading.return_value = (True, 0)
 
         with patch.object(psu_module.time, 'sleep') as sleep, \
-                patch.object(psu_module, 'clear_cache') as clear_cache:
+                patch.object(psu_module, 'drop_cached_sensor_reading') as drop_cache:
             self.assertFalse(psu.get_presence())
 
         psu.state_sensor.get_reading.assert_called_once_with()
-        clear_cache.assert_not_called()
+        drop_cache.assert_not_called()
+        sleep.assert_not_called()
+
+    def test_persistent_invalid_after_valid_reading_does_not_retry(self):
+        psu = psu_module.Psu(0)
+        psu.state_sensor = MagicMock()
+        psu.state_sensor.id = psu.SENSOR_MAPPING[psu.index]["State"]
+        psu.state_sensor.get_reading.side_effect = [(True, 1), (False, 0), (False, 0)]
+
+        with patch.object(psu_module.time, 'sleep') as sleep, \
+                patch.object(psu_module, 'drop_cached_sensor_reading') as drop_cache:
+            self.assertTrue(psu.get_presence())
+            self.assertFalse(psu.get_presence())
+            self.assertFalse(psu.get_presence())
+
+        self.assertEqual(psu.state_sensor.get_reading.call_count, 3)
+        drop_cache.assert_not_called()
+        sleep.assert_not_called()
+
+    def test_invalid_after_startup_window_does_not_retry(self):
+        psu = psu_module.Psu(0)
+        psu.state_sensor = MagicMock()
+        psu.state_sensor.id = psu.SENSOR_MAPPING[psu.index]["State"]
+        psu.state_sensor.get_reading.return_value = (False, 0)
+        psu._state_retry_start -= psu.STATE_READ_RETRY_WINDOW + 1
+
+        with patch.object(psu_module.time, 'sleep') as sleep, \
+                patch.object(psu_module, 'drop_cached_sensor_reading') as drop_cache:
+            self.assertFalse(psu.get_presence())
+
+        psu.state_sensor.get_reading.assert_called_once_with()
+        drop_cache.assert_not_called()
         sleep.assert_not_called()
 
 
