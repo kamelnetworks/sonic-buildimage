@@ -140,3 +140,10 @@ remove fresh-image host keys first so only the running image's fingerprint is
 presented, and preserve file modes without logging key material. The new image's
 installer/install.sh carries the same state during an in-place install, because
 when upgrading from an older image only the new image's installer payload runs.
+
+0016 makes 'show queue/priority-group watermark' and 'show priority-group
+drop counters' skip only the DPB stale-port case (#278): a name-map entry whose
+port OID resolves but is absent from COUNTERS_PORT_NAME_MAP. The scripts omit
+those rows, print one warning on stderr, and keep showing the valid ports.
+Missing port-map, index or queue-type entries for a live port still produce
+upstream's error and exit 1, including an invalid queue type.
