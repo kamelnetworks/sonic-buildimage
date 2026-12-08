@@ -10,8 +10,10 @@
 
 
 try:
+    import time
+
     from sonic_platform_base.psu_base import PsuBase
-    from sonic_platform.ipmihelper import IpmiSensor, IpmiFru
+    from sonic_platform.ipmihelper import IpmiSensor, IpmiFru, clear_cache
     from sonic_platform.fan import Fan
 except ImportError as e:
     raise ImportError(str(e) + "- required module not found")
@@ -29,6 +31,13 @@ class Psu(PsuBase):
                             "Temperature": 0xd } }
     # ( PSU-ID: FRU-ID }
     FRU_MAPPING = { 1: 1, 2: 2 }
+
+    # The BMC/KCS can still be coming up during psud's first poll. A failed
+    # reading is not evidence that the PSU is absent, so retry it before
+    # reporting presence. Each failed ipmitool reply is cached briefly by
+    # ipmihelper, so drop the cache before the next attempt.
+    STATE_READ_ATTEMPTS = 3
+    STATE_READ_RETRY_DELAY = 1
 
     def __init__(self, psu_index):
         PsuBase.__init__(self)
@@ -54,6 +63,17 @@ class Psu(PsuBase):
         """
         return "PSU{}".format(self.index)
 
+    def _get_state_reading(self):
+        """Read the PSU state sensor, retrying a BMC reply that is not ready."""
+        is_valid, state = self.state_sensor.get_reading()
+        for _ in range(1, self.STATE_READ_ATTEMPTS):
+            if is_valid:
+                break
+            clear_cache()
+            time.sleep(self.STATE_READ_RETRY_DELAY)
+            is_valid, state = self.state_sensor.get_reading()
+        return is_valid, state
+
     def get_presence(self):
         """
         Retrieves the presence of the Power Supply Unit (PSU)
@@ -62,7 +82,7 @@ class Psu(PsuBase):
             bool: True if PSU is present, False if not
         """
         presence = False
-        is_valid, state = self.state_sensor.get_reading()
+        is_valid, state = self._get_state_reading()
         if is_valid:
            if (state & 0b1):
                 presence = True
@@ -95,7 +115,7 @@ class Psu(PsuBase):
             bool: True if PSU is operating properly, False if not
         """
         status = False
-        is_valid, state = self.state_sensor.get_reading()
+        is_valid, state = self._get_state_reading()
         if is_valid:
            if (state == 0x01):
                 status = True
@@ -203,7 +223,7 @@ class Psu(PsuBase):
             passed all its internal self-tests, False if not.
         """
         status = False
-        is_valid, state = self.state_sensor.get_reading()
+        is_valid, state = self._get_state_reading()
         if is_valid:
            if (state == 0x01):
                 status = True
