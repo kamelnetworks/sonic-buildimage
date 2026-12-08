@@ -9,21 +9,95 @@
 # - specific encoder/decoder if there is special need
 #############################################################################
 try:
+    import glob
     import os.path
     from sonic_eeprom import eeprom_tlvinfo
 except ImportError as e:
     raise ImportError(str(e) + "- required module not found")
 
 
+I2C_DEVICES_DIR = '/sys/bus/i2c/devices'
+SYSTEM_EEPROM_ADDRESS = '0050'
+ISMT_ADAPTER_PREFIX = 'SMBus iSMT adapter at '
+SYSTEM_EEPROM_DEVICE_PREFIXES = ('24c16', 'at24')
+
+
+def _read_sysfs(path):
+    """Return a sysfs text attribute, or None when it is not available."""
+    try:
+        with open(path, 'r') as attr:
+            return attr.read().strip()
+    except (IOError, OSError):
+        return None
+
+
+def _is_system_eeprom_device(name):
+    """Return True/False for a known system EEPROM/SPD driver, None if unknown."""
+    if name is None:
+        return None
+    name = name.strip().lower()
+    if name.startswith('ee1004'):
+        return False
+    return any(name.startswith(prefix) for prefix in SYSTEM_EEPROM_DEVICE_PREFIXES)
+
+
+def _find_system_eeprom_path():
+    """Find the system EEPROM by adapter and device name, not by bus number.
+
+    The i801 and iSMT adapters swap i2c-0 and i2c-1 between boots. The DIMM
+    SPD on i801 is an ee1004 at 0x50 and must not be mistaken for the 24c16
+    system EEPROM behind iSMT.
+    """
+    adapters = set(glob.glob(os.path.join(I2C_DEVICES_DIR, 'i2c-*')))
+    # Keep probing the old pair for minimal sysfs trees (and tests) where
+    # globbing /sys/bus/i2c/devices is not useful.
+    adapters.update(os.path.join(I2C_DEVICES_DIR, 'i2c-{}'.format(bus)) for bus in (0, 1))
+
+    preferred = []
+    accepted = []
+    unnamed = []
+    for adapter in sorted(adapters):
+        adapter_dir = os.path.basename(adapter)
+        try:
+            bus = adapter_dir.split('-', 1)[1]
+        except IndexError:
+            continue
+        device_dir = os.path.join(adapter, '{}-{}'.format(bus, SYSTEM_EEPROM_ADDRESS))
+        eeprom_path = os.path.join(device_dir, 'eeprom')
+        if not os.path.exists(eeprom_path):
+            continue
+
+        device_name_path = os.path.join(device_dir, 'name')
+        device_name = (_read_sysfs(device_name_path)
+                       if os.path.exists(device_name_path) else None)
+        is_system = _is_system_eeprom_device(device_name)
+        if is_system is False:
+            continue
+        if is_system is None:
+            unnamed.append(eeprom_path)
+            continue
+
+        adapter_name_path = os.path.join(adapter, 'name')
+        adapter_name = (_read_sysfs(adapter_name_path)
+                        if os.path.exists(adapter_name_path) else '') or ''
+        if adapter_name.startswith(ISMT_ADAPTER_PREFIX):
+            preferred.append(eeprom_path)
+        else:
+            accepted.append(eeprom_path)
+
+    if preferred:
+        return preferred[0]
+    if accepted:
+        return accepted[0]
+    if unnamed:
+        return unnamed[0]
+    return None
+
+
 class Eeprom(eeprom_tlvinfo.TlvInfoDecoder):
 
     def __init__(self):
-        self.eeprom_path = None
-        for b in (0, 1):
-            f = '/sys/bus/i2c/devices/i2c-{0}/{0}-0050/eeprom'.format(b)
-            if os.path.exists(f):
-                self.eeprom_path = f
-                break
+        self.eeprom_path = _find_system_eeprom_path()
         if self.eeprom_path is None:
             return
         super(Eeprom, self).__init__(self.eeprom_path, 0, '', True)
