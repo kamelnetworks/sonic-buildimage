@@ -101,7 +101,7 @@ ambiguous matches with mock DBs, and guards that it stays wired into
 common_migration_ops. Keep it after the other patches when resolving series
 conflicts.
 
-0010 makes 'show muxcable debugdumpregisters' and 'show muxcable queueinfo'
+0015 makes 'show muxcable debugdumpregisters' and 'show muxcable queueinfo'
 check CONFIG_DB MUX_CABLE before sending the vendor command. On a switch with
 no Y-cable, the port is absent and xcvrd never answers the XCVRD_GET_BER
 request, so both commands previously waited for their 100 s timeout and

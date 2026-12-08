@@ -42,7 +42,7 @@ checks the behaviour the patches add:
     (including the one-lane-group mode plus an extra port on the parent's
     remaining lanes), skips ports missing from platform.json, is idempotent,
     and is a no-op without platform.json.
-  - 0010: 'show muxcable debugdumpregisters' and 'show muxcable queueinfo'
+  - 0015: 'show muxcable debugdumpregisters' and 'show muxcable queueinfo'
     check CONFIG_DB MUX_CABLE before waiting on xcvrd, so a port without a
     Y-cable prints 'Not Y-cable port' and returns instead of timing out after
     100 s (#273).
@@ -749,7 +749,7 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
                             for message in warnings), warnings)
 
     def test_muxcable_commands_skip_non_mux_ports(self):
-        patch_name = '0010-show-muxcable-skip-non-mux-ports.patch'
+        patch_name = '0015-show-muxcable-skip-non-mux-ports.patch'
         self.assertIn(patch_name, self.touched)
         self.assertTrue({'show/muxcable.py', 'tests/muxcable_test.py'} <=
                         set(self.touched[patch_name]), self.touched[patch_name])
