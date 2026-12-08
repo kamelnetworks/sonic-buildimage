@@ -796,7 +796,7 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_watermark_and_pg_drop_skip_stale_oids(self):
-        patch_name = '0017-watermark-pg-drop-skip-stale-oids.patch'
+        patch_name = '0016-watermark-pg-drop-skip-stale-oids.patch'
         self.assertIn(patch_name, self.touched)
         for rel in ('scripts/watermarkstat', 'scripts/pg-drop',
                     'tests/watermarkstat_test.py', 'tests/pgdropstat_test.py'):
