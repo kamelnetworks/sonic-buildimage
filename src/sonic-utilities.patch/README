@@ -101,7 +101,7 @@ ambiguous matches with mock DBs, and guards that it stays wired into
 common_migration_ops. Keep it after the other patches when resolving series
 conflicts.
 
-0010 makes 'show queue/priority-group watermark' and 'show priority-group
+0017 makes 'show queue/priority-group watermark' and 'show priority-group
 drop counters' skip only the DPB stale-port case (#278): a name-map entry whose
 port OID resolves but is absent from COUNTERS_PORT_NAME_MAP. The scripts omit
 those rows, print one warning on stderr, and keep showing the valid ports.
