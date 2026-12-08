@@ -1,12 +1,16 @@
 diff --git a/tests/usercache_test.py b/tests/usercache_test.py
 new file mode 100644
-index 0000000..ba77efb
+index 0000000..7bd9bd9
 --- /dev/null
 +++ b/tests/usercache_test.py
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,147 @@
 +"""UserCache trust boundary and permissions (buildimage #260)."""
 +import os
++import shutil
 +import stat
++
++import pytest
++from pathlib import Path
 +
 +from utilities_common.cli import UserCache
 +
@@ -45,6 +49,30 @@ index 0000000..ba77efb
 +    assert tagged.get_directory() == str(cache_root / f'{uid}-clear' / 'portstat')
 +    assert os.path.isdir(untagged.get_directory())
 +    assert os.path.isdir(tagged.get_directory())
++
++
++def test_root_owned_sticky_cache_root_is_used_without_chmod(tmp_path, monkeypatch):
++    # /tmp has the same shape as the image's /tmp/cache: root:root 1777.  A
++    # non-root caller cannot chmod it, so it must be accepted as-is.
++    cache_root = Path('/tmp')
++    st = cache_root.stat()
++    if not (st.st_uid == 0 and st.st_mode & stat.S_ISVTX and st.st_mode & stat.S_IWOTH):
++        pytest.skip('/tmp is not root-owned sticky 1777')
++
++    uid = os.getuid()
++    tag = 'cachetest-{}-{}'.format(os.getpid(), tmp_path.name)
++    user_dir = cache_root / '{}-{}'.format(uid, tag)
++    monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(cache_root))
++    try:
++        first = UserCache('portstat', tag=tag)
++        second = UserCache('portstat', tag=tag)
++
++        assert first.get_directory() == str(user_dir / 'portstat')
++        assert second.get_directory() == first.get_directory()
++        assert mode(user_dir) == 0o700
++        assert mode(user_dir / 'portstat') == 0o700
++    finally:
++        shutil.rmtree(user_dir, ignore_errors=True)
 +
 +
 +def test_restrictive_shared_root_is_repaired(tmp_path, monkeypatch):
@@ -100,7 +128,7 @@ index 0000000..ba77efb
 +    assert victim.is_dir()
 +
 +
-+def test_symlinked_cache_file_is_not_followed(tmp_path, monkeypatch):
++def test_symlinked_cache_file_in_untrusted_dir_is_not_followed(tmp_path, monkeypatch):
 +    cache_root = tmp_path / 'cache'
 +    cache_root.mkdir()
 +    os.chmod(cache_root, 0o1777)
@@ -124,7 +152,7 @@ index 0000000..ba77efb
 +    assert victim.read_text() == 'keep me'
 +    assert not cache.get_directory().startswith(str(cache_root))
 diff --git a/utilities_common/cli.py b/utilities_common/cli.py
-index c053816..f803195 100644
+index c053816..6a7584e 100644
 --- a/utilities_common/cli.py
 +++ b/utilities_common/cli.py
 @@ -2,9 +2,11 @@ import configparser
@@ -139,7 +167,7 @@ index c053816..f803195 100644
  
  import click
  import json
-@@ -937,20 +939,147 @@ class UserCache:
+@@ -937,20 +939,170 @@ class UserCache:
              tag (str): Tag the user cache. Different tags correspond
               to different cache directories even for the same user.
          """
@@ -193,14 +221,10 @@ index c053816..f803195 100644
 +        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
 +            return False
 +        return True
- 
--        prev_umask = os.umask(0)
++
 +    @staticmethod
 +    def _remove_path(path):
-         try:
--            os.makedirs(self.cache_directory_app, exist_ok=True)
--        finally:
--            os.umask(prev_umask)
++        try:
 +            st = os.lstat(path)
 +        except FileNotFoundError:
 +            return
@@ -215,11 +239,13 @@ index c053816..f803195 100644
 +            except FileNotFoundError:
 +                pass
  
--        self.cache_directory = os.path.join(self.cache_directory_app, self.cache_directory_suffix)
--        os.makedirs(self.cache_directory, exist_ok=True)
+-        prev_umask = os.umask(0)
 +    def _prepare_cache_root(self, cache_dir):
 +        """Create the root-owned sticky shared cache root."""
-+        try:
+         try:
+-            os.makedirs(self.cache_directory_app, exist_ok=True)
+-        finally:
+-            os.umask(prev_umask)
 +            os.makedirs(cache_dir, mode=0o1777, exist_ok=True)
 +            st = os.lstat(cache_dir)
 +        except OSError:
@@ -235,16 +261,41 @@ index c053816..f803195 100644
 +            except OSError:
 +                return False
 +
-+        if st.st_uid in (0, self.uid):
++        if st.st_uid == self.uid:
++            # The caller owns the root (a test directory or an older local
++            # cache); only the owner can and should repair its mode.
 +            try:
 +                os.chmod(cache_dir, 0o1777)
 +            except OSError:
 +                return False
-+        elif not ((st.st_mode & stat.S_IWOTH) and (st.st_mode & stat.S_ISVTX)):
-+            return False
++        elif st.st_uid == 0:
++            # On the image /tmp/cache is root:root 1777.  A non-root caller
++            # must accept it as-is; chmod would fail with EPERM and must not
++            # force every command onto the temporary fallback.
++            if self.uid != 0:
++                if not ((st.st_mode & stat.S_IWOTH) and (st.st_mode & stat.S_ISVTX)):
++                    return False
++            else:
++                try:
++                    os.chmod(cache_dir, 0o1777)
++                except OSError:
++                    return False
++        else:
++            # Root must not trust a shared cache root owned by somebody else.
++            if self.uid != 0:
++                return False
++            self._remove_path(cache_dir)
++            try:
++                os.makedirs(cache_dir, mode=0o1777)
++                st = os.lstat(cache_dir)
++                os.chmod(cache_dir, 0o1777)
++            except OSError:
++                return False
 +
 +        return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)
-+
+ 
+-        self.cache_directory = os.path.join(self.cache_directory_app, self.cache_directory_suffix)
+-        os.makedirs(self.cache_directory, exist_ok=True)
 +    def _prepare_private_directory(self, path):
 +        """Create or validate a non-shared directory owned by the caller."""
 +        trusted = self._check_directory(path, self.uid)
@@ -295,7 +346,7 @@ index c053816..f803195 100644
  
      def get_directory(self):
          """ Return the cache directory path """
-@@ -958,8 +1087,32 @@ class UserCache:
+@@ -958,8 +1110,32 @@ class UserCache:
  
      def remove(self):
          """ Remove the content of the cache directory """

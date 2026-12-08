@@ -113,8 +113,10 @@ port without a Y-cable returns "Not Y-cable port" instead of waiting 100 s for
 an xcvrd reply that never comes.
 
 0013 makes UserCache use /tmp/cache/<uid>[-tag]/<app> with /tmp/cache kept
-root-owned sticky 1777. The per-user directory is the trust boundary: it must
-be a real directory, owned by the caller, with no group/other write bits. Root
+root-owned sticky 1777. A non-root caller accepts that root as-is instead of
+trying to chmod it, so counter clears keep their persistent cache. The
+per-user directory is the trust boundary: it must be a real directory,
+owned by the caller, with no group/other write bits. Root
 recreates an untrusted user directory; a non-root caller falls back to a
 private mkdtemp directory. <app> is 0700 inside the user directory, so no
 cache directory is 0777. This keeps the first user's command from locking out
