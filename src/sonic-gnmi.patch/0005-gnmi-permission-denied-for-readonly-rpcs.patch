@@ -1,0 +1,184 @@
+From fa61347ee4617023843c21c4855ff65d2845203b Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Wed, 9 Dec 2026 00:00:47 +0000
+Subject: [PATCH] gnmi: return PermissionDenied for read-only authorization
+ denials
+
+checkRoleAccess returns an ordinary error after successful authentication; gRPC therefore surfaced read-only Set and mutating gNOI denials as Unknown. Wrap the role-check error in codes.PermissionDenied from authenticate, keeping failed authentication as Unauthenticated.
+
+Also populate rc.Auth.User from the verified certificate common name, matching upstream sonic-gnmi, so the denial names the read-only identity instead of starting with an empty user.
+
+The pinned tree already authenticates File.Remove before looking at the path, so a read-only client cannot probe missing paths. Tests cover a read-only Set, System.Reboot, and File.Remove of a missing path, all expecting PermissionDenied and the certificate identity in the message. This follows upstream ab0b91e/482840d.
+---
+ gnmi_server/clientCertAuth.go                |  1 +
+ gnmi_server/gnoi_write_authorization_test.go | 55 ++++++++++++++++++++
+ gnmi_server/server.go                        |  5 +-
+ gnmi_server/set_bypass_authz_test.go         | 13 +++--
+ 4 files changed, 70 insertions(+), 4 deletions(-)
+
+diff --git a/gnmi_server/clientCertAuth.go b/gnmi_server/clientCertAuth.go
+index 5213993..824a5f8 100644
+--- a/gnmi_server/clientCertAuth.go
++++ b/gnmi_server/clientCertAuth.go
+@@ -133,6 +133,7 @@ func ClientCertAuthenAndAuthor(ctx context.Context, serviceConfigTableName strin
+ 	if len(username) == 0 {
+ 		return ctx, status.Error(codes.Unauthenticated, "invalid username in certificate common name.")
+ 	}
++	rc.Auth.User = username
+ 
+ 	if serviceConfigTableName != "" {
+ 		if err := PopulateAuthStructByCommonName(username, &rc.Auth, serviceConfigTableName); err != nil {
+diff --git a/gnmi_server/gnoi_write_authorization_test.go b/gnmi_server/gnoi_write_authorization_test.go
+index 2c507d6..ea09954 100644
+--- a/gnmi_server/gnoi_write_authorization_test.go
++++ b/gnmi_server/gnoi_write_authorization_test.go
+@@ -6,12 +6,14 @@ import (
+ 	"crypto/x509"
+ 	"crypto/x509/pkix"
+ 	"io"
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/agiledragon/gomonkey/v2"
+ 	resetpb "github.com/openconfig/gnoi/factory_reset"
+ 	filepb "github.com/openconfig/gnoi/file"
+ 	ospb "github.com/openconfig/gnoi/os"
++	syspb "github.com/openconfig/gnoi/system"
+ 	gnoifile "github.com/sonic-net/sonic-gnmi/pkg/gnoi/file"
+ 	ssc "github.com/sonic-net/sonic-gnmi/sonic_service_client"
+ 	"github.com/sonic-net/sonic-gnmi/swsscommon"
+@@ -245,6 +247,7 @@ func TestGNOIWriteAuthorization(t *testing.T) {
+ 			commonName: "gnoi-reader",
+ 			role:       "gnoi_readonly",
+ 			denied:     true,
++			wantCode:   codes.PermissionDenied,
+ 		},
+ 		{
+ 			name:       "UnknownIdentity",
+@@ -279,6 +282,9 @@ func TestGNOIWriteAuthorization(t *testing.T) {
+ 					if identity.wantCode != codes.OK && status.Code(err) != identity.wantCode {
+ 						t.Fatalf("status code = %v, want %v: %v", status.Code(err), identity.wantCode, err)
+ 					}
++					if identity.wantCode == codes.PermissionDenied && !strings.Contains(err.Error(), identity.commonName) {
++						t.Fatalf("denial message %q does not name the certificate identity %q", err.Error(), identity.commonName)
++					}
+ 					if backendCalls != 0 {
+ 						t.Fatalf("backend calls after denial = %d, want 0", backendCalls)
+ 					}
+@@ -287,3 +293,52 @@ func TestGNOIWriteAuthorization(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestGNOIReadOnlyPermissionDenied(t *testing.T) {
++	if !swsscommon.SonicDBConfigIsInit() {
++		swsscommon.SonicDBConfigInitialize()
++	}
++
++	const tableName = "GNMI_CLIENT_CERT"
++	configDB := swsscommon.NewDBConnector("CONFIG_DB", uint(0), true)
++	certTable := swsscommon.NewTable(configDB, tableName)
++	t.Cleanup(func() {
++		configDB.Flushdb()
++		swsscommon.DeleteTable(certTable)
++		swsscommon.DeleteDBConnector(configDB)
++	})
++	certTable.Hset("gnoi-reader", "role@", "gnoi_readonly")
++
++	cfg := &Config{
++		ConfigTableName: tableName,
++		UserAuth: AuthTypes{
++			"password": false,
++			"cert":     true,
++			"jwt":      false,
++		},
++	}
++
++	t.Run("System.Reboot", func(t *testing.T) {
++		srv := &Server{config: cfg}
++		_, err := srv.Reboot(writeAuthorizationContext("gnoi-reader"), &syspb.RebootRequest{})
++		if status.Code(err) != codes.PermissionDenied {
++			t.Fatalf("System.Reboot status code = %v, want PermissionDenied: %v", status.Code(err), err)
++		}
++		if !strings.Contains(err.Error(), "gnoi-reader") {
++			t.Fatalf("System.Reboot denial %q does not name the certificate identity", err.Error())
++		}
++	})
++
++	t.Run("File.Remove missing path", func(t *testing.T) {
++		srv := &FileServer{Server: &Server{config: cfg}}
++		_, err := srv.Remove(writeAuthorizationContext("gnoi-reader"), &filepb.RemoveRequest{
++			RemoteFile: "/tmp/does-not-exist-271",
++		})
++		if status.Code(err) != codes.PermissionDenied {
++			t.Fatalf("File.Remove status code = %v, want PermissionDenied before path lookup: %v", status.Code(err), err)
++		}
++		if !strings.Contains(err.Error(), "gnoi-reader") {
++			t.Fatalf("File.Remove denial %q does not name the certificate identity", err.Error())
++		}
++	})
++}
+diff --git a/gnmi_server/server.go b/gnmi_server/server.go
+index 724c33e..57146a3 100644
+--- a/gnmi_server/server.go
++++ b/gnmi_server/server.go
+@@ -898,7 +898,10 @@ func authenticate(config *Config, ctx context.Context, target string, writeAcces
+ 	// setups or upgrade paths where GNMI_CLIENT_CERT is empty).
+ 	if config.ConfigTableName != "" {
+ 		if err := checkRoleAccess(&rc.Auth, target, writeAccess); err != nil {
+-			return ctx, err
++			// Authentication succeeded; this is an authorization denial. Mapping
++			// it to a gRPC status here keeps Set and every mutating gNOI RPC on
++			// PermissionDenied instead of the transport default Unknown.
++			return ctx, status.Error(codes.PermissionDenied, err.Error())
+ 		}
+ 	}
+ 
+diff --git a/gnmi_server/set_bypass_authz_test.go b/gnmi_server/set_bypass_authz_test.go
+index 750f9df..cec6c73 100644
+--- a/gnmi_server/set_bypass_authz_test.go
++++ b/gnmi_server/set_bypass_authz_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"crypto/x509/pkix"
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/agiledragon/gomonkey/v2"
+@@ -127,6 +128,7 @@ func TestSetBypassCertificateAuthorization(t *testing.T) {
+ 		commonName       string
+ 		wantErr          bool
+ 		wantCode         codes.Code
++		wantMessage      string
+ 		wantBackendCalls int
+ 	}{
+ 		{
+@@ -135,9 +137,11 @@ func TestSetBypassCertificateAuthorization(t *testing.T) {
+ 			wantBackendCalls: 1,
+ 		},
+ 		{
+-			name:       "mapped read-only denial",
+-			commonName: "mapped-readonly",
+-			wantErr:    true,
++			name:        "mapped read-only denial",
++			commonName:  "mapped-readonly",
++			wantErr:     true,
++			wantCode:    codes.PermissionDenied,
++			wantMessage: "mapped-readonly does not have access, target gnmi_config_db, role gnmi_config_db_readonly",
+ 		},
+ 		{
+ 			name:       "unmapped identity denial",
+@@ -160,6 +164,9 @@ func TestSetBypassCertificateAuthorization(t *testing.T) {
+ 				if test.wantCode != codes.OK && status.Code(err) != test.wantCode {
+ 					t.Fatalf("Set() error code = %s, want %s", status.Code(err), test.wantCode)
+ 				}
++				if test.wantMessage != "" && !strings.Contains(err.Error(), test.wantMessage) {
++					t.Fatalf("Set() error = %q, want message containing %q", err.Error(), test.wantMessage)
++				}
+ 				if response != nil {
+ 					t.Fatalf("Set() response = %v, want nil after denial", response)
+ 				}
+-- 
+2.47.3
+
