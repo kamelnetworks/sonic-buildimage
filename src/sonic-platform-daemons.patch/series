@@ -1,2 +1,3 @@
 0001-xcvrd-verify-and-retry-sff-tx-disable-writes.patch
 0002-xcvrd-reject-incomplete-transceiver-info-and-retry.patch
+0004-xcvrd-report-present-unreadable-eeprom.patch

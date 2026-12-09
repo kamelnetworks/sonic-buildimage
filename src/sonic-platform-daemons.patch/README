@@ -27,3 +27,16 @@ Patches applied to src/sonic-platform-daemons during the sonic-xcvrd wheel build
     task_worker() passes.
   - Serialize per-physical-port transceiver EEPROM I/O across xcvrd threads via
     common.get_pport_lock(physical_port).
+
+0004-xcvrd-report-present-unreadable-eeprom.patch
+  Report a present module whose EEPROM read hangs or fails (#279):
+  - Run the transceiver-info read in a daemon worker with a 5 s timeout and
+    keep an ERR log once per physical-port failure episode (cleared on success).
+  - Publish an Unknown/N/A TRANSCEIVER_INFO entry for a present but unreadable
+    module, and keep TRANSCEIVER_STATUS_SW inserted with an EEPROM error, so
+    the CLI does not report the port as absent.
+  - Keep the existing 60 s retry set. After three consecutive failed retries,
+    reset the module once per episode (the same operation as `sfputil reset`);
+    a later successful read restores the real info and clears the error.
+  This is 0004 because #292 is carrying 0003; the series is expected to apply
+  as 0001-0004 once both PRs land.
