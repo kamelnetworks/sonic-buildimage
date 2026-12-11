@@ -1,10 +1,7 @@
 """PSU presence must not treat a not-yet-ready BMC as an absent PSU (#283).
 
-psud logs "PSU1 is not present" at ERR on the first poll if the Dell PSU
-get_presence() returns False. On the S5232F the first ipmitool sensor read
-after boot can fail while the BMC/KCS is still coming up; the next psud poll
-reads the PSU as present. Retry an invalid state-sensor reply before calling
-the PSU absent.
+The first psud poll must allow the BMC time to report presence, including
+when the first few responses are invalid or have the presence bit clear.
 """
 import importlib.util
 import sys
@@ -33,63 +30,68 @@ psu_module = load_psu_module()
 
 
 class PsuPresenceRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.enterContext(patch.object(psu_module.time, 'monotonic', side_effect=lambda: self.now))
+        self.sleep = self.enterContext(patch.object(psu_module.time, 'sleep', side_effect=self.advance))
+        self.drop_cache = self.enterContext(patch.object(psu_module, 'drop_cached_sensor_reading'))
+
+    def advance(self, seconds):
+        self.now += seconds
+
     def test_transient_invalid_reading_is_retried(self):
         psu = psu_module.Psu(0)
         psu.state_sensor = MagicMock()
         psu.state_sensor.id = psu.SENSOR_MAPPING[psu.index]["State"]
         psu.state_sensor.get_reading.side_effect = [(False, 0), (True, 1)]
 
-        with patch.object(psu_module.time, 'sleep') as sleep, \
-                patch.object(psu_module, 'drop_cached_sensor_reading') as drop_cache:
-            self.assertTrue(psu.get_presence())
+        self.assertTrue(psu.get_presence())
 
         self.assertEqual(psu.state_sensor.get_reading.call_count, 2)
-        drop_cache.assert_called_once_with(psu.state_sensor.id)
-        sleep.assert_called_once_with(psu.STATE_READ_RETRY_DELAY)
+        self.drop_cache.assert_called_once_with(psu.state_sensor.id)
+        self.sleep.assert_called_once_with(psu.STATE_READ_RETRY_DELAY)
 
-    def test_all_invalid_readings_end_as_absent(self):
+    def test_first_poll_waits_for_late_presence(self):
         psu = psu_module.Psu(0)
-        psu.state_sensor = MagicMock()
-        psu.state_sensor.id = psu.SENSOR_MAPPING[psu.index]["State"]
-        psu.state_sensor.get_reading.side_effect = [(False, 0)] * psu.STATE_READ_ATTEMPTS
-
-        with patch.object(psu_module.time, 'sleep') as sleep, \
-                patch.object(psu_module, 'drop_cached_sensor_reading') as drop_cache:
-            self.assertFalse(psu.get_presence())
-
-        self.assertEqual(psu.state_sensor.get_reading.call_count, psu.STATE_READ_ATTEMPTS)
-        self.assertEqual(drop_cache.call_count, psu.STATE_READ_ATTEMPTS - 1)
-        self.assertEqual(sleep.call_count, psu.STATE_READ_ATTEMPTS - 1)
-
-    def test_valid_absent_reading_is_not_retried(self):
-        psu = psu_module.Psu(0)
-        psu.state_sensor = MagicMock()
-        psu.state_sensor.id = psu.SENSOR_MAPPING[psu.index]["State"]
-        psu.state_sensor.get_reading.return_value = (True, 0)
-
-        with patch.object(psu_module.time, 'sleep') as sleep, \
-                patch.object(psu_module, 'drop_cached_sensor_reading') as drop_cache:
-            self.assertFalse(psu.get_presence())
-
-        psu.state_sensor.get_reading.assert_called_once_with()
-        drop_cache.assert_not_called()
-        sleep.assert_not_called()
-
-    def test_persistent_invalid_after_valid_reading_does_not_retry(self):
-        psu = psu_module.Psu(0)
-        psu.state_sensor = MagicMock()
-        psu.state_sensor.id = psu.SENSOR_MAPPING[psu.index]["State"]
-        psu.state_sensor.get_reading.side_effect = [(True, 1), (False, 0), (False, 0)]
-
-        with patch.object(psu_module.time, 'sleep') as sleep, \
-                patch.object(psu_module, 'drop_cached_sensor_reading') as drop_cache:
+        self.now = 5
+        with patch.object(psu.state_sensor, 'get_reading', side_effect=[
+                (True, 0), (False, 0), (False, 0), (True, 0), (False, 0),
+                (False, 0), (True, 0), (True, 0), (False, 0), (False, 0), (True, 1)
+        ]) as read:
             self.assertTrue(psu.get_presence())
-            self.assertFalse(psu.get_presence())
-            self.assertFalse(psu.get_presence())
+            self.assertEqual(self.now, 15)
+            self.assertEqual(read.call_count, 11)
+            self.assertEqual(self.drop_cache.call_count, 10)
 
-        self.assertEqual(psu.state_sensor.get_reading.call_count, 3)
-        drop_cache.assert_not_called()
-        sleep.assert_not_called()
+    def test_startup_absence_expires_at_deadline(self):
+        for state in [(False, 0), (True, 0)]:
+            with self.subTest(state=state):
+                self.now = 0
+                self.sleep.reset_mock()
+                self.drop_cache.reset_mock()
+                psu = psu_module.Psu(0)
+                self.now = psu.STATE_READ_RETRY_WINDOW - 1.5
+                with patch.object(psu.state_sensor, 'get_reading', return_value=state) as read:
+                    self.assertFalse(psu.get_presence())
+                    self.assertEqual(self.now, psu.STATE_READ_RETRY_WINDOW)
+                    self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [1, 0.5])
+                    self.assertEqual(self.drop_cache.call_count, 2)
+                    self.assertFalse(psu.get_presence())
+                    self.assertEqual(read.call_count, 4)
+                    self.assertEqual(self.drop_cache.call_count, 2)
+
+    def test_presence_seen_then_removal_or_invalid_is_immediate(self):
+        psu = psu_module.Psu(0)
+        # A powered-off but present PSU still confirms the slot is populated.
+        with patch.object(psu.state_sensor, 'get_reading', side_effect=[
+                (True, 3), (True, 0), (False, 0)
+        ]) as read:
+            self.assertFalse(psu.get_powergood_status())
+            self.assertFalse(psu.get_presence())
+            self.assertFalse(psu.get_presence())
+        self.assertEqual(read.call_count, 3)
+        self.drop_cache.assert_not_called()
+        self.sleep.assert_not_called()
 
     def test_invalid_after_startup_window_does_not_retry(self):
         psu = psu_module.Psu(0)
@@ -98,13 +100,11 @@ class PsuPresenceRetryTest(unittest.TestCase):
         psu.state_sensor.get_reading.return_value = (False, 0)
         psu._state_retry_start -= psu.STATE_READ_RETRY_WINDOW + 1
 
-        with patch.object(psu_module.time, 'sleep') as sleep, \
-                patch.object(psu_module, 'drop_cached_sensor_reading') as drop_cache:
-            self.assertFalse(psu.get_presence())
+        self.assertFalse(psu.get_presence())
 
         psu.state_sensor.get_reading.assert_called_once_with()
-        drop_cache.assert_not_called()
-        sleep.assert_not_called()
+        self.drop_cache.assert_not_called()
+        self.sleep.assert_not_called()
 
 
 if __name__ == '__main__':

@@ -121,6 +121,10 @@ def fan_responses(direction_byte, present=True):
 
 
 class FanDirectionTest(unittest.TestCase):
+    def setUp(self):
+        # These tests cover steady-state fan behavior. Test startup timing separately.
+        self.enterContext(patch.object(psu_module.Psu, 'STATE_READ_RETRY_WINDOW', 0))
+
     def use_ipmitool(self, responses):
         self.ipmitool = FakeIpmitool(responses)
         self.enterContext(patch.object(ipmihelper.subprocess, 'Popen', self.ipmitool))
