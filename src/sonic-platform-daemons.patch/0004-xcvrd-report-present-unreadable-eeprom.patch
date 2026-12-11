@@ -1,7 +1,27 @@
 diff --git a/sonic-xcvrd/tests/test_xcvrd.py b/sonic-xcvrd/tests/test_xcvrd.py
-index 86f557a..9729d1a 100644
+index 86f557a..b6bc6d3 100644
 --- a/sonic-xcvrd/tests/test_xcvrd.py
 +++ b/sonic-xcvrd/tests/test_xcvrd.py
+@@ -5802,16 +5802,16 @@ class TestXcvrdScript(object):
+         assert mock_post_sfp_info.call_count == 0
+ 
+         task.retry_eeprom_set.add('Ethernet0')
+-        task.last_retry_eeprom_time = time.time()
++        task.last_retry_eeprom_time = time.monotonic()
+         task.retry_eeprom_reading()
+         assert mock_post_sfp_info.call_count == 0
+ 
+-        task.last_retry_eeprom_time = 0
++        task.last_retry_eeprom_time = None
+         mock_post_sfp_info.return_value = SFP_EEPROM_NOT_READY
+         task.retry_eeprom_reading()
+         assert 'Ethernet0' in task.retry_eeprom_set
+ 
+-        task.last_retry_eeprom_time = 0
++        task.last_retry_eeprom_time = None
+         mock_post_sfp_info.return_value = None
+         task.retry_eeprom_reading()
+         assert 'Ethernet0' not in task.retry_eeprom_set
 @@ -6021,7 +6021,8 @@ class TestXcvrdScript(object):
          # SFP information is not in the DB, and SFP is present, and SFP has no error, but SFP EEPROM reading failed
          task.on_add_logical_port(port_change_event)
@@ -12,7 +32,7 @@ index 86f557a..9729d1a 100644
          assert mock_post_sfp_info.call_count == 1
          mock_post_sfp_info.assert_called_with('Ethernet0', task.port_mapping, int_tbl, {})
          assert task.dom_db_utils.post_port_dom_thresholds_to_db.call_count == 0
-@@ -6148,6 +6149,111 @@ class TestXcvrdScript(object):
+@@ -6148,6 +6149,145 @@ class TestXcvrdScript(object):
          mock_chassis.get_sfp = MagicMock(side_effect=Exception)
          assert not _wrapper_get_transceiver_info(1)
  
@@ -23,7 +43,7 @@ index 86f557a..9729d1a 100644
 +                                                              mock_log_error):
 +        """A hung EEPROM read times out, returns no info, and logs once."""
 +        import xcvrd.xcvrd as xcvrd_module
-+        xcvrd_module._eeprom_read_failure_logged.clear()
++        xcvrd_module._eeprom_read_failures.clear()
 +
 +        valid_info = {'type': 'QSFP28', 'manufacturer': 'INNOLIGHT', 'model': 'TR-FC13T-NFB'}
 +        mock_sfp = MagicMock()
@@ -41,7 +61,7 @@ index 86f557a..9729d1a 100644
 +
 +        assert mock_log_error.call_count == 1
 +        assert 'timed out' in mock_log_error.call_args.args[0]
-+        xcvrd_module._eeprom_read_failure_logged.clear()
++        xcvrd_module._eeprom_read_failures.clear()
 +
 +    @patch('xcvrd.xcvrd_utilities.port_event_helper.PortMapping.logical_port_name_to_physical_port_list', MagicMock(return_value=[0]))
 +    @patch('xcvrd.xcvrd_utilities.common._wrapper_get_presence', MagicMock(return_value=True))
@@ -74,7 +94,7 @@ index 86f557a..9729d1a 100644
 +                                                           mock_log_error):
 +        """A failed read is logged, then a successful read clears the episode."""
 +        import xcvrd.xcvrd as xcvrd_module
-+        xcvrd_module._eeprom_read_failure_logged.clear()
++        xcvrd_module._eeprom_read_failures.clear()
 +
 +        valid_info = {'type': 'QSFP28', 'manufacturer': 'INNOLIGHT', 'model': 'TR-FC13T-NFB'}
 +        mock_sfp = MagicMock()
@@ -87,45 +107,79 @@ index 86f557a..9729d1a 100644
 +
 +        assert xcvrd_module._wrapper_get_transceiver_info(43) is None
 +        assert xcvrd_module._wrapper_get_transceiver_info(43) == valid_info
-+        assert 43 not in xcvrd_module._eeprom_read_failure_logged
++        assert 43 not in xcvrd_module._eeprom_read_failures
 +        assert xcvrd_module._wrapper_get_transceiver_info(43) is None
 +
 +        # Two separate failure episodes => two error logs.
 +        assert mock_log_error.call_count == 2
-+        xcvrd_module._eeprom_read_failure_logged.clear()
++        xcvrd_module._eeprom_read_failures.clear()
 +
-+    @patch('xcvrd.xcvrd.post_port_sfp_info_to_db', MagicMock(return_value=SFP_EEPROM_NOT_READY))
-+    @patch('xcvrd.xcvrd_utilities.common.get_port_device')
-+    @patch('xcvrd.xcvrd_utilities.port_event_helper.PortMapping.logical_port_name_to_physical_port_list', MagicMock(return_value=[0]))
-+    def test_SfpStateUpdateTask_retry_resets_eeprom_once_per_episode(self, mock_get_device):
-+        """After repeated failed retries, reset the module once per episode."""
-+        mock_sfp = MagicMock()
-+        mock_sfp.reset = MagicMock(return_value=True)
-+        mock_get_device.return_value = mock_sfp
++    @pytest.mark.parametrize("sibling_state", ["down", "up", None])
++    def test_eeprom_retry_timing_and_breakout_reset(self, sibling_state):
++        import xcvrd.xcvrd as xcvrd_module
 +
-+        port_mapping = PortMapping()
-+        task = SfpStateUpdateTask(DEFAULT_NAMESPACE, port_mapping, MagicMock(),
++        physical_port = 3
++        ports = ['Ethernet8', 'Ethernet9', 'Ethernet10', 'Ethernet11']
++        mapping = PortMapping()
++        mapping.logical_port_list = ports
++        mapping.logical_to_physical = {p: physical_port for p in ports}
++        mapping.logical_to_asic = dict.fromkeys(ports, 0)
++        mapping.physical_to_logical = {physical_port: ports}
++        task = SfpStateUpdateTask(DEFAULT_NAMESPACE, mapping, MagicMock(),
 +                                  threading.Event(), threading.Event())
-+        task.xcvr_table_helper = MagicMock()
-+        task.xcvr_table_helper.get_status_sw_tbl = MagicMock(return_value=MagicMock())
-+        task.retry_eeprom_set.add('Ethernet0')
-+        task.eeprom_read_failure_count['Ethernet0'] = EEPROM_READ_RESET_AFTER_FAILURES - 1
-+        task.last_retry_eeprom_time = 0
-+        task.retry_eeprom_reading()
++        states = dict.fromkeys(ports, 'down')
++        states[ports[-1]] = sibling_state
++        port_table = MagicMock()
++        port_table.get.side_effect = lambda port: (True, [('oper_status', states[port])])
++        status_table = MagicMock()
++        device = MagicMock()
++        now = 0
++        with patch.object(xcvrd_module.time, 'monotonic', side_effect=lambda: now), \
++                patch.dict(xcvrd_module._eeprom_read_failures, clear=True), \
++                patch.object(xcvrd_module.swsscommon, 'Table', return_value=port_table), \
++                patch.object(xcvrd_module.port_event_helper, 'get_port_mapping', return_value=mapping), \
++                patch.object(task.xcvr_table_helper, 'get_status_sw_tbl', return_value=status_table), \
++                patch.object(common, '_wrapper_get_presence', return_value=True), \
++                patch.object(common, 'get_port_device', return_value=device), \
++                patch.object(xcvrd_module, '_read_transceiver_info', return_value=None) as read:
++            task.init()
++            assert task.retry_eeprom_set == set(ports)
++            for port, fields in (call.args for call in status_table.set.call_args_list):
++                assert port in ports
++                assert dict(fields) == {'status': '1', 'error': EEPROM_READ_ERROR}
++            assert status_table.set.call_count == len(ports)
++            for now in (0, 59, 60, 61, 119, 120, 179):
++                task.retry_eeprom_reading()
++                device.reset.assert_not_called()
++            assert read.call_count == 3  # Initial read and two retries, one read per cage.
 +
-+        mock_sfp.reset.assert_called_once()
-+        assert 'Ethernet0' in task.eeprom_reset_attempted
++            now = 180
++            task.retry_eeprom_reading()
++            assert read.call_count == 4
++            if sibling_state == 'down':
++                device.reset.assert_called_once()
++            else:
++                device.reset.assert_not_called()
++                states[ports[-1]] = 'down'
 +
-+        # Same episode: no second reset.
-+        task.last_retry_eeprom_time = 0
-+        task.retry_eeprom_reading()
-+        mock_sfp.reset.assert_called_once()
++            for now in (240, 300):
++                task.retry_eeprom_reading()
++            device.reset.assert_called_once()
++
++            # A successful read ends the episode and grants a later failure its own budget.
++            read.return_value = {'type': 'QSFP28', 'manufacturer': 'VENDOR', 'model': 'MODEL'}
++            assert xcvrd_module._wrapper_get_transceiver_info(physical_port) is not None
++            read.return_value = None
++            assert xcvrd_module._wrapper_get_transceiver_info(physical_port) is None
++            for now in (360, 420, 480):
++                task.retry_eeprom_reading()
++            assert device.reset.call_count == 2
 +
      @pytest.mark.parametrize("mock_sfp, expected", [
          (MagicMock(is_transceiver_vdm_supported=MagicMock(side_effect=NotImplementedError)), False),
          (MagicMock(is_transceiver_vdm_supported=MagicMock(return_value=False)), False),
 diff --git a/sonic-xcvrd/xcvrd/xcvrd.py b/sonic-xcvrd/xcvrd/xcvrd.py
-index 808f29a..6277494 100644
+index 808f29a..a02923f 100644
 --- a/sonic-xcvrd/xcvrd/xcvrd.py
 +++ b/sonic-xcvrd/xcvrd/xcvrd.py
 @@ -79,6 +79,11 @@ STATE_EXIT = 2
@@ -140,13 +194,19 @@ index 808f29a..6277494 100644
  SFPUTIL_LOAD_ERROR = 1
  PORT_CONFIG_LOAD_ERROR = 2
  NOT_IMPLEMENTED_ERROR = 3
-@@ -101,9 +106,60 @@ platform_chassis = None
+@@ -101,9 +106,66 @@ platform_chassis = None
  # by DaemonXcvrd
  helper_logger = syslogger.SysLogger(SYSLOG_IDENTIFIER, enable_runtime_config=True)
  
-+# Physical ports whose EEPROM read failure has already been logged in the
-+# current failure episode. Cleared as soon as a read succeeds.
-+_eeprom_read_failure_logged = set()
++class EepromReadFailure:
++    def __init__(self):
++        self.started_at = time.monotonic()
++        self.retries = 0
++        self.reset_attempted = False
++
++
++# One hardware recovery episode per physical cage, shared by breakout ports.
++_eeprom_read_failures = {}
 +
 +# Physical ports whose latest read returned an incomplete/garbage info dict
 +# rather than an actual EEPROM read failure.  Those must stay unpublished so the
@@ -159,16 +219,16 @@ index 808f29a..6277494 100644
 +
 +def _report_eeprom_read_failure(physical_port, reason):
 +    """Log one error per physical port until its EEPROM read recovers."""
-+    if physical_port in _eeprom_read_failure_logged:
++    if physical_port in _eeprom_read_failures:
 +        return
-+    _eeprom_read_failure_logged.add(physical_port)
++    _eeprom_read_failures[physical_port] = EepromReadFailure()
 +    helper_logger.log_error(
 +        "Transceiver EEPROM read failed for physical port {}: {}; "
 +        "reporting the module as present with unknown info and retrying".format(
 +            physical_port, reason))
 +
 +def _clear_eeprom_read_failure(physical_port):
-+    _eeprom_read_failure_logged.discard(physical_port)
++    _eeprom_read_failures.pop(physical_port, None)
 +
 +def _call_with_timeout(physical_port, read_func):
 +    """Run an EEPROM/transceiver call, failing after EEPROM_READ_TIMEOUT_SECS."""
@@ -201,7 +261,7 @@ index 808f29a..6277494 100644
  def _wrapper_is_replaceable(physical_port):
      if platform_chassis is not None:
          try:
-@@ -142,34 +198,32 @@ def _drop_cached_xcvr_api(physical_port):
+@@ -142,34 +204,33 @@ def _drop_cached_xcvr_api(physical_port):
          pass
  
  
@@ -249,6 +309,7 @@ index 808f29a..6277494 100644
 +        # Drop it so the retry re-probes the module.
 +        _incomplete_xcvr_info_ports.add(physical_port)
 +        _report_eeprom_read_failure(physical_port, "incomplete transceiver info")
++        _eeprom_read_failures[physical_port].retries = 0
 +        _drop_cached_xcvr_api(physical_port)
          return None
 +    _incomplete_xcvr_info_ports.discard(physical_port)
@@ -256,7 +317,7 @@ index 808f29a..6277494 100644
      return port_info_dict
  
  # Soak SFP insert event until management init completes
-@@ -223,6 +277,32 @@ def _wrapper_get_sfp_error_description(physical_port):
+@@ -223,6 +284,32 @@ def _wrapper_get_sfp_error_description(physical_port):
  
  # Update port sfp info in db
  
@@ -289,7 +350,7 @@ index 808f29a..6277494 100644
  
  def post_port_sfp_info_to_db(logical_port_name, port_mapping, table, transceiver_dict,
                               stop_event=threading.Event()):
-@@ -292,6 +372,11 @@ def post_port_sfp_info_to_db(logical_port_name, port_mapping, table, transceiver
+@@ -292,6 +379,11 @@ def post_port_sfp_info_to_db(logical_port_name, port_mapping, table, transceiver
                      ])
                  table.set(port_name, fvs)
              else:
@@ -301,18 +362,17 @@ index 808f29a..6277494 100644
                  return SFP_EEPROM_NOT_READY
  
          except NotImplementedError:
-@@ -321,6 +406,10 @@ class SfpStateUpdateTask(threading.Thread):
+@@ -321,8 +413,7 @@ class SfpStateUpdateTask(threading.Thread):
          self.port_mapping = copy.deepcopy(port_mapping)
          # A set to hold those logical port name who fail to read EEPROM
          self.retry_eeprom_set = set()
-+        # Consecutive failed reads per logical port; after a few failures try a
-+        # module reset once per failure episode, like `sfputil reset`.
-+        self.eeprom_read_failure_count = {}
-+        self.eeprom_reset_attempted = set()
-         # To avoid retry EEPROM read too fast, record the last EEPROM read timestamp in this member
-         self.last_retry_eeprom_time = 0
+-        # To avoid retry EEPROM read too fast, record the last EEPROM read timestamp in this member
+-        self.last_retry_eeprom_time = 0
++        self.last_retry_eeprom_time = None
          # A dict to hold SFP error event, for SFP insert/remove event, it is not necessary to cache them
-@@ -442,13 +531,19 @@ class SfpStateUpdateTask(threading.Thread):
+         # because _wrapper_get_presence returns the SFP presence status
+         self.sfp_error_dict = {}
+@@ -442,13 +533,18 @@ class SfpStateUpdateTask(threading.Thread):
                  if not common._wrapper_get_presence(physical_port):
                      common.update_port_transceiver_status_table_sw(logical_port_name, xcvr_table_helper.get_status_sw_tbl(asic_index), sfp_status_helper.SFP_STATUS_REMOVED)
                  else:
@@ -328,12 +388,21 @@ index 808f29a..6277494 100644
  
          # Post all the current interface sfp/dom threshold info to STATE_DB
          self.retry_eeprom_set = self._post_port_sfp_info_and_dom_thr_to_db_once(port_mapping_data, self.xcvr_table_helper, self.main_thread_stop_event)
-+        for logical_port_name in self.retry_eeprom_set:
-+            self.eeprom_read_failure_count[logical_port_name] = 1
++        self.last_retry_eeprom_time = time.monotonic()
          helper_logger.log_notice("SfpStateUpdateTask: Posted all port DOM/SFP info to DB")
  
          # Init port sfp status sw table
-@@ -626,7 +721,13 @@ class SfpStateUpdateTask(threading.Thread):
+@@ -600,6 +696,9 @@ class SfpStateUpdateTask(threading.Thread):
+                             self.sfp_error_dict[key] = (value, error_dict)
+                         else:
+                             self.sfp_error_dict.pop(key, None)
++                        if value == sfp_status_helper.SFP_STATUS_REMOVED:
++                            _clear_eeprom_read_failure(int(key))
++                            _incomplete_xcvr_info_ports.discard(int(key))
+                         logical_port_list = self.port_mapping.get_physical_to_logical(int(key))
+                         if logical_port_list is None:
+                             helper_logger.log_warning("Got unknown FP port index {}, ignored".format(key))
+@@ -626,7 +725,13 @@ class SfpStateUpdateTask(threading.Thread):
                                      rc = post_port_sfp_info_to_db(logical_port, self.port_mapping, self.xcvr_table_helper.get_intf_tbl(asic_index), transceiver_dict)
                                      if rc == SFP_EEPROM_NOT_READY:
                                          # If still failed to read EEPROM, put it to retry set
@@ -347,16 +416,16 @@ index 808f29a..6277494 100644
  
                                  if rc != SFP_EEPROM_NOT_READY:
                                      self.dom_db_utils.post_port_dom_thresholds_to_db(logical_port)
-@@ -831,6 +932,8 @@ class SfpStateUpdateTask(threading.Thread):
-         # The logical port has been removed, no need retry EEPROM reading
-         if port_change_event.port_name in self.retry_eeprom_set:
-             self.retry_eeprom_set.remove(port_change_event.port_name)
-+        self.eeprom_read_failure_count.pop(port_change_event.port_name, None)
-+        self.eeprom_reset_attempted.discard(port_change_event.port_name)
- 
-     def on_add_logical_port(self, port_change_event):
-         """Called when a logical port is added
-@@ -889,8 +992,10 @@ class SfpStateUpdateTask(threading.Thread):
+@@ -636,6 +741,8 @@ class SfpStateUpdateTask(threading.Thread):
+                                         media_settings_parser.notify_media_setting(logical_port, transceiver_dict, self.xcvr_table_helper, self.port_mapping)
+                                     transceiver_dict.clear()
+                             elif value == sfp_status_helper.SFP_STATUS_REMOVED:
++                                if self.port_mapping.logical_port_name_to_physical_port_list(logical_port) == [int(key)]:
++                                    self.retry_eeprom_set.discard(logical_port)
+                                 # Remove the SFP API object for this physical port
+                                 try:
+                                     with common.get_pport_lock(int(key)):
+@@ -889,8 +996,10 @@ class SfpStateUpdateTask(threading.Thread):
              status = sfp_status_helper.SFP_STATUS_INSERTED if not status else status
              rc = post_port_sfp_info_to_db(port_change_event.port_name, self.port_mapping, int_tbl, transceiver_dict)
              if rc == SFP_EEPROM_NOT_READY:
@@ -368,51 +437,96 @@ index 808f29a..6277494 100644
              else:
                  self.dom_db_utils.post_port_dom_thresholds_to_db(port_change_event.port_name)
                  self.vdm_db_utils.post_port_vdm_thresholds_to_db(port_change_event.port_name)
-@@ -900,6 +1005,27 @@ class SfpStateUpdateTask(threading.Thread):
+@@ -900,6 +1009,42 @@ class SfpStateUpdateTask(threading.Thread):
              status = sfp_status_helper.SFP_STATUS_REMOVED if not status else status
          common.update_port_transceiver_status_table_sw(port_change_event.port_name, status_sw_tbl, status, error_description)
  
-+    def _reset_port_eeprom(self, logical_port):
-+        physical_port_list = self.port_mapping.logical_port_name_to_physical_port_list(logical_port) or []
-+        for physical_port in physical_port_list:
-+            device = common.get_port_device(physical_port)
-+            if device is None:
-+                continue
-+            try:
++    def _physical_port_is_down(self, physical_port):
++        # A reset disrupts the entire cage. Require a known down state for
++        # every logical port, including siblings that are not in the retry set.
++        logical_ports = self.port_mapping.get_physical_to_logical(physical_port)
++        if not logical_ports:
++            return False
++        for logical_port in logical_ports:
++            asic_index = self.port_mapping.get_asic_id_for_logical_port(logical_port)
++            if asic_index is None:
++                return False
++            port_table = swsscommon.Table(self.xcvr_table_helper.appl_db[asic_index],
++                                         swsscommon.APP_PORT_TABLE_NAME)
++            found, fields = port_table.get(logical_port)
++            if not found or dict(fields).get('oper_status') != 'down':
++                return False
++        return True
++
++    def _reset_port_eeprom(self, physical_port, failure):
++        device = common.get_port_device(physical_port)
++        if device is None:
++            return
++        failure.reset_attempted = True
++        try:
++            with common.get_pport_lock(physical_port):
 +                reset_ok = device.reset()
-+            except NotImplementedError:
-+                reset_ok = False
-+            except Exception as e:
-+                reset_ok = False
-+                helper_logger.log_warning(
-+                    "{}: exception resetting EEPROM for physical port {}: {!r}".format(
-+                        logical_port, physical_port, e))
-+            if reset_ok:
-+                helper_logger.log_notice(
-+                    "{}: reset EEPROM for physical port {} after {} failed reads".format(
-+                        logical_port, physical_port,
-+                        self.eeprom_read_failure_count.get(logical_port, 0)))
++        except NotImplementedError:
++            return
++        except Exception as e:
++            helper_logger.log_warning(
++                "Exception resetting EEPROM for physical port {}: {!r}".format(physical_port, e))
++            return
++        if reset_ok:
++            helper_logger.log_notice(
++                "Transceiver: reset EEPROM for physical port {} after {} failed reads".format(
++                    physical_port, failure.retries))
 +
      def retry_eeprom_reading(self):
          """Retry EEPROM reading, if retry succeed, remove the logical port from the retry set
          """
-@@ -927,6 +1053,19 @@ class SfpStateUpdateTask(threading.Thread):
+@@ -908,16 +1053,19 @@ class SfpStateUpdateTask(threading.Thread):
+ 
+         # Retry eeprom with an interval RETRY_EEPROM_READING_INTERVAL. No need to put sleep here
+         # because _wrapper_get_transceiver_change_event has a timeout argument.
+-        now = time.time()
+-        if now - self.last_retry_eeprom_time < self.RETRY_EEPROM_READING_INTERVAL:
++        now = time.monotonic()
++        interval = self.RETRY_EEPROM_READING_INTERVAL
++        if self.last_retry_eeprom_time is not None and now - self.last_retry_eeprom_time < interval:
+             return
+ 
+-        self.last_retry_eeprom_time = now
+-
+         transceiver_dict = {}
+         retry_success_set = set()
+         for logical_port in self.retry_eeprom_set:
+             asic_index = self.port_mapping.get_asic_id_for_logical_port(logical_port)
++            physical_ports = self.port_mapping.logical_port_name_to_physical_port_list(logical_port) or []
++            if any(p in _eeprom_read_failures and now - _eeprom_read_failures[p].started_at < interval
++                   for p in physical_ports):
++                continue
+             rc = post_port_sfp_info_to_db(logical_port, self.port_mapping, self.xcvr_table_helper.get_intf_tbl(asic_index), transceiver_dict)
+             if rc != SFP_EEPROM_NOT_READY:
+                 self.dom_db_utils.post_port_dom_thresholds_to_db(logical_port)
+@@ -925,8 +1073,24 @@ class SfpStateUpdateTask(threading.Thread):
+ 
+                 if not self.is_warm_fast_reboot_for_lport(logical_port):
                      media_settings_parser.notify_media_setting(logical_port, transceiver_dict, self.xcvr_table_helper, self.port_mapping)
-                 transceiver_dict.clear()
+-                transceiver_dict.clear()
                  retry_success_set.add(logical_port)
-+                self.eeprom_read_failure_count.pop(logical_port, None)
-+                self.eeprom_reset_attempted.discard(logical_port)
-+                if asic_index is not None:
++                if asic_index is not None and any(transceiver_dict.get(p) is not None for p in physical_ports):
 +                    common.update_port_transceiver_status_table_sw(
 +                        logical_port, self.xcvr_table_helper.get_status_sw_tbl(asic_index),
 +                        sfp_status_helper.SFP_STATUS_INSERTED)
-+            else:
-+                failures = self.eeprom_read_failure_count.get(logical_port, 0) + 1
-+                self.eeprom_read_failure_count[logical_port] = failures
-+                if (failures >= EEPROM_READ_RESET_AFTER_FAILURES
-+                        and logical_port not in self.eeprom_reset_attempted):
-+                    self.eeprom_reset_attempted.add(logical_port)
-+                    self._reset_port_eeprom(logical_port)
++
++        # The shared cache contains one actual read per physical port this pass.
++        for physical_port, info in transceiver_dict.items():
++            failure = _eeprom_read_failures.get(physical_port)
++            if (info is not None or failure is None or physical_port in _incomplete_xcvr_info_ports
++                    or now - failure.started_at < interval or failure.reset_attempted):
++                continue
++            failure.retries += 1
++            if (failure.retries >= EEPROM_READ_RESET_AFTER_FAILURES
++                    and self._physical_port_is_down(physical_port)
++                    and common._wrapper_get_presence(physical_port)):
++                self._reset_port_eeprom(physical_port, failure)
++        self.last_retry_eeprom_time = time.monotonic()
          # Update retry EEPROM set
          self.retry_eeprom_set -= retry_success_set
  
