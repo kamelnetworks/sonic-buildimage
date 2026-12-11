@@ -55,11 +55,12 @@ ipmihelper, fan_module, thermal_module, psu_module = load_platform()
 
 
 class FakeProc:
-    def __init__(self, output, returncode=0):
+    def __init__(self, output, returncode=0, stderr=None):
         self.output, self.returncode = output, returncode
+        self.stderr = stderr
 
     def communicate(self):
-        return self.output, None
+        return self.output, self.stderr
 
     def wait(self):
         return self.returncode
@@ -78,9 +79,11 @@ class FakeIpmitool:
         key = ' '.join(argv[1:])
         self.calls.append(key)
         response = self.responses.get(key, ('Unable to send RAW command', 1))
-        if isinstance(response, tuple):
-            return FakeProc(*response)
-        return FakeProc(response)
+        proc = FakeProc(*response) if isinstance(response, tuple) else FakeProc(response)
+        if kwargs.get('stderr') == ipmihelper.subprocess.STDOUT and proc.stderr:
+            proc.output = proc.stderr + proc.output
+            proc.stderr = None
+        return proc
 
 
 class Clock:
@@ -117,6 +120,36 @@ class CacheTest(unittest.TestCase):
         self.enterContext(patch.object(ipmihelper.subprocess, 'Popen', self.ipmitool))
 
     # -------------------------------------------------------- readings
+
+    def test_psu_first_presence_read_keeps_stdout_when_ipmitool_warns(self):
+        self.use_ipmitool({
+            'raw 4 45 49': (
+                ' 00 c0 01 80\n', 0,
+                'Get Device ID command failed: 0xd2 BMC initialization in progress\n'
+                'Received a response with unexpected ID 0 vs. 1\n',
+            ),
+        })
+        psu = psu_module.Psu(0)
+        with patch.object(psu_module.time, 'sleep') as sleep:
+            self.assertTrue(psu.get_presence())
+        sleep.assert_not_called()
+        self.assertEqual(self.ipmitool.calls, ['raw 4 45 49'])
+
+    def test_first_presence_retries_unusable_raw_replies(self):
+        for reply in ['broken stdout', ' 00 c0 101 80', (' 00 c0 01 80', 1)]:
+            with self.subTest(reply=reply):
+                ipmihelper.clear_cache()
+                self.use_ipmitool({'raw 4 45 49': reply})
+                psu = psu_module.Psu(0)
+
+                def recover(delay):
+                    self.clock.advance(delay)
+                    self.ipmitool.responses['raw 4 45 49'] = ' 00 c0 01 80'
+
+                with patch.object(psu_module.time, 'sleep', side_effect=recover) as sleep:
+                    self.assertTrue(psu.get_presence())
+                sleep.assert_called_once_with(psu.STATE_READ_RETRY_DELAY)
+                self.assertEqual(self.ipmitool.calls, ['raw 4 45 49', 'raw 4 45 49'])
 
     def test_reading_twice_is_one_pair_of_round_trips(self):
         self.use_ipmitool(sensor_responses())

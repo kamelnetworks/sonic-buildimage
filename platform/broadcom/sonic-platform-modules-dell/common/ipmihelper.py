@@ -108,14 +108,15 @@ def _raw_command_key(args):
 
 def _run_ipmitool(command):
     """
-    Runs an ipmitool command line and returns its output, or '' if it
-    failed.
+    Runs an ipmitool command line and returns stdout, or '' if it failed.
     """
     result = ""
     try:
+        # A cold BMC can emit diagnostics on stderr even when the command
+        # succeeds and prints a usable response on stdout.
         proc = subprocess.Popen(command.split(), stdout=subprocess.PIPE,
-                                universal_newlines=True, stderr=subprocess.STDOUT)
-        stdout = proc.communicate()[0]
+                                universal_newlines=True, stderr=subprocess.PIPE)
+        stdout, _ = proc.communicate()
         proc.wait()
         if not proc.returncode:
             result = stdout.rstrip('\n')
@@ -145,10 +146,13 @@ def get_ipmitool_raw_output(args):
     key, ttl = _raw_command_key(args)
     result = _cached(key, ttl, lambda: _run_ipmitool("ipmitool raw {}".format(args)))
 
-    result_bytes = list()
-    for i in result.split():
-        result_bytes.append(int(i, 16))
-
+    try:
+        result_bytes = [int(token, 16) for token in result.split()]
+    except ValueError:
+        # Let the sensor caller handle unusable output as an invalid reading.
+        return []
+    if any(not 0 <= byte <= 0xff for byte in result_bytes):
+        return []
     return result_bytes
 
 class IpmiSensor(object):

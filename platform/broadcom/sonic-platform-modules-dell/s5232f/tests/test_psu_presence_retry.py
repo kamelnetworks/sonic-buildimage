@@ -51,7 +51,7 @@ class PsuPresenceRetryTest(unittest.TestCase):
         self.assertEqual(self.drop_cache.call_count, 2)
         self.assertEqual(self.sleep.call_count, 2)
         self.syslog.assert_called_once_with(
-            psu_module.syslog.LOG_INFO, 'PSU1 startup retry suppressed non-present state, raw reply: 00 e0 00 80')
+            psu_module.syslog.LOG_NOTICE, 'PSU1 startup retry suppressed non-present state, raw reply: 00 e0 00 80')
 
     def test_first_poll_waits_for_late_presence(self):
         psu = psu_module.Psu(0)
@@ -101,7 +101,7 @@ class PsuPresenceRetryTest(unittest.TestCase):
         self.drop_cache.assert_not_called()
         self.sleep.assert_not_called()
         self.syslog.assert_called_once_with(
-            psu_module.syslog.LOG_INFO, 'PSU1 absence debounce suppressed non-present state, raw reply: 00 c0 00 80')
+            psu_module.syslog.LOG_NOTICE, 'PSU1 absence debounce suppressed non-present state, raw reply: 00 c0 00 80')
 
     def test_sustained_removal_is_reported_on_a_fresh_read_after_debounce(self):
         psu = psu_module.Psu(0)

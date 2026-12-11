@@ -33,14 +33,12 @@ class Psu(PsuBase):
     # ( PSU-ID: FRU-ID }
     FRU_MAPPING = { 1: 1, 2: 2 }
 
-    # A cold BMC may return invalid data or leave the presence bit clear
-    # during the first poll. The lab saw the next present report about 15 s
-    # after psud started. Retry only until this slot is seen present or the
-    # startup deadline expires.
+    # Retry a cold BMC's non-present replies until this slot is seen present
+    # or the startup deadline expires.
     STATE_PRESENT = 0x01
     STATE_READ_RETRY_DELAY = 1
     STATE_READ_RETRY_WINDOW = 20
-    # The cold-boot absence report cleared about 8 s later in the lab.
+    # Keep presence stable across brief non-present readings.
     ABSENCE_DEBOUNCE_SECONDS = 9
 
     def __init__(self, psu_index):
@@ -73,7 +71,7 @@ class Psu(PsuBase):
 
     def _log_suppressed_state(self, reason):
         raw = ' '.join('{:02x}'.format(byte) for byte in self.state_sensor.last_raw_reading)
-        syslog.syslog(syslog.LOG_INFO, '{} {} suppressed non-present state, raw reply: {}'.format(
+        syslog.syslog(syslog.LOG_NOTICE, '{} {} suppressed non-present state, raw reply: {}'.format(
             self.get_name(), reason, raw or '<no reply>'))
 
     def _retry_startup_state(self, is_valid, state):
