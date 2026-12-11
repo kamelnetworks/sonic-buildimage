@@ -100,3 +100,8 @@ tests/test_sonic_utilities_patch.py exercises exact, extra-port, missing and
 ambiguous matches with mock DBs, and guards that it stays wired into
 common_migration_ops. Keep it after the other patches when resolving series
 conflicts.
+
+0016 keeps a nonempty error from TRANSCEIVER_STATUS_SW visible in sfputil's
+error-status display for an inserted module (#279). An inserted module with
+no error still displays OK. This uses the same software status table already
+read by the CLI and preserves the hardware-only path.
