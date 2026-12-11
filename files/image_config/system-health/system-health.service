@@ -6,6 +6,7 @@ After=database.service config-setup.service
 [Service]
 ExecStart=/usr/local/bin/healthd
 Restart=always
+TimeoutStopSec=15
 CacheDirectory=sonic/system-health
 CacheDirectoryMode=0700
 

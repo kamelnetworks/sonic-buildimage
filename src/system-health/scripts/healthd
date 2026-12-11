@@ -8,6 +8,7 @@
 from swsscommon.swsscommon import RestartWaiter
 RestartWaiter.waitAdvancedBootDone()
 
+import json
 import signal
 import threading
 import time
@@ -74,6 +75,7 @@ class HealthDaemon(DaemonBase):
         """
         self.log_notice("Starting up...")
 
+        sysmon = None
         try:
             import sonic_platform.platform
             chassis = sonic_platform.platform.Platform().get_chassis()
@@ -82,16 +84,31 @@ class HealthDaemon(DaemonBase):
                 self.log_warning("System health configuration file not found, exit...")
                 return
             sysmon = Sysmonitor()
-            sysmon.task_run()
+
+            # The helper threads inherit this mask.  Without it, a
+            # process-directed signal can be delivered to a helper, whose
+            # C-level handler only sets a flag; the Python handler then waits
+            # for the main thread to leave its long Event.wait().
+            signals = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+            try:
+                sysmon.task_run()
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
             while self._run_checker(manager, chassis):
                 pass
         except ImportError:
             self.log_warning("sonic_platform package not installed. Cannot start system-health daemon")
 
         self.deinit()
-        sysmon.task_stop()
+        if sysmon is not None:
+            sysmon.task_stop()
 
     def _run_checker(self, manager, chassis):
+        if self.stop_event.is_set():
+            return False
+
         begin = time.time()
         stat = manager.check(chassis)
         self._process_stat(chassis, manager.config, stat)
@@ -100,9 +117,24 @@ class HealthDaemon(DaemonBase):
         if sleep_time_in_sec < 0:
             self.log_notice(f'System health takes {elapse} seconds for one iteration')
             sleep_time_in_sec = 1
-        if self.stop_event.wait(sleep_time_in_sec):
-            return False
-        return True
+
+        # Wait in short slices so a signal delivered to a helper thread can be
+        # noticed on the main thread without waiting for the whole interval.
+        remaining = sleep_time_in_sec
+        while remaining > 0:
+            slice_secs = min(1, remaining)
+            if self.stop_event.wait(slice_secs):
+                return False
+            remaining -= slice_secs
+
+        return not self.stop_event.is_set()
+
+    @staticmethod
+    def _get_status_led(chassis):
+        try:
+            return chassis.get_status_led()
+        except Exception:
+            return 'N/A'
 
     def _process_stat(self, chassis, config, stat):
         from health_checker.health_checker import HealthChecker
@@ -114,6 +146,18 @@ class HealthDaemon(DaemonBase):
                                  obj_data[HealthChecker.INFO_FIELD_OBJECT_MSG])
 
         self._db.set(self._db.STATE_DB, HealthDaemon.SYSTEM_HEALTH_TABLE_NAME, 'summary', HealthChecker.summary)
+        # "show system-health" runs unprivileged and reads this complete
+        # snapshot instead of repeating the privileged platform/docker checks.
+        snapshot = {
+            'stat': stat,
+            'led': self._get_status_led(chassis),
+            'ignore': {
+                'services': sorted(config.ignore_services or []),
+                'devices': sorted(config.ignore_devices or []),
+            },
+        }
+        self._db.set(self._db.STATE_DB, HealthDaemon.SYSTEM_HEALTH_TABLE_NAME,
+                     'stats_json', json.dumps(snapshot, sort_keys=True))
 
 
 #

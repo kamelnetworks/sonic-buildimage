@@ -14,6 +14,7 @@ import json
 import os
 import stat
 import subprocess
+import signal
 import sys
 import docker
 import importlib.util
@@ -1612,6 +1613,32 @@ def test_system_service_periodic_backstop(mock_update_status, mock_monotonic,
     # update_system_status() is called once at startup, then once more by the
     # periodic backstop after the monotonic interval elapses on an idle queue.
     assert mock_update_status.call_count == 2
+
+
+@patch('health_checker.sysmonitor.Sysmonitor._wait_for_monitor_subscriptions', MagicMock())
+@patch('health_checker.sysmonitor.MonitorSystemBusTask')
+@patch('health_checker.sysmonitor.MonitorStateDbTask')
+@patch('health_checker.sysmonitor.Sysmonitor.update_system_status', MagicMock())
+def test_task_stop_does_not_drain_queued_event_backlog(mock_statedb_task, mock_sysbus_task):
+    import time
+
+    sysmon = Sysmonitor()
+    sysmon.state_db = MagicMock()
+    for i in range(50):
+        sysmon.myQ.put({'unit': 'unit{}.service'.format(i),
+                        'evt_src': 'sysbus', 'time': '2026-01-01 00:00:00'})
+    # Hold the worker inside one event long enough that a draining stop would
+    # visibly delay and consume the backlog.
+    sysmon.check_unit_status = MagicMock(side_effect=lambda *args: time.sleep(0.05))
+
+    started = time.monotonic()
+    sysmon.task_run()
+    assert sysmon.task_stop() is True
+    elapsed = time.monotonic() - started
+
+    assert sysmon.task_stopping_event.is_set()
+    assert elapsed < 1.0
+    assert sysmon.myQ.qsize() > 0
 def test_wait_for_monitor_subscriptions_completes_when_both_events_signaled():
     """_wait_for_monitor_subscriptions returns once dbus and STATE_DB listeners have signaled ready."""
     sysmon = Sysmonitor()
@@ -1710,6 +1737,22 @@ def test_get_service_from_feature_table():
     assert 'swss.service' not in dir_list
 
 
+class FakeStopEvent:
+    def __init__(self, stop_on_wait=None, initially_set=False):
+        self.waits = []
+        self.stop_on_wait = stop_on_wait
+        self._set = initially_set
+
+    def is_set(self):
+        return self._set
+
+    def wait(self, timeout):
+        self.waits.append(timeout)
+        if self.stop_on_wait is not None and len(self.waits) >= self.stop_on_wait:
+            self._set = True
+        return self._set
+
+
 @patch('healthd.time.time')
 @patch('healthd.HealthDaemon.log_notice', side_effect=lambda *args, **kwargs: None)
 @patch('healthd.HealthDaemon.log_warning', side_effect=lambda *args, **kwargs: None)
@@ -1720,21 +1763,86 @@ def test_healthd_check_interval(mock_log_warning, mock_log_notice, mock_time):
     manager.config = MagicMock()
     chassis = MagicMock()
     daemon._process_stat = MagicMock()
-    daemon.stop_event = MagicMock()
-    daemon.stop_event.wait = MagicMock()
-
-    daemon.stop_event.wait.return_value = False
     manager.config.interval = 60
-    mock_time.side_effect = [0, 3, 0, 61, 0, 1]
     mock_log_notice.side_effect = no_op
     mock_log_warning.side_effect = no_op
-    assert daemon._run_checker(manager, chassis)
-    daemon.stop_event.wait.assert_called_with(57)
-    assert daemon._run_checker(manager, chassis)
-    daemon.stop_event.wait.assert_called_with(1)
 
-    daemon.stop_event.wait.return_value = True
+    daemon.stop_event = FakeStopEvent()
+    mock_time.side_effect = [0, 3, 0, 61, 0, 1]
+    assert daemon._run_checker(manager, chassis)
+    assert len(daemon.stop_event.waits) == 57
+    assert max(daemon.stop_event.waits) <= 1
+
+    daemon.stop_event = FakeStopEvent()
+    assert daemon._run_checker(manager, chassis)
+    assert daemon.stop_event.waits == [1]
+
+    daemon.stop_event = FakeStopEvent(stop_on_wait=1)
     assert not daemon._run_checker(manager, chassis)
+
+
+@patch('healthd.time.time', return_value=0)
+def test_healthd_stop_latency_is_bounded(mock_time):
+    daemon = HealthDaemon()
+    manager = MagicMock()
+    manager.config.interval = 60
+    chassis = MagicMock()
+    daemon._process_stat = MagicMock()
+    # The stop arrives during the first one-second slice.
+    daemon.stop_event = FakeStopEvent(stop_on_wait=2)
+
+    assert daemon._run_checker(manager, chassis) is False
+    assert daemon.stop_event.waits == [1, 1]
+
+    # A signal already pending when the loop starts skips the check entirely.
+    daemon.stop_event = FakeStopEvent(initially_set=True)
+    manager.check.reset_mock()
+    assert daemon._run_checker(manager, chassis) is False
+    manager.check.assert_not_called()
+
+
+@patch('healthd.time.time', return_value=0)
+def test_healthd_blocks_signals_while_starting_sysmonitor(mock_time):
+    daemon = HealthDaemon()
+    daemon.deinit = MagicMock()
+    daemon._process_stat = MagicMock()
+
+    manager = MagicMock()
+    manager.config.config_file_exists.return_value = True
+    manager.config.interval = 60
+    manager.check.return_value = {}
+
+    sysmon = MagicMock()
+    masks = []
+
+    def fake_sigmask(how, mask):
+        masks.append((how, set(mask)))
+        if how == signal.SIG_SETMASK:
+            # Simulate the pending SIGTERM being delivered as the main thread
+            # restores its mask.  The Python handler runs on the main thread.
+            daemon.signal_handler(signal.SIGTERM, None)
+            return set()
+        return {signal.SIGHUP}
+
+    fake_platform = MagicMock()
+    fake_platform.Platform.return_value.get_chassis.return_value = MagicMock()
+    fake_sonic_platform = MagicMock()
+    fake_sonic_platform.platform = fake_platform
+
+    with patch('healthd.HealthCheckerManager', return_value=manager), \
+            patch('healthd.Sysmonitor', return_value=sysmon), \
+            patch('healthd.signal.pthread_sigmask', side_effect=fake_sigmask), \
+            patch.dict(sys.modules, {'sonic_platform': fake_sonic_platform,
+                                     'sonic_platform.platform': fake_platform}):
+        daemon.run()
+
+    assert masks[0][0] == signal.SIG_BLOCK
+    assert masks[0][1] == {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+    assert masks[1][0] == signal.SIG_SETMASK
+    assert daemon.stop_event.is_set()
+    manager.check.assert_not_called()
+    sysmon.task_run.assert_called_once()
+    sysmon.task_stop.assert_called_once()
 
 
 @patch('health_checker.sysmonitor.Sysmonitor.get_all_service_list', MagicMock(return_value=['mock_snmp.service']))
@@ -1905,3 +2013,30 @@ def test_get_all_service_list_multi_asic(mock_config_db, mock_run, mock_docker_c
     # Global-scope services should remain
     assert 'radv.service' in result
     assert 'database.service' in result
+
+
+def test_healthd_writes_complete_snapshot_for_unprivileged_show():
+    stat = {
+        'Services': {
+            'pmon': {'status': 'OK', 'message': '', 'type': 'Process'},
+            'syncd': {'status': 'Not OK', 'message': 'syncd is not running', 'type': 'Process'},
+        },
+        'Hardware': {'fan1': {'status': 'OK', 'message': '', 'type': 'Fan'}},
+    }
+    config = MagicMock()
+    config.ignore_services = {'snmp', 'telemetry'}
+    config.ignore_devices = {'psu.voltage'}
+    chassis = MagicMock()
+    chassis.get_status_led.return_value = 'green'
+
+    daemon = HealthDaemon()
+    daemon._db = MagicMock()
+    daemon._process_stat(chassis, config, stat)
+
+    fields = {call_args.args[2]: call_args.args[3]
+              for call_args in daemon._db.set.call_args_list}
+    snapshot = json.loads(fields['stats_json'])
+    assert snapshot['stat'] == stat
+    assert snapshot['led'] == 'green'
+    assert snapshot['ignore']['services'] == ['snmp', 'telemetry']
+    assert snapshot['ignore']['devices'] == ['psu.voltage']

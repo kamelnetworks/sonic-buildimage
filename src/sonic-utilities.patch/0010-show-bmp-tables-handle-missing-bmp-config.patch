@@ -1,0 +1,69 @@
+diff --git a/show/main.py b/show/main.py
+index 99fe9c9..a3f84b9 100755
+--- a/show/main.py
++++ b/show/main.py
+@@ -2747,10 +2747,10 @@ def tables(db):
+     bmp_body = []
+     click.echo("BMP tables: ")
+     bmp_keys = db.cfgdb.get_table('BMP')
+-    if bmp_keys['table']:
+-        bmp_body.append(['bgp_neighbor_table', bmp_keys['table']['bgp_neighbor_table']])
+-        bmp_body.append(['bgp_rib_in_table', bmp_keys['table']['bgp_rib_in_table']])
+-        bmp_body.append(['bgp_rib_out_table', bmp_keys['table']['bgp_rib_out_table']])
++    table_config = bmp_keys.get('table', {})
++    bmp_body.append(['bgp_neighbor_table', table_config.get('bgp_neighbor_table', 'false')])
++    bmp_body.append(['bgp_rib_in_table', table_config.get('bgp_rib_in_table', 'false')])
++    bmp_body.append(['bgp_rib_out_table', table_config.get('bgp_rib_out_table', 'false')])
+     click.echo(tabulate(bmp_body, bmp_headers))
+ 
+ 
+diff --git a/tests/show_bmp_test.py b/tests/show_bmp_test.py
+index 579f79d..64ca73a 100644
+--- a/tests/show_bmp_test.py
++++ b/tests/show_bmp_test.py
+@@ -164,6 +164,45 @@ Table_Name          Enabled
+ bgp_neighbor_table  true
+ bgp_rib_in_table    false
+ bgp_rib_out_table   true
++"""
++        result = runner.invoke(show.cli.commands['bmp'].commands['tables'], [], obj=db)
++        assert result.exit_code == 0
++        resultA = result.output.strip().replace(' ', '').replace('\n', '')
++        resultB = expected_output.strip().replace(' ', '').replace('\n', '')
++        assert resultA == resultB
++
++    def test_tables_no_bmp_config(self):
++        """Test show bmp tables when BMP is not configured at all"""
++        runner = CliRunner()
++        db = Db()
++
++        expected_output = """\
++BMP tables:
++Table_Name          Enabled
++------------------  ---------
++bgp_neighbor_table  false
++bgp_rib_in_table    false
++bgp_rib_out_table   false
++"""
++        result = runner.invoke(show.cli.commands['bmp'].commands['tables'], [], obj=db)
++        assert result.exit_code == 0
++        resultA = result.output.strip().replace(' ', '').replace('\n', '')
++        resultB = expected_output.strip().replace(' ', '').replace('\n', '')
++        assert resultA == resultB
++
++    def test_tables_partial_bmp_config(self):
++        """Test show bmp tables when only some BMP tables are configured"""
++        runner = CliRunner()
++        db = Db()
++        db.cfgdb.mod_entry("BMP", "table", {'bgp_neighbor_table': 'true'})
++
++        expected_output = """\
++BMP tables:
++Table_Name          Enabled
++------------------  ---------
++bgp_neighbor_table  true
++bgp_rib_in_table    false
++bgp_rib_out_table   false
+ """
+         result = runner.invoke(show.cli.commands['bmp'].commands['tables'], [], obj=db)
+         assert result.exit_code == 0
