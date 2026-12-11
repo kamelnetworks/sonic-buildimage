@@ -58,6 +58,8 @@ else
 fi
 
 cd $(dirname $0)
+. ./preserve_sonic_state.sh
+
 if [ -r ./machine.conf ]; then
     read_conf_file "./machine.conf"
 fi
@@ -242,6 +244,14 @@ fi
 
 mkdir -p $demo_mnt/$image_dir/platform
 unzip -op $INSTALLER_PAYLOAD "platform.tar.gz" | tar xz $TAR_EXTRA_OPTION -f - -C $demo_mnt/$image_dir/platform
+
+# An in-place SONiC install keeps the running image's SSH host keys and the
+# provisioning-written management MAC override. Both live outside /etc/sonic,
+# so config-setup's backup/first-boot migration does not carry them. Write
+# them into the new image's overlay upperdir before it is ever booted.
+if [ "$install_env" = "sonic" ]; then
+    preserve_sonic_state "$demo_mnt/$image_dir/rw"
+fi
 
 if [ "$install_env" = "onie" ]; then
     # Store machine description in target file system
