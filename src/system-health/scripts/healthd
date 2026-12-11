@@ -8,6 +8,7 @@
 from swsscommon.swsscommon import RestartWaiter
 RestartWaiter.waitAdvancedBootDone()
 
+import json
 import signal
 import threading
 import time
@@ -104,6 +105,13 @@ class HealthDaemon(DaemonBase):
             return False
         return True
 
+    @staticmethod
+    def _get_status_led(chassis):
+        try:
+            return chassis.get_status_led()
+        except Exception:
+            return 'N/A'
+
     def _process_stat(self, chassis, config, stat):
         from health_checker.health_checker import HealthChecker
         self._clear_system_health_table()
@@ -114,6 +122,18 @@ class HealthDaemon(DaemonBase):
                                  obj_data[HealthChecker.INFO_FIELD_OBJECT_MSG])
 
         self._db.set(self._db.STATE_DB, HealthDaemon.SYSTEM_HEALTH_TABLE_NAME, 'summary', HealthChecker.summary)
+        # "show system-health" runs unprivileged and reads this complete
+        # snapshot instead of repeating the privileged platform/docker checks.
+        snapshot = {
+            'stat': stat,
+            'led': self._get_status_led(chassis),
+            'ignore': {
+                'services': sorted(config.ignore_services or []),
+                'devices': sorted(config.ignore_devices or []),
+            },
+        }
+        self._db.set(self._db.STATE_DB, HealthDaemon.SYSTEM_HEALTH_TABLE_NAME,
+                     'stats_json', json.dumps(snapshot, sort_keys=True))
 
 
 #

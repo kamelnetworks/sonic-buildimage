@@ -18,6 +18,14 @@ checks the behaviour the patches add:
     --force, and the 10-lacp partner fast-rate check (#229). The patched hook
     runner, fast-reboot option parser/wiring, and 10-lacp hook are exercised
     via the patch's tests/reboot_hooks_test.py suite.
+  - 0010-0012: CUJ-14 show commands no longer traceback or wait on hardware
+    that is not present: BMP tables without a BMP config (#261), VOQ chassis
+    commands without CHASSIS_APP_DB (#261), and muxcable vendor commands on a
+    port without a Y-cable (#273).
+  - 0013-0014: shared /tmp/cache permissions (#260), and a non-root
+    "show system-health" that reads healthd's STATE_DB snapshot instead of
+    running privileged checks. The image's healthd, tmpfiles setup, swss boot
+    script and warm-boot finalizer are checked alongside these patches.
   - 0008: 'config interface breakout' treats a deleted port with no ASIC OID
     as already deleted only once orchagent cleared its STATE_DB
     create_status, and verifies after the add that every new port has an ASIC
@@ -794,6 +802,85 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_cuj14_show_commands_do_not_traceback(self):
+        patches = {
+            '0010-show-bmp-tables-handle-missing-bmp-config.patch':
+                {'show/main.py', 'tests/show_bmp_test.py'},
+            '0011-show-chassis-handle-missing-chassis-app-db.patch':
+                {'scripts/voqutil', 'tests/voqutil_no_chassis_db_test.py'},
+            '0012-show-muxcable-skip-non-mux-ports.patch':
+                {'show/muxcable.py', 'tests/muxcable_test.py'},
+        }
+        for name, files in patches.items():
+            self.assertIn(name, self.touched)
+            self.assertTrue(files <= set(self.touched[name]), (name, self.touched[name]))
+
+        main = self.patched('show/main.py')
+        self.assertIn("table_config = bmp_keys.get('table', {})", main)
+        for table in ('bgp_neighbor_table', 'bgp_rib_in_table', 'bgp_rib_out_table'):
+            self.assertIn("table_config.get('{}', 'false')".format(table), main)
+
+        voqutil = self.patched('scripts/voqutil')
+        self.assertIn("CHASSIS_APP_DB = 'CHASSIS_APP_DB'", voqutil)
+        self.assertNotIn('self.db.CHASSIS_APP_DB', voqutil)
+        self.assertIn('def chassis_app_db_available(', voqutil)
+        self.assertIn('System neighbors are not supported on this platform', voqutil)
+        self.assertIn('System LAGs are not supported on this platform', voqutil)
+
+        muxcable = self.patched('show/muxcable.py')
+        self.assertIn('def is_port_in_mux_cable_config(port):', muxcable)
+        for function in ('debugdumpregisters', 'queueinfo'):
+            start = muxcable.index('def {}(db, port'.format(function))
+            body = muxcable[start:muxcable.index('\n@muxcable.command', start)]
+            check = body.index('is_port_in_mux_cable_config(port)')
+            self.assertLess(check, body.index('update_and_get_response_for_xcvr_cmd('),
+                            '{} waits for xcvrd before checking the mux table'.format(function))
+            self.assertIn('Not Y-cable port', body)
+
+    def test_cuj14_usercache_and_system_health(self):
+        for name, files in {
+            '0013-cli-usercache-shared-cache-permissions.patch':
+                {'utilities_common/cli.py', 'tests/usercache_test.py',
+                 'tests/icmp_test.py'},
+            '0014-show-system-health-read-healthd-snapshot.patch':
+                {'show/system_health.py', 'tests/system_health_test.py'},
+        }.items():
+            self.assertIn(name, self.touched)
+            self.assertTrue(files <= set(self.touched[name]), (name, self.touched[name]))
+
+        cli = self.patched('utilities_common/cli.py')
+        self.assertIn('def _prepare_cache_root(self, cache_dir):', cli)
+        self.assertIn('self.owner_uid = os.geteuid()', cli)
+        self.assertIn('user_directory = os.path.join(self.cache_dir, self.cache_directory_suffix)', cli)
+        self.assertIn('app_directory = os.path.join(user_directory, self.app_name)', cli)
+        self.assertIn('os.mkdir(path, 0o700)', cli)
+        self.assertIn('self._check_directory(path, self.owner_uid)', cli)
+        self.assertNotIn('0o777', cli)
+
+        system_health = self.patched('show/system_health.py')
+        self.assertIn('def get_system_health_status_from_state_db():', system_health)
+        self.assertIn("SYSTEM_HEALTH_SNAPSHOT_FIELD = 'stats_json'", system_health)
+        self.assertIn('System health data is not available yet', system_health)
+        self.assertIn('Permission denied reading system health data from STATE_DB', system_health)
+        self.assertNotIn('Root privileges are required', system_health)
+
+        healthd = (ROOT / 'src/system-health/scripts/healthd').read_text()
+        self.assertIn("'stats_json', json.dumps(snapshot", healthd)
+        self.assertIn("'ignore':", healthd)
+
+        boot = (ROOT / 'files/build_templates/sonic_debian_extension.j2').read_text()
+        self.assertIn(r"printf 'd\t/tmp/cache 1777 root root -\n'", boot)
+        swss = (ROOT / 'files/scripts/swss.sh').read_text()
+        self.assertIn('install -d -m 1777 /tmp/cache', swss)
+        finalizer = (ROOT / 'files/image_config/warmboot-finalizer/finalize-warmboot.sh').read_text()
+        self.assertIn('function restore_counters_permissions()', finalizer)
+        self.assertIn('chown root:root "$cache_root"', finalizer)
+        self.assertIn('chmod 1777 "$cache_root"', finalizer)
+        self.assertIn('chown -R "$cache_uid" "$cache_entry"', finalizer)
+        self.assertIn('find "$cache_entry" -type d -exec chmod 0700 {} +', finalizer)
+        self.assertNotIn('chown -R admin:admin /tmp/cache', finalizer)
+        self.assertIn('restore_counters_permissions /tmp/cache', finalizer)
 
 
 if __name__ == '__main__':

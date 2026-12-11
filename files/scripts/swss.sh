@@ -453,6 +453,9 @@ start() {
         fi
         clean_up_chassis_db_tables
         rm -rf /tmp/cache
+        # The CLI cache is shared by every user. Create it root-owned and
+        # sticky world-writable so no user's first command locks out another.
+        install -d -m 1777 /tmp/cache
         MEDIA_SETTINGS_PLATFORM_PATH="/usr/share/sonic/device/$PLATFORM/media_settings.json"
         MEDIA_SETTINGS_HWSKU_PATH="/usr/share/sonic/device/$PLATFORM/$HWSKU/media_settings.json"
         if [ -f $MEDIA_SETTINGS_PLATFORM_PATH ] || [ -f $MEDIA_SETTINGS_HWSKU_PATH ]; then
