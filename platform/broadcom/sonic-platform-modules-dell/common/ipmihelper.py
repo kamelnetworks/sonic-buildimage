@@ -166,6 +166,7 @@ class IpmiSensor(object):
     def __init__(self, sensor_id, is_discrete=False):
         self.id = sensor_id
         self.is_discrete = is_discrete
+        self.last_raw_reading = ()
 
     def _get_converted_sensor_reading(self, raw_value):
         """
@@ -216,8 +217,9 @@ class IpmiSensor(object):
         cmd_args = "{} {} {}".format(NetFn_SensorEvent, Cmd_GetSensorReading,
                                      self.id)
         output = get_ipmitool_raw_output(cmd_args)
+        self.last_raw_reading = tuple(output)
         if self.is_discrete:
-            _observe_discrete(self.id, tuple(output))
+            _observe_discrete(self.id, self.last_raw_reading)
         if len(output) != 4:
             return False, 0
 

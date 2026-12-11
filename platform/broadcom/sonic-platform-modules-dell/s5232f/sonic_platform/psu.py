@@ -10,7 +10,7 @@
 
 
 try:
-    import logging
+    import syslog
     import time
 
     from sonic_platform_base.psu_base import PsuBase
@@ -36,10 +36,12 @@ class Psu(PsuBase):
     # A cold BMC may return invalid data or leave the presence bit clear
     # during the first poll. The lab saw the next present report about 15 s
     # after psud started. Retry only until this slot is seen present or the
-    # startup deadline expires. Steady-state failures and removals are immediate.
+    # startup deadline expires.
     STATE_PRESENT = 0x01
     STATE_READ_RETRY_DELAY = 1
     STATE_READ_RETRY_WINDOW = 20
+    # The cold-boot absence report cleared about 8 s later in the lab.
+    ABSENCE_DEBOUNCE_SECONDS = 9
 
     def __init__(self, psu_index):
         PsuBase.__init__(self)
@@ -47,6 +49,8 @@ class Psu(PsuBase):
         self.index = psu_index + 1
         self._state_presence_confirmed = False
         self._state_retry_start = time.monotonic()
+        self._last_present_state = None
+        self._absence_since = None
         self.state_sensor = IpmiSensor(self.SENSOR_MAPPING[self.index]["State"],
                                        is_discrete=True)
         self.voltage_sensor = IpmiSensor(self.SENSOR_MAPPING[self.index]["Voltage"])
@@ -67,30 +71,50 @@ class Psu(PsuBase):
         """
         return "PSU{}".format(self.index)
 
-    def _get_state_reading(self):
-        """Return the raw state, with a bounded retry for startup absence."""
-        is_valid, state = self.state_sensor.get_reading()
-        if self._state_presence_confirmed:
-            return is_valid, state
+    def _log_suppressed_state(self, reason):
+        raw = ' '.join('{:02x}'.format(byte) for byte in self.state_sensor.last_raw_reading)
+        syslog.syslog(syslog.LOG_INFO, '{} {} suppressed non-present state, raw reply: {}'.format(
+            self.get_name(), reason, raw or '<no reply>'))
 
+    def _retry_startup_state(self, is_valid, state):
         deadline = self._state_retry_start + self.STATE_READ_RETRY_WINDOW
-        attempts = 0
-        initial = (is_valid, state)
+        logged = False
         while not (is_valid and state & self.STATE_PRESENT):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            if not logged:
+                self._log_suppressed_state('startup retry')
+                logged = True
             time.sleep(min(self.STATE_READ_RETRY_DELAY, remaining))
             drop_cached_sensor_reading(self.state_sensor.id)
             is_valid, state = self.state_sensor.get_reading()
-            attempts += 1
+        return is_valid, state
 
-        self._state_presence_confirmed = bool(is_valid and state & self.STATE_PRESENT)
-        if attempts:
-            logging.getLogger(__name__).debug(
-                "%s startup state after %d retries (%.1f s): %s -> %s",
-                self.get_name(), attempts, time.monotonic() - self._state_retry_start,
-                initial, (is_valid, state))
+    def _get_state_reading(self):
+        """Return one debounced state for the PSU and its fan."""
+        confirm_absence = (self._absence_since is not None
+                           and time.monotonic() - self._absence_since >= self.ABSENCE_DEBOUNCE_SECONDS)
+        if confirm_absence:
+            # Multiple callers can see the same cached reply. Count only a
+            # fresh BMC query after the debounce interval.
+            drop_cached_sensor_reading(self.state_sensor.id)
+        is_valid, state = self.state_sensor.get_reading()
+        if not self._state_presence_confirmed:
+            is_valid, state = self._retry_startup_state(is_valid, state)
+
+        if is_valid and state & self.STATE_PRESENT:
+            self._state_presence_confirmed = True
+            self._last_present_state = state
+            self._absence_since = None
+        elif self._last_present_state is not None:
+            if self._absence_since is None:
+                self._absence_since = time.monotonic()
+                self._log_suppressed_state('absence debounce')
+            if not confirm_absence:
+                return True, self._last_present_state
+            self._last_present_state = None
+            self._absence_since = None
         return is_valid, state
 
     def get_presence(self):

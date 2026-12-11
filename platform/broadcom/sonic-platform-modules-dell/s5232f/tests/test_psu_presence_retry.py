@@ -23,10 +23,10 @@ def load_psu_module():
         sys.modules['sonic_platform.ipmihelper'] = ipmihelper
         spec.loader.exec_module(ipmihelper)
         import sonic_platform.psu
-        return sys.modules['sonic_platform.psu']
+        return sys.modules['sonic_platform.psu'], ipmihelper
 
 
-psu_module = load_psu_module()
+psu_module, ipmihelper = load_psu_module()
 
 
 class PsuPresenceRetryTest(unittest.TestCase):
@@ -35,21 +35,23 @@ class PsuPresenceRetryTest(unittest.TestCase):
         self.enterContext(patch.object(psu_module.time, 'monotonic', side_effect=lambda: self.now))
         self.sleep = self.enterContext(patch.object(psu_module.time, 'sleep', side_effect=self.advance))
         self.drop_cache = self.enterContext(patch.object(psu_module, 'drop_cached_sensor_reading'))
+        self.syslog = self.enterContext(patch.object(psu_module.syslog, 'syslog'))
 
     def advance(self, seconds):
         self.now += seconds
 
     def test_transient_invalid_reading_is_retried(self):
         psu = psu_module.Psu(0)
-        psu.state_sensor = MagicMock()
-        psu.state_sensor.id = psu.SENSOR_MAPPING[psu.index]["State"]
-        psu.state_sensor.get_reading.side_effect = [(False, 0), (True, 1)]
+        with patch.object(ipmihelper, 'get_ipmitool_raw_output', side_effect=[
+                [0, 0xe0, 0, 0x80], [0, 0xe0, 0, 0x80], [0, 0xc0, 1, 0x80]
+        ]) as raw_read:
+            self.assertTrue(psu.get_presence())
 
-        self.assertTrue(psu.get_presence())
-
-        self.assertEqual(psu.state_sensor.get_reading.call_count, 2)
-        self.drop_cache.assert_called_once_with(psu.state_sensor.id)
-        self.sleep.assert_called_once_with(psu.STATE_READ_RETRY_DELAY)
+        self.assertEqual(raw_read.call_count, 3)
+        self.assertEqual(self.drop_cache.call_count, 2)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.syslog.assert_called_once_with(
+            psu_module.syslog.LOG_INFO, 'PSU1 startup retry suppressed non-present state, raw reply: 00 e0 00 80')
 
     def test_first_poll_waits_for_late_presence(self):
         psu = psu_module.Psu(0)
@@ -80,17 +82,43 @@ class PsuPresenceRetryTest(unittest.TestCase):
                     self.assertEqual(read.call_count, 4)
                     self.assertEqual(self.drop_cache.call_count, 2)
 
-    def test_presence_seen_then_removal_or_invalid_is_immediate(self):
+    def test_present_absent_present_flap_keeps_the_last_present_state(self):
         psu = psu_module.Psu(0)
-        # A powered-off but present PSU still confirms the slot is populated.
-        with patch.object(psu.state_sensor, 'get_reading', side_effect=[
-                (True, 3), (True, 0), (False, 0)
-        ]) as read:
+        with patch.object(ipmihelper, 'get_ipmitool_raw_output', side_effect=[
+            [0, 0xc0, 1, 0x80], [0, 0xc0, 0, 0x80], [0, 0xc0, 0, 0x80],
+            [0, 0xc0, 3, 0x80], [0, 0xc0, 3, 0x80],
+        ]):
+            self.now = 60  # A flap is debounced in steady state too.
+            self.assertTrue(psu.get_presence())
+            self.now = 61
+            self.assertTrue(psu.get_presence())
+            self.assertTrue(psu.get_powergood_status())
+            self.now = 69
+            # The next present reading cancels the debounce and its fault
+            # state is visible immediately.
             self.assertFalse(psu.get_powergood_status())
-            self.assertFalse(psu.get_presence())
-            self.assertFalse(psu.get_presence())
-        self.assertEqual(read.call_count, 3)
+            self.assertTrue(psu.get_presence())
         self.drop_cache.assert_not_called()
+        self.sleep.assert_not_called()
+        self.syslog.assert_called_once_with(
+            psu_module.syslog.LOG_INFO, 'PSU1 absence debounce suppressed non-present state, raw reply: 00 c0 00 80')
+
+    def test_sustained_removal_is_reported_on_a_fresh_read_after_debounce(self):
+        psu = psu_module.Psu(0)
+        with patch.object(psu.state_sensor, 'get_reading', return_value=(True, 1)) as read:
+            self.assertTrue(psu.get_presence())
+            read.return_value = (True, 0)
+            self.now = 60
+            self.assertTrue(psu.get_presence())
+            self.assertTrue(psu.get_presence())
+            self.now = 68
+            self.assertTrue(psu.get_presence())
+            self.drop_cache.assert_not_called()
+            self.now = 69
+            self.assertFalse(psu.get_presence())
+            self.assertFalse(psu.get_presence())
+        self.drop_cache.assert_called_once_with(psu.state_sensor.id)
+        self.syslog.assert_called_once()
         self.sleep.assert_not_called()
 
     def test_invalid_after_startup_window_does_not_retry(self):

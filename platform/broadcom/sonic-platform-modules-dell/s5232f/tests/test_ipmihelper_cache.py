@@ -247,10 +247,12 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(fan.get_direction(), 'intake')
         self.ipmitool.responses['raw 4 45 49'] = ' 00 c0 00 80'
         self.clock.advance(1)
-        self.assertEqual(fan.get_direction(), 'N/A')
+        self.assertTrue(fan.get_presence())
         self.ipmitool.responses['fru print 1'] = 'Board Product : PWR SPLY,IO/PS,DELTA'
-        # Removal was observed at t=3; cached FRU from t=2 must be invalid.
+        # The raw transition invalidates cached FRU while logical absence is debounced.
         self.assertEqual(fan.fru.get_board_product(), 'PWR SPLY,IO/PS,DELTA')
+        self.clock.advance(psu.ABSENCE_DEBOUNCE_SECONDS)
+        self.assertEqual(fan.get_direction(), 'N/A')
         self.ipmitool.responses['raw 4 45 49'] = ' 00 c0 01 80'
         self.clock.advance(3)
         self.assertEqual(fan.get_direction(), 'exhaust')
