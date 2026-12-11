@@ -54,6 +54,7 @@ checks the behaviour the patches add:
 Needs git. Run with: python3 -m pytest tests/test_sonic_utilities_patch.py
 """
 import ast
+import importlib
 import json
 import os
 import re
@@ -66,6 +67,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -554,6 +556,102 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
                       setEntries)
         self.assertTrue(any('Ethernet0' in m and 'refused' in m for m in messages),
                         messages)
+
+    def test_questone2_transceiver_mapping(self):
+        platform_name = 'x86_64-cel_questone_2-r0'
+        device_dir = ROOT / 'device/celestica' / platform_name
+        modules_dir = ROOT / 'platform/broadcom/sonic-platform-modules-cel/questone2'
+        parser_path = ROOT / 'src/sonic-config-engine/portconfig.py'
+        parser = next(node for node in ast.parse(parser_path.read_text()).body
+                      if isinstance(node, ast.FunctionDef) and node.name == 'parse_port_config_file')
+        namespace = {}
+        exec(compile(ast.Module(body=[parser], type_ignores=[]), str(parser_path), 'exec'), namespace)
+        parse_ports = namespace['parse_port_config_file']
+
+        migrator = self.extract_method('scripts/db_migrator.py', 'DBMigrator',
+                                       'migrate_questone2_transceiver_indexes')
+        common_ops = self.extract_method('scripts/db_migrator.py', 'DBMigrator', 'common_migration_ops')
+        self.assertIn('migrate_questone2_transceiver_indexes', common_ops.__code__.co_names)
+        helper = Mock(platform=platform_name, hwsku='Questone_2')
+        migrator.__globals__.update(
+            os=os, parse_port_config_file=parse_ports, log=Mock(),
+            device_info=types.SimpleNamespace(get_path_to_platform_dir=lambda: str(device_dir)),
+        )
+
+        # Stub platform base and hardware reads. Exercise the actual chassis
+        # and SFP implementations, including cage names and EEPROM paths.
+        stubs = {
+            'sonic_platform_base.chassis_base': types.SimpleNamespace(ChassisBase=object),
+            'sonic_platform_base.platform_base': types.SimpleNamespace(PlatformBase=object),
+            'sonic_platform_base.sfp_base': types.SimpleNamespace(SfpBase=object),
+            'sonic_platform_base.sonic_xcvr.sfp_optoe_base': types.SimpleNamespace(SfpOptoeBase=object),
+            'sonic_platform_base.sonic_sfp.sfputilhelper': types.SimpleNamespace(SfpUtilHelper=object),
+            'sonic_platform.helper': types.SimpleNamespace(APIHelper=lambda: helper),
+        }
+        with patch.dict(sys.modules, stubs), patch.object(sys, 'path', [str(modules_dir), *sys.path]):
+            chassis_module = importlib.import_module('sonic_platform.chassis')
+            chassis = chassis_module.Chassis.__new__(chassis_module.Chassis)
+            chassis.sfp_module_initialized = False
+            chassis._sfp_list = []
+            chassis.sfp_status_dict = {}
+            helper.read_one_line_file.return_value = '0'
+            self.assertEqual(chassis.get_num_sfps(), 56)
+            for invalid in (-1, 0, 57):
+                self.assertIsNone(chassis.get_sfp(invalid))
+
+        expected_names = [f'Ethernet{i}' for i in range(48)]
+        expected_names += [f'Ethernet{i}' for i in range(48, 77, 4)]
+        for hwsku in ('Questone_2', 'Questone_2A'):
+            with self.subTest(hwsku=hwsku):
+                sku_ports, _, _ = parse_ports(device_dir / hwsku / 'port_config.ini')
+                platform_ports = json.loads((device_dir / hwsku / 'platform.json').read_text())['interfaces']
+                self.assertEqual(set(sku_ports), set(expected_names))
+                self.assertEqual(set(platform_ports), set(expected_names))
+
+                rows = {}
+                db = Mock()
+                db.get_table.return_value = rows
+                db.mod_entry.side_effect = lambda table, name, fields: rows[name].update(fields)
+                migration = types.SimpleNamespace(platform=platform_name, hwsku=hwsku, configDB=db)
+
+                for index, name in enumerate(expected_names, 1):
+                    self.assertEqual(int(sku_ports[name]['index']), index)
+                    lane_count = len(sku_ports[name]['lanes'].split(','))
+                    self.assertEqual(platform_ports[name]['index'].split(','), [str(index)] * lane_count)
+                    self.assertEqual(sku_ports[name]['lanes'], platform_ports[name]['lanes'])
+                    # Older 2A saves use different names and sometimes have a
+                    # trailing comma in the lanes field.
+                    saved_name = name if hwsku == 'Questone_2' else f'Ethernet{index}'
+                    lanes = sku_ports[name]['lanes'] + (',' if hwsku == 'Questone_2A' and index == 55 else '')
+                    rows[saved_name] = {'lanes': lanes, 'index': str(index - 1), 'mtu': '9100'}
+
+                rows['Ethernet100'] = {'lanes': '1000', 'index': '0'}
+                migration.platform = 'another_platform'
+                migrator(migration)
+                db.mod_entry.assert_not_called()
+                migration.platform = platform_name
+                migrator(migration)
+                self.assertEqual(db.mod_entry.call_count, 56)
+                self.assertEqual(rows['Ethernet100']['index'], '0')
+
+                for index, name in enumerate(expected_names, 1):
+                    saved_name = name if hwsku == 'Questone_2' else f'Ethernet{index}'
+                    saved = rows[saved_name]
+                    self.assertEqual(saved['index'], str(index))
+                    self.assertEqual(saved['mtu'], '9100')
+                    sfp = chassis.get_sfp(int(saved['index']))
+                    cage = f'SFP{index}' if index <= 48 else f'QSFP{index - 48}'
+                    presence = 'sfp_modabs' if index <= 48 else 'qsfp_modprs'
+                    bus = index + 1
+                    self.assertEqual(sfp.index, index)
+                    self.assertEqual(sfp.port_name, cage)
+                    self.assertEqual(sfp.get_eeprom_path(), f'/sys/bus/i2c/devices/i2c-{bus}/{bus}-0050/eeprom')
+                    self.assertTrue(sfp.get_presence())
+                    helper.read_one_line_file.assert_called_with(f'/sys/class/questone2_fpga/{cage}/{presence}')
+
+                db.mod_entry.reset_mock()
+                migrator(migration)
+                db.mod_entry.assert_not_called()
 
     def test_breakout_cfg_runs_on_every_migration(self):
         patch_name = '0009-db_migrator-populate-missing-BREAKOUT_CFG-rows.patch'
