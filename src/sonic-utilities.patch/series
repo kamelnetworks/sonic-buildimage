@@ -12,5 +12,6 @@
 0012-show-muxcable-skip-non-mux-ports.patch
 0013-cli-usercache-shared-cache-permissions.patch
 0014-show-system-health-read-healthd-snapshot.patch
+0015-sonic-installer-preserve-runtime-state.patch
 0016-watermark-pg-drop-skip-stale-oids.patch
 0017-sfputil-display-errors-for-inserted-modules.patch
