@@ -27,3 +27,20 @@ Patches applied to src/sonic-platform-daemons during the sonic-xcvrd wheel build
     task_worker() passes.
   - Serialize per-physical-port transceiver EEPROM I/O across xcvrd threads via
     common.get_pport_lock(physical_port).
+
+0003-xcvrd-rate-limit-persistent-byte93-power-setup.patch
+  Mitigate a module/port that persistently reads reserved-bit byte93 (#272,
+  0xa1 on Seastone 2 Ethernet116):
+  - If reserved bits are set but the writable override/set bits already match,
+    accept a second identical read as a stable module quirk: no byte93 write,
+    no error, and TX setup proceeds.
+  - If the writable bits are wrong, never write from the reserved-bit read;
+    keep the port unverified. Log only the first failure of an episode and
+    retry with exponential backoff (2, 4, 8, 16, 32, then 60 s) instead of
+    repeating the same error every 2 s.
+  - The error now says power control was left unchanged and TX may still be
+    enabled, rather than implying TX itself is wrong.
+  The Seastone 2 read path is the inherited single-seek lower-page read in
+  sonic-platform-common's OptoeEepromReadWriteMixin, and the platform init
+  selects the iSMT adapter by name, so this stays in xcvrd; no platform_file
+  change is needed.
