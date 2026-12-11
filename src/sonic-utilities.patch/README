@@ -131,3 +131,10 @@ warm-boot finalizer backports upstream sonic-net/sonic-buildimage#30464, which
 restores per-user cache ownership for the <uid>[-tag]/<app> layout after warm
 boot. The shared root stays root:root 1777, per-user and app directories are
 0700, and legacy <app>/<uid> directories are made root-owned 0700.
+
+0016 makes 'show queue/priority-group watermark' and 'show priority-group
+drop counters' skip only the DPB stale-port case (#278): a name-map entry whose
+port OID resolves but is absent from COUNTERS_PORT_NAME_MAP. The scripts omit
+those rows, print one warning on stderr, and keep showing the valid ports.
+Missing port-map, index or queue-type entries for a live port still produce
+upstream's error and exit 1, including an invalid queue type.
