@@ -1,0 +1,87 @@
+diff --git a/show/muxcable.py b/show/muxcable.py
+index 136e793..4522afa 100644
+--- a/show/muxcable.py
++++ b/show/muxcable.py
+@@ -83,6 +83,17 @@ target_dict = { "NIC":"0",
+ def parse_target(target):
+     return target_dict.get(target, None)
+ 
++def is_port_in_mux_cable_config(port):
++    """Check CONFIG_DB MUX_CABLE without needing a platform port mapping."""
++    namespaces = multi_asic.get_front_end_namespaces()
++    for namespace in namespaces:
++        config_db = ConfigDBConnector(use_unix_socket_path=False, namespace=namespace)
++        config_db.connect()
++        if port in config_db.get_table("MUX_CABLE"):
++            return True
++    return False
++
++
+ def check_port_in_mux_cable_table(port):
+ 
+     per_npu_configdb = {}
+@@ -1182,6 +1193,11 @@ def debugdumpregisters(db, port, option, json_output):
+     """Show muxcable debug deump registers information, preagreed by vendors"""
+ 
+     port = platform_sfputil_helper.get_interface_name(port, db)
++
++    if port is not None and not is_port_in_mux_cable_config(port):
++        click.echo("Not Y-cable port")
++        return CONFIG_FAIL
++
+     delete_all_keys_in_db_table("APPL_DB", "XCVRD_GET_BER_CMD")
+     delete_all_keys_in_db_table("APPL_DB", "XCVRD_GET_BER_CMD_ARG")
+     delete_all_keys_in_db_table("STATE_DB", "XCVRD_GET_BER_RSP")
+@@ -2338,6 +2354,10 @@ def queueinfo(db, port, option, json_output):
+ 
+     port = platform_sfputil_helper.get_interface_name(port, db)
+ 
++    if port is not None and not is_port_in_mux_cable_config(port):
++        click.echo("Not Y-cable port")
++        return CONFIG_FAIL
++
+     if port is not None:
+ 
+         res_dict = {}
+diff --git a/tests/muxcable_test.py b/tests/muxcable_test.py
+index 29c0bdb..70aca28 100644
+--- a/tests/muxcable_test.py
++++ b/tests/muxcable_test.py
+@@ -1234,6 +1234,18 @@ class TestMuxcable(object):
+ 
+         assert result.exit_code == 0
+ 
++    @mock.patch('show.muxcable.update_and_get_response_for_xcvr_cmd')
++    def test_show_mux_debugdumpregisters_non_mux_port_returns_immediately(self, update_cmd):
++        runner = CliRunner()
++        db = Db()
++
++        result = runner.invoke(show.cli.commands["muxcable"].commands["debugdumpregisters"],
++                               ["Ethernet36"], obj=db)
++
++        assert result.exit_code == 0
++        assert "Not Y-cable port" in result.output
++        update_cmd.assert_not_called()
++
+     @mock.patch('show.muxcable.delete_all_keys_in_db_table', mock.MagicMock(return_value=0))
+     @mock.patch('show.muxcable.update_and_get_response_for_xcvr_cmd', mock.MagicMock(return_value={0: 0,
+                                                                                                       1: "True"}))
+@@ -2233,6 +2245,18 @@ class TestMuxcable(object):
+                                ["Ethernet0"], obj=db)
+         assert result.output == show_muxcable_queueinfo_expected_port_output
+ 
++    @mock.patch('show.muxcable.update_and_get_response_for_xcvr_cmd')
++    def test_show_mux_queue_info_non_mux_port_returns_immediately(self, update_cmd):
++        runner = CliRunner()
++        db = Db()
++
++        result = runner.invoke(show.cli.commands["muxcable"].commands["queueinfo"],
++                               ["Ethernet36"], obj=db)
++
++        assert result.exit_code == 0
++        assert "Not Y-cable port" in result.output
++        update_cmd.assert_not_called()
++
+ 
+     @mock.patch('show.muxcable.delete_all_keys_in_db_table', mock.MagicMock(return_value=0))
+     @mock.patch('show.muxcable.update_and_get_response_for_xcvr_cmd', mock.MagicMock(return_value={0: 0,

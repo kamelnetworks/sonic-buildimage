@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PATCH_DIR = ROOT / 'src/sonic-gnmi.patch'
 SUBMODULE = ROOT / 'src/sonic-gnmi'
 PC_EXCLUDE_PATCH = '0004-exclude-quilt-pc-from-go-files.patch'
+AUTHZ_PATCH = '0005-gnmi-permission-denied-for-readonly-rpcs.patch'
 
 GO_FILES_SHELL_RE = re.compile(r'^GO_FILES\s*:?=\s*\$\(shell\s+(.+)\)\s*$', re.MULTILINE)
 FIND_GO_LINE_RE = re.compile(r'find\s+.*\*\.go')
@@ -90,6 +91,7 @@ class SonicGnmiPatchSeriesTest(unittest.TestCase):
         series = read_series(PATCH_DIR)
         self.assertTrue(series, 'series is empty')
         self.assertIn(PC_EXCLUDE_PATCH, series)
+        self.assertIn(AUTHZ_PATCH, series)
         self.assertEqual(len(series), len(set(series)), 'duplicate patch in series')
         patches = sorted(p.name for p in PATCH_DIR.glob('*.patch'))
         self.assertEqual(sorted(series), patches, 'series and *.patch files differ')
@@ -138,6 +140,17 @@ class SonicGnmiPatchSeriesTest(unittest.TestCase):
             # create quilt-equivalent .pc/<patch>/<file> backups, including
             # empty .go files for added files).
             apply_series_with_patch(PATCH_DIR, series, tree, create_pc_backups=True)
+
+            # The read-only authorization patch maps role denials to
+            # PermissionDenied and records the certificate identity.
+            cert_auth = (tree / 'gnmi_server/clientCertAuth.go').read_text()
+            self.assertIn('rc.Auth.User = username', cert_auth)
+            server = (tree / 'gnmi_server/server.go').read_text()
+            self.assertIn('status.Error(codes.PermissionDenied, err.Error())', server)
+            authz_tests = (tree / 'gnmi_server/gnoi_write_authorization_test.go').read_text()
+            self.assertIn('TestGNOIReadOnlyPermissionDenied', authz_tests)
+            set_tests = (tree / 'gnmi_server/set_bypass_authz_test.go').read_text()
+            self.assertIn('wantCode:    codes.PermissionDenied', set_tests)
 
             # Verify the empty backup for the newly created ping.go exists.
             self.assertTrue(probe_backup.is_file())

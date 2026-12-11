@@ -7,4 +7,11 @@
 0007-warm-reboot-add-lifecycle-hooks-and-lacp-fast-rate-check.patch
 0008-config-interface-breakout-verify-ports-in-asic-db.patch
 0009-db_migrator-populate-missing-BREAKOUT_CFG-rows.patch
+0010-show-bmp-tables-handle-missing-bmp-config.patch
+0011-show-chassis-handle-missing-chassis-app-db.patch
+0012-show-muxcable-skip-non-mux-ports.patch
+0013-cli-usercache-shared-cache-permissions.patch
+0014-show-system-health-read-healthd-snapshot.patch
 0015-sonic-installer-preserve-runtime-state.patch
+0016-watermark-pg-drop-skip-stale-oids.patch
+0017-sfputil-display-errors-for-inserted-modules.patch

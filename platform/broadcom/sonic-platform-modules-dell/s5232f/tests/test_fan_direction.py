@@ -121,6 +121,10 @@ def fan_responses(direction_byte, present=True):
 
 
 class FanDirectionTest(unittest.TestCase):
+    def setUp(self):
+        # These tests cover steady-state fan behavior. Test startup timing separately.
+        self.enterContext(patch.object(psu_module.Psu, 'STATE_READ_RETRY_WINDOW', 0))
+
     def use_ipmitool(self, responses):
         self.ipmitool = FakeIpmitool(responses)
         self.enterContext(patch.object(ipmihelper.subprocess, 'Popen', self.ipmitool))
@@ -195,13 +199,17 @@ class FanDirectionTest(unittest.TestCase):
         self.assertEqual(fan.get_direction(), 'intake')
 
     def test_psu_direction_after_observed_removal(self):
-        self.use_ipmitool(psu_responses())
-        fan = self.psu_fan()
-        self.assertEqual(fan.get_direction(), 'intake')
-        self.ipmitool.responses.update(psu_responses(present=False))
-        self.assertEqual(fan.get_direction(), 'N/A')
-        self.ipmitool.responses.update(psu_responses(PSU_FRU_PRINT.replace('PS/IO', 'IO/PS')))
-        self.assertEqual(fan.get_direction(), 'exhaust')
+        now = 0
+        with patch.object(psu_module.time, 'monotonic', side_effect=lambda: now):
+            self.use_ipmitool(psu_responses())
+            fan = self.psu_fan()
+            self.assertEqual(fan.get_direction(), 'intake')
+            self.ipmitool.responses.update(psu_responses(present=False))
+            self.assertTrue(fan.get_presence())
+            now += psu_module.Psu.ABSENCE_DEBOUNCE_SECONDS
+            self.assertEqual(fan.get_direction(), 'N/A')
+            self.ipmitool.responses.update(psu_responses(PSU_FRU_PRINT.replace('PS/IO', 'IO/PS')))
+            self.assertEqual(fan.get_direction(), 'exhaust')
 
     def test_psu_fan_unreadable_fru_is_retried(self):
         responses = psu_responses()

@@ -345,6 +345,7 @@ COLLECT_DOCKER=DEFAULT_CONTAINER_REGISTRY=$(DEFAULT_CONTAINER_REGISTRY) \
 		$(SLAVE_DIR)/Dockerfile
 
 OVERLAY_MODULE_CHECK := \
+    grep -qw overlay /proc/filesystems &>/dev/null || \
     lsmod | grep -q "^overlay " &>/dev/null || \
     zgrep -q 'CONFIG_OVERLAY_FS=y' /proc/config.gz &>/dev/null || \
     grep -q 'CONFIG_OVERLAY_FS=y' /boot/config-$(shell uname -r) &>/dev/null || \
