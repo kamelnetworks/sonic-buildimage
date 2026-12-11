@@ -1,0 +1,59 @@
+Subject: [PATCH] db_migrator: fix saved Questone 2 transceiver indexes
+
+Earlier Questone 2 images stored zero-based PORT indexes. The platform
+API and current HwSKU expect one-based cage indexes. Convert saved rows
+that match the old index for their lane group, keeping all other PORT
+fields intact. Run on every migration so an already-upgraded system can
+recover without a new database version.
+
+diff --git a/scripts/db_migrator.py b/scripts/db_migrator.py
+--- a/scripts/db_migrator.py
++++ b/scripts/db_migrator.py
+@@ -10,7 +10,7 @@
+ from sonic_py_common import device_info, logger
+ from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector, SonicDBConfig
+ from minigraph import parse_xml
+-from portconfig import BreakoutCfg
++from portconfig import BreakoutCfg, parse_port_config_file
+ from utilities_common.helper import update_config
+
+ INIT_CFG_FILE = '/etc/sonic/init_cfg.json'
+@@ -1592,6 +1592,30 @@
+         entry = { self.TABLE_FIELD : version }
+         self.configDB.set_entry(self.TABLE_NAME, self.TABLE_KEY, entry)
+
++    def migrate_questone2_transceiver_indexes(self):
++        """Convert saved zero-based cage indexes to the current HwSKU indexes."""
++        if self.platform != 'x86_64-cel_questone_2-r0' or self.hwsku not in ('Questone_2', 'Questone_2A'):
++            return
++
++        try:
++            path = os.path.join(device_info.get_path_to_platform_dir(), self.hwsku, 'port_config.ini')
++            sku_ports, _, _ = parse_port_config_file(path)
++        except OSError as error:
++            log.log_warning('Questone 2 transceiver index migration skipped: {}'.format(error))
++            return
++
++        # Match by lanes because older Questone_2A configurations use different
++        # logical names. A legacy lane list may also have a trailing comma.
++        cage_indexes = {port['lanes'].rstrip(','): int(port['index']) for port in sku_ports.values()}
++        updated = 0
++        for name, port in self.configDB.get_table('PORT').items():
++            cage_index = cage_indexes.get(port.get('lanes', '').rstrip(','))
++            if cage_index is not None and port.get('index') == str(cage_index - 1):
++                self.configDB.mod_entry('PORT', name, {'index': str(cage_index)})
++                updated += 1
++        if updated:
++            log.log_notice('Migrated transceiver indexes for {} Questone 2 ports'.format(updated))
++
+     def common_migration_ops(self):
+         try:
+             with open(INIT_CFG_FILE) as f:
+@@ -1632,6 +1656,7 @@
+         self.migrate_aaa()
+         self.migrate_port_valid_speeds()
+         self.migrate_breakout_cfg()
++        self.migrate_questone2_transceiver_indexes()
+
+     def migrate(self):
+         version = self.get_version()

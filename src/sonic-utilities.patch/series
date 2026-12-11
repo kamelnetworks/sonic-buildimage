@@ -15,3 +15,4 @@
 0015-sonic-installer-preserve-runtime-state.patch
 0016-watermark-pg-drop-skip-stale-oids.patch
 0017-sfputil-display-errors-for-inserted-modules.patch
+0018-db_migrator-fix-questone2-transceiver-indexes.patch
