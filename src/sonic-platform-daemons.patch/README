@@ -44,3 +44,22 @@ Patches applied to src/sonic-platform-daemons during the sonic-xcvrd wheel build
   sonic-platform-common's OptoeEepromReadWriteMixin, and the platform init
   selects the iSMT adapter by name, so this stays in xcvrd; no platform_file
   change is needed.
+
+0004-xcvrd-report-present-unreadable-eeprom.patch
+  Report a present module whose EEPROM read hangs or fails (#279):
+  - Run the transceiver-info read in a daemon worker with a 5 s timeout and
+    keep an ERR log once per physical-port failure episode (cleared on success).
+  - Publish an Unknown/N/A TRANSCEIVER_INFO entry for a present module whose
+    EEPROM read fails, and keep TRANSCEIVER_STATUS_SW inserted with an EEPROM
+    error, so the CLI does not report the port as absent.
+  - Keep #228's behaviour for a partial/garbage info dict: do not publish it;
+    leave the port in the retry set so the next read re-probes the module.
+  - Wait at least 60 s before the first retry and between retry passes.
+    Count one failed EEPROM retry per physical cage per pass, excluding the
+    initial failure and incomplete info. After three failures (at least 180 s),
+    reset the cage once per episode when all mapped links report down. This
+    keeps an EEPROM failure from bouncing a working breakout sibling. Success
+    restores the real info and clears the episode, as does a physical removal.
+  - The sonic-utilities 0016 patch displays the software EEPROM error in
+    `show interfaces transceiver error-status`.
+  The series is now 0001-0004, with 0004 applied after #292's 0003.
