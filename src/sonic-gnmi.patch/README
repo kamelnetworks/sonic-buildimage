@@ -1,0 +1,10 @@
+0005 makes successful-but-unauthorized gNMI/gNOI writes return gRPC
+PermissionDenied instead of the transport default Unknown (#271).
+`authenticate()` now wraps a role-check denial in a status error; failed
+credential checks remain Unauthenticated. Client-certificate authentication
+also records the verified common name in the request auth context, so the
+denial names the read-only identity rather than starting with an empty user.
+`File.Remove` already authenticates before its path checks in the pinned tree,
+and the patch adds tests for a read-only Set, System.Reboot and a missing-path
+File.Remove. This follows upstream sonic-gnmi commits ab0b91e (map role denials)
+and 482840d (populate the certificate user).
