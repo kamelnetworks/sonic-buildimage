@@ -138,3 +138,8 @@ port OID resolves but is absent from COUNTERS_PORT_NAME_MAP. The scripts omit
 those rows, print one warning on stderr, and keep showing the valid ports.
 Missing port-map, index or queue-type entries for a live port still produce
 upstream's error and exit 1, including an invalid queue type.
+
+0017 keeps a nonempty error from TRANSCEIVER_STATUS_SW visible in sfputil's
+error-status display for an inserted module (#279). An inserted module with
+no error still displays OK. This uses the same software status table already
+read by the CLI and preserves the hardware-only path.

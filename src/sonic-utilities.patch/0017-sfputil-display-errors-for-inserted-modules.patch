@@ -1,0 +1,46 @@
+diff --git a/sfputil/main.py b/sfputil/main.py
+index ee7bdd0..c4b655a 100644
+--- a/sfputil/main.py
++++ b/sfputil/main.py
+@@ -1182,7 +1182,9 @@ def fetch_error_status_from_state_db(port, state_db):
+             statestring = status[port].get('status')
+             description = status[port].get('error')
+             if statestring == '1':
+-                description = 'OK'
++                # Inserted modules can still have a software-detected error.
++                if not description or description == 'N/A':
++                    description = 'OK'
+             elif statestring == '0':
+                 description = 'Unplugged'
+             elif description == 'N/A':
+diff --git a/tests/sfputil_test.py b/tests/sfputil_test.py
+index bc88c9b..dc182a7 100644
+--- a/tests/sfputil_test.py
++++ b/tests/sfputil_test.py
+@@ -640,6 +640,26 @@ Ethernet44  OK
+         expected_output = """Failed to connect to STATE_DB\n"""
+         assert result.output == expected_output
+ 
++    @patch('sfputil.main.is_port_type_rj45', return_value=False)
++    @patch('sfputil.main.platform_sfputil', MagicMock(is_logical_port=MagicMock(return_value=1)))
++    @patch('sfputil.main.multi_asic.get_front_end_namespaces', return_value=[''])
++    @patch('sfputil.main.SonicV2Connector')
++    def test_show_error_status_reports_inserted_module_read_failure(self, connector, namespaces, is_rj45):
++        state_db = connector.return_value
++        state_db.get_all.return_value = {'status': '1', 'error': 'EEPROM read failed'}
++        runner = CliRunner()
++        command = sfputil.cli.commands['show'].commands['error-status']
++
++        result = runner.invoke(command, ['-p', 'Ethernet112'])
++        assert result.exit_code == 0
++        assert 'Ethernet112  EEPROM read failed' in result.output
++        state_db.get_all.assert_called_once_with(state_db.STATE_DB, 'TRANSCEIVER_STATUS_SW|Ethernet112')
++
++        state_db.get_all.return_value = {'status': '1', 'error': 'N/A'}
++        result = runner.invoke(command, ['-p', 'Ethernet112'])
++        assert result.exit_code == 0
++        assert 'Ethernet112  OK' in result.output
++
+ 
+     @patch('sfputil.main.platform_chassis')
+     @patch('sfputil.main.logical_port_name_to_physical_port_list', MagicMock(return_value=[1]))
