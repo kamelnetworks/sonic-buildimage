@@ -588,9 +588,11 @@ class Sysmonitor(ThreadTaskBase):
 
         from queue import Empty
         # Queue to receive the STATEDB and Systemd state change event
-        while True:
+        while not self.task_stopping_event.is_set():
             try:
                 msg = self.myQ.get(timeout=QUEUE_TIMEOUT)
+                if self.task_stopping_event.is_set():
+                    break
                 if msg == "stop":
                     break
                 event = msg["unit"]
@@ -603,6 +605,9 @@ class Sysmonitor(ThreadTaskBase):
                 pass
             except Exception as e:
                 logger.log_error("system_service"+str(e))
+
+            if self.task_stopping_event.is_set():
+                break
 
             # Backstop: if no JobRemoved event arrived for a transient failure
             # (crash + auto-restart inside one window), the next full scan catches it.
@@ -624,14 +629,18 @@ class Sysmonitor(ThreadTaskBase):
         self.system_service()
 
     def task_stop(self):
+        # Stop before draining any queued events.  The stop message wakes a
+        # thread blocked on myQ.get(); the event makes the loop skip a backlog.
+        self.task_stopping_event.set()
         self.myQ.put("stop")
 
         # Wait for the thread to exit
-        self._task_thread.join(self._stop_timeout_secs)
+        if self._task_thread is not None:
+            self._task_thread.join(self._stop_timeout_secs)
 
-        # If the thread didn't exit, log warning
-        if self._task_thread.is_alive():
-            logger.log_notice("Sysmon main thread did not exit within timeout")
-            return False
+            # If the thread didn't exit, log warning
+            if self._task_thread.is_alive():
+                logger.log_notice("Sysmon main thread did not exit within timeout")
+                return False
 
         return True
