@@ -55,11 +55,12 @@ ipmihelper, fan_module, thermal_module, psu_module = load_platform()
 
 
 class FakeProc:
-    def __init__(self, output, returncode=0):
+    def __init__(self, output, returncode=0, stderr=None):
         self.output, self.returncode = output, returncode
+        self.stderr = stderr
 
     def communicate(self):
-        return self.output, None
+        return self.output, self.stderr
 
     def wait(self):
         return self.returncode
@@ -78,9 +79,11 @@ class FakeIpmitool:
         key = ' '.join(argv[1:])
         self.calls.append(key)
         response = self.responses.get(key, ('Unable to send RAW command', 1))
-        if isinstance(response, tuple):
-            return FakeProc(*response)
-        return FakeProc(response)
+        proc = FakeProc(*response) if isinstance(response, tuple) else FakeProc(response)
+        if kwargs.get('stderr') == ipmihelper.subprocess.STDOUT and proc.stderr:
+            proc.output = proc.stderr + proc.output
+            proc.stderr = None
+        return proc
 
 
 class Clock:
@@ -118,6 +121,36 @@ class CacheTest(unittest.TestCase):
 
     # -------------------------------------------------------- readings
 
+    def test_psu_first_presence_read_keeps_stdout_when_ipmitool_warns(self):
+        self.use_ipmitool({
+            'raw 4 45 49': (
+                ' 00 c0 01 80\n', 0,
+                'Get Device ID command failed: 0xd2 BMC initialization in progress\n'
+                'Received a response with unexpected ID 0 vs. 1\n',
+            ),
+        })
+        psu = psu_module.Psu(0)
+        with patch.object(psu_module.time, 'sleep') as sleep:
+            self.assertTrue(psu.get_presence())
+        sleep.assert_not_called()
+        self.assertEqual(self.ipmitool.calls, ['raw 4 45 49'])
+
+    def test_first_presence_retries_unusable_raw_replies(self):
+        for reply in ['broken stdout', ' 00 c0 101 80', (' 00 c0 01 80', 1)]:
+            with self.subTest(reply=reply):
+                ipmihelper.clear_cache()
+                self.use_ipmitool({'raw 4 45 49': reply})
+                psu = psu_module.Psu(0)
+
+                def recover(delay):
+                    self.clock.advance(delay)
+                    self.ipmitool.responses['raw 4 45 49'] = ' 00 c0 01 80'
+
+                with patch.object(psu_module.time, 'sleep', side_effect=recover) as sleep:
+                    self.assertTrue(psu.get_presence())
+                sleep.assert_called_once_with(psu.STATE_READ_RETRY_DELAY)
+                self.assertEqual(self.ipmitool.calls, ['raw 4 45 49', 'raw 4 45 49'])
+
     def test_reading_twice_is_one_pair_of_round_trips(self):
         self.use_ipmitool(sensor_responses())
         sensor = ipmihelper.IpmiSensor(1)
@@ -150,6 +183,23 @@ class CacheTest(unittest.TestCase):
         self.ipmitool.responses.update(sensor_responses(raw=0x1f))
         self.assertEqual(sensor.get_reading(), (True, 31))
         self.assertEqual(self.ipmitool.calls.count('raw 4 35 1 31'), 1)
+
+    def test_drop_sensor_reading_keeps_static_cache_entries(self):
+        """Retrying one failed presence read must not wipe thresholds/factors."""
+        self.use_ipmitool(sensor_responses())
+        sensor = ipmihelper.IpmiSensor(1)
+
+        self.assertEqual(sensor.get_reading(), (True, 30))
+        self.assertEqual(sensor.get_threshold("UpperCritical"), (True, 80))
+        factor_calls = self.ipmitool.calls.count('raw 4 35 1 30')
+
+        ipmihelper.drop_cached_sensor_reading(1)
+
+        self.assertEqual(sensor.get_reading(), (True, 30))
+        self.assertEqual(sensor.get_threshold("UpperCritical"), (True, 80))
+        self.assertEqual(self.ipmitool.calls.count('raw 4 45 1'), 2)
+        self.assertEqual(self.ipmitool.calls.count('raw 4 39 1'), 1)
+        self.assertEqual(self.ipmitool.calls.count('raw 4 35 1 30'), factor_calls)
 
     def test_discrete_reading_has_no_factors_and_is_cached(self):
         self.use_ipmitool({'raw 4 45 83': ' 00 c0 01 80'})
@@ -230,10 +280,12 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(fan.get_direction(), 'intake')
         self.ipmitool.responses['raw 4 45 49'] = ' 00 c0 00 80'
         self.clock.advance(1)
-        self.assertEqual(fan.get_direction(), 'N/A')
+        self.assertTrue(fan.get_presence())
         self.ipmitool.responses['fru print 1'] = 'Board Product : PWR SPLY,IO/PS,DELTA'
-        # Removal was observed at t=3; cached FRU from t=2 must be invalid.
+        # The raw transition invalidates cached FRU while logical absence is debounced.
         self.assertEqual(fan.fru.get_board_product(), 'PWR SPLY,IO/PS,DELTA')
+        self.clock.advance(psu.ABSENCE_DEBOUNCE_SECONDS)
+        self.assertEqual(fan.get_direction(), 'N/A')
         self.ipmitool.responses['raw 4 45 49'] = ' 00 c0 01 80'
         self.clock.advance(3)
         self.assertEqual(fan.get_direction(), 'exhaust')

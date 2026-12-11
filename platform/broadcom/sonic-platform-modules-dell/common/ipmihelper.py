@@ -108,14 +108,15 @@ def _raw_command_key(args):
 
 def _run_ipmitool(command):
     """
-    Runs an ipmitool command line and returns its output, or '' if it
-    failed.
+    Runs an ipmitool command line and returns stdout, or '' if it failed.
     """
     result = ""
     try:
+        # A cold BMC can emit diagnostics on stderr even when the command
+        # succeeds and prints a usable response on stdout.
         proc = subprocess.Popen(command.split(), stdout=subprocess.PIPE,
-                                universal_newlines=True, stderr=subprocess.STDOUT)
-        stdout = proc.communicate()[0]
+                                universal_newlines=True, stderr=subprocess.PIPE)
+        stdout, _ = proc.communicate()
         proc.wait()
         if not proc.returncode:
             result = stdout.rstrip('\n')
@@ -123,6 +124,18 @@ def _run_ipmitool(command):
         pass
 
     return result
+
+
+def drop_cached_sensor_reading(sensor_id):
+    """
+    Forget only this sensor's Get Sensor Reading reply.
+
+    A failed sensor read is cached briefly like any other reply. Retrying at
+    the platform layer needs a fresh BMC query, but must not discard unrelated
+    factor/threshold/FRU cache entries or the discrete-state tracking that
+    invalidates FRU data on a presence transition.
+    """
+    _cache.pop((NetFn_SensorEvent, Cmd_GetSensorReading, int(sensor_id)), None)
 
 
 def get_ipmitool_raw_output(args):
@@ -133,10 +146,13 @@ def get_ipmitool_raw_output(args):
     key, ttl = _raw_command_key(args)
     result = _cached(key, ttl, lambda: _run_ipmitool("ipmitool raw {}".format(args)))
 
-    result_bytes = list()
-    for i in result.split():
-        result_bytes.append(int(i, 16))
-
+    try:
+        result_bytes = [int(token, 16) for token in result.split()]
+    except ValueError:
+        # Let the sensor caller handle unusable output as an invalid reading.
+        return []
+    if any(not 0 <= byte <= 0xff for byte in result_bytes):
+        return []
     return result_bytes
 
 class IpmiSensor(object):
@@ -154,6 +170,7 @@ class IpmiSensor(object):
     def __init__(self, sensor_id, is_discrete=False):
         self.id = sensor_id
         self.is_discrete = is_discrete
+        self.last_raw_reading = ()
 
     def _get_converted_sensor_reading(self, raw_value):
         """
@@ -204,8 +221,9 @@ class IpmiSensor(object):
         cmd_args = "{} {} {}".format(NetFn_SensorEvent, Cmd_GetSensorReading,
                                      self.id)
         output = get_ipmitool_raw_output(cmd_args)
+        self.last_raw_reading = tuple(output)
         if self.is_discrete:
-            _observe_discrete(self.id, tuple(output))
+            _observe_discrete(self.id, self.last_raw_reading)
         if len(output) != 4:
             return False, 0
 

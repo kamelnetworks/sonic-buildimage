@@ -10,8 +10,11 @@
 
 
 try:
+    import syslog
+    import time
+
     from sonic_platform_base.psu_base import PsuBase
-    from sonic_platform.ipmihelper import IpmiSensor, IpmiFru
+    from sonic_platform.ipmihelper import IpmiSensor, IpmiFru, drop_cached_sensor_reading
     from sonic_platform.fan import Fan
 except ImportError as e:
     raise ImportError(str(e) + "- required module not found")
@@ -30,10 +33,22 @@ class Psu(PsuBase):
     # ( PSU-ID: FRU-ID }
     FRU_MAPPING = { 1: 1, 2: 2 }
 
+    # Retry a cold BMC's non-present replies until this slot is seen present
+    # or the startup deadline expires.
+    STATE_PRESENT = 0x01
+    STATE_READ_RETRY_DELAY = 1
+    STATE_READ_RETRY_WINDOW = 20
+    # Keep presence stable across brief non-present readings.
+    ABSENCE_DEBOUNCE_SECONDS = 9
+
     def __init__(self, psu_index):
         PsuBase.__init__(self)
         # PSU is 1-based in DellEMC platforms
         self.index = psu_index + 1
+        self._state_presence_confirmed = False
+        self._state_retry_start = time.monotonic()
+        self._last_present_state = None
+        self._absence_since = None
         self.state_sensor = IpmiSensor(self.SENSOR_MAPPING[self.index]["State"],
                                        is_discrete=True)
         self.voltage_sensor = IpmiSensor(self.SENSOR_MAPPING[self.index]["Voltage"])
@@ -54,6 +69,52 @@ class Psu(PsuBase):
         """
         return "PSU{}".format(self.index)
 
+    def _log_suppressed_state(self, reason):
+        raw = ' '.join('{:02x}'.format(byte) for byte in self.state_sensor.last_raw_reading)
+        syslog.syslog(syslog.LOG_NOTICE, '{} {} suppressed non-present state, raw reply: {}'.format(
+            self.get_name(), reason, raw or '<no reply>'))
+
+    def _retry_startup_state(self, is_valid, state):
+        deadline = self._state_retry_start + self.STATE_READ_RETRY_WINDOW
+        logged = False
+        while not (is_valid and state & self.STATE_PRESENT):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not logged:
+                self._log_suppressed_state('startup retry')
+                logged = True
+            time.sleep(min(self.STATE_READ_RETRY_DELAY, remaining))
+            drop_cached_sensor_reading(self.state_sensor.id)
+            is_valid, state = self.state_sensor.get_reading()
+        return is_valid, state
+
+    def _get_state_reading(self):
+        """Return one debounced state for the PSU and its fan."""
+        confirm_absence = (self._absence_since is not None
+                           and time.monotonic() - self._absence_since >= self.ABSENCE_DEBOUNCE_SECONDS)
+        if confirm_absence:
+            # Multiple callers can see the same cached reply. Count only a
+            # fresh BMC query after the debounce interval.
+            drop_cached_sensor_reading(self.state_sensor.id)
+        is_valid, state = self.state_sensor.get_reading()
+        if not self._state_presence_confirmed:
+            is_valid, state = self._retry_startup_state(is_valid, state)
+
+        if is_valid and state & self.STATE_PRESENT:
+            self._state_presence_confirmed = True
+            self._last_present_state = state
+            self._absence_since = None
+        elif self._last_present_state is not None:
+            if self._absence_since is None:
+                self._absence_since = time.monotonic()
+                self._log_suppressed_state('absence debounce')
+            if not confirm_absence:
+                return True, self._last_present_state
+            self._last_present_state = None
+            self._absence_since = None
+        return is_valid, state
+
     def get_presence(self):
         """
         Retrieves the presence of the Power Supply Unit (PSU)
@@ -61,13 +122,8 @@ class Psu(PsuBase):
         Returns:
             bool: True if PSU is present, False if not
         """
-        presence = False
-        is_valid, state = self.state_sensor.get_reading()
-        if is_valid:
-           if (state & 0b1):
-                presence = True
-
-        return presence
+        is_valid, state = self._get_state_reading()
+        return bool(is_valid and state & self.STATE_PRESENT)
 
     def get_model(self):
         """
@@ -95,7 +151,7 @@ class Psu(PsuBase):
             bool: True if PSU is operating properly, False if not
         """
         status = False
-        is_valid, state = self.state_sensor.get_reading()
+        is_valid, state = self._get_state_reading()
         if is_valid:
            if (state == 0x01):
                 status = True
@@ -203,7 +259,7 @@ class Psu(PsuBase):
             passed all its internal self-tests, False if not.
         """
         status = False
-        is_valid, state = self.state_sensor.get_reading()
+        is_valid, state = self._get_state_reading()
         if is_valid:
            if (state == 0x01):
                 status = True
