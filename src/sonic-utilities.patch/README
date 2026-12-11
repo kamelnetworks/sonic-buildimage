@@ -101,7 +101,45 @@ ambiguous matches with mock DBs, and guards that it stays wired into
 common_migration_ops. Keep it after the other patches when resolving series
 conflicts.
 
-0016 keeps a nonempty error from TRANSCEIVER_STATUS_SW visible in sfputil's
+0010-0012 fix CUJ-14 commands that traceback or wait on unsupported
+hardware (#261, #273). 0010 backports the upstream 'show bmp tables'
+KeyError fix (sonic-net/sonic-utilities#4709, still open upstream): a switch without a BMP
+configuration shows all three tables as false instead of reading a missing
+'table' key. 0011 stops voqutil's system-neighbor and system-LAG commands from
+using a CHASSIS_APP_DB attribute that a non-chassis database config does not
+define; they report that the command is not supported there and exit. 0012
+checks the MUX_CABLE config table before the two vendor register commands so a
+port without a Y-cable returns "Not Y-cable port" instead of waiting 100 s for
+an xcvrd reply that never comes.
+
+0013 makes UserCache use /tmp/cache/<uid>[-tag]/<app> with /tmp/cache kept
+root-owned sticky 1777. A non-root caller accepts that root as-is instead of
+trying to chmod it, so counter clears keep their persistent cache. The
+per-user directory is the trust boundary: it must be a real directory,
+owned by the caller, with no group/other write bits. Root
+recreates an untrusted user directory; a non-root caller falls back to a
+private mkdtemp directory. <app> is 0700 inside the user directory, so no
+cache directory is 0777. This keeps the first user's command from locking out
+another user (#260) without letting another user plant a directory or symlink
+that root will write through.
+
+0014 lets a non-root 'show system-health' read the complete check snapshot that
+healthd now writes to STATE_DB SYSTEM_HEALTH_INFO, instead of refusing the
+command or repeating privileged platform/docker checks (#260). Root keeps the
+existing live-check path. The image's healthd writes the snapshot and the
+warm-boot finalizer backports upstream sonic-net/sonic-buildimage#30464, which
+restores per-user cache ownership for the <uid>[-tag]/<app> layout after warm
+boot. The shared root stays root:root 1777, per-user and app directories are
+0700, and legacy <app>/<uid> directories are made root-owned 0700.
+
+0016 makes 'show queue/priority-group watermark' and 'show priority-group
+drop counters' skip only the DPB stale-port case (#278): a name-map entry whose
+port OID resolves but is absent from COUNTERS_PORT_NAME_MAP. The scripts omit
+those rows, print one warning on stderr, and keep showing the valid ports.
+Missing port-map, index or queue-type entries for a live port still produce
+upstream's error and exit 1, including an invalid queue type.
+
+0017 keeps a nonempty error from TRANSCEIVER_STATUS_SW visible in sfputil's
 error-status display for an inserted module (#279). An inserted module with
 no error still displays OK. This uses the same software status table already
 read by the CLI and preserves the hardware-only path.
