@@ -260,6 +260,24 @@ module sonic-route-map {
                     description "Match based on extended community value";
                 }
 
+                leaf match_evpn_route_type {
+                    type enumeration {
+                        enum ead;
+                        enum macip;
+                        enum multicast;
+                        enum es;
+                        enum prefix;
+                    }
+                    description "Match the EVPN route type.";
+                }
+
+                leaf match_mac_address {
+                    type leafref {
+                        path "/rpolsets:sonic-routing-policy-sets/rpolsets:MAC_ACCESS_LIST/rpolsets:MAC_ACCESS_LIST_LIST/rpolsets:name";
+                    }
+                    description "Match the MAC of an EVPN MAC/IP route against an allowlist.";
+                }
+
                 leaf match_as_path{
                     type leafref {
                         path "/rpolsets:sonic-routing-policy-sets/rpolsets:AS_PATH_SET/rpolsets:AS_PATH_SET_LIST/rpolsets:name";
