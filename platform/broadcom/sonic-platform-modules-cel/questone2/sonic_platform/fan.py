@@ -94,9 +94,9 @@ class Fan(FanBase):
             cmd = IPMI_GET_PSU_MODEL.format(PSU_FRU_BASE + self.psu_index)
             status, output = self._api_helper.run_command(cmd)
             if status and output:
-                model = output.split(':')[-1]
-                if len(model) > 0:
-                    if model[-2:] == ' B':
+                model = output.split(':')[-1].strip()
+                if model:
+                    if model.endswith(' B'):
                         direction = self.FAN_DIRECTION_INTAKE
                     else:
                         direction = self.FAN_DIRECTION_EXHAUST
@@ -284,14 +284,10 @@ class Fan(FanBase):
             bool: True if FAN is present, False if not
         """
 
-        presence = False
-
         cmd = IPMI_GET_PRESENCE.format(self._fan_status_offset)
         status, output = self._api_helper.run_command(cmd)
-        if status and output == "00":
-            presence = True
-
-        return presence
+        # ipmitool prefixes each raw response byte with a space.
+        return status and output.strip() == "00"
 
     def get_model(self):
         """
