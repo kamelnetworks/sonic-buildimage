@@ -83,6 +83,10 @@
                         "reason": "SIP_LINK_LOCAL"
                     },
                     {
+                        "name": "Counter 2",
+                        "reason": "FDB_AND_BLACKHOLE_DISCARDS"
+                    },
+                    {
                         "name": "Counter 3",
                         "reason": "L3_ANY"
                     },
