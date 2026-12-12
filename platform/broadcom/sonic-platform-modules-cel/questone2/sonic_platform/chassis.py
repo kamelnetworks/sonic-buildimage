@@ -258,25 +258,13 @@ class Chassis(ChassisBase):
         return self._sfp_list
 
     def get_sfp(self, index):
-        """
-        Retrieves sfp represented by (0-based) index <index>
-        Args:
-            index: An integer, the index (0-based) of the sfp to retrieve.
-            The index should be the sequence of a physical port in a chassis,
-            starting from 0.
-            For example, 0 for Ethernet1, 1 for Ethernet2 and so on.
-        Returns:
-            An object dervied from SfpBase representing the specified sfp
-        """
-        sfp = None
-        self.__initialize_sfp()
+        """Return the SFP for the one-based cage index used by the HwSKU."""
+        if not 1 <= index <= NUM_SFP:
+            sys.stderr.write("SFP index {} out of range (1-{})\n".format(index, NUM_SFP))
+            return None
 
-        try:
-            sfp = self._sfp_list[index - 1]
-        except IndexError:
-            sys.stderr.write("SFP index {} out of range (0-{})\n".format(
-                             index, len(self._sfp_list) - 1))
-        return sfp
+        self.__initialize_sfp()
+        return self._sfp_list[index - 1]
 
     ##############################################################
     ####################### Other methods ########################

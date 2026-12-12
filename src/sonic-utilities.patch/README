@@ -152,3 +152,8 @@ upstream's error and exit 1, including an invalid queue type.
 error-status display for an inserted module (#279). An inserted module with
 no error still displays OK. This uses the same software status table already
 read by the CLI and preserves the hardware-only path.
+
+0018 migrates Questone 2 saved PORT indexes from zero-based to one-based
+(#318). It matches the legacy index and lane group against the current
+HwSKU and updates only the index field. The migration is idempotent and
+runs through common_migration_ops without adding a database version.
