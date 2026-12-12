@@ -6,6 +6,11 @@
 {% include "bgpd.conf.db.pref_list.j2" %}
 {# ------------------------------------------------------------------------------------ #}
 {# ------------------------------------------------------------------------------------ #}
+{% for acl_name, acl in (MAC_ACCESS_LIST | default({})).items() %}
+{% for mac in acl.get('mac_addresses', []) %}
+mac access-list {{acl_name}} seq {{loop.index * 10}} permit {{mac | lower}}
+{% endfor %}
+{% endfor %}
 {% include "bgpd.conf.db.route_map.j2" %}
 {# ------------------------------------------------------------------------------------ #}
 {% if AS_PATH_SET is defined and AS_PATH_SET|length > 0 %}

@@ -24,14 +24,13 @@
 {% if pf_len == 'exact' %}
 {{ip_str[md]}} prefix-list {{key}} {{seq}} {{pf_val['action']|default('permit')}} {{pf_prefix}}
 {% else %}
-{% set len = pf_prefix.split('/')[1] %}
-{% set rb = pf_len.split('..')[0] %}
-{% set re = pf_len.split('..')[1] %}
-{% if rb > len %}
-{{ip_str[md]}} prefix-list {{key}} {{seq}} {{pf_val['action']|default('permit')}} {{pf_prefix}} ge {{rb}} le {{re}}
-{% else %}
-{{ip_str[md]}} prefix-list {{key}} {{seq}} {{pf_val['action']|default('permit')}} {{pf_prefix}} le {{re}}
-{% endif %}
+{% set len = pf_prefix.split('/')[1] | int %}
+{% set rb = pf_len.split('..')[0] | int %}
+{% set re = pf_len.split('..')[1] | int %}
+{% set maxlen = 32 if md == 'IPv4' else 128 %}
+{% set ge = ' ge ' ~ rb if rb > len else '' %}
+{% set le = ' le ' ~ re if rb <= len or re != maxlen else '' %}
+{{ip_str[md]}} prefix-list {{key}} {{seq}} {{pf_val['action']|default('permit')}} {{pf_prefix}}{{ge}}{{le}}
 {% endif %}
 {% endif %}
 {% endfor %}
