@@ -85,6 +85,7 @@ class BgpdClientMgr(threading.Thread):
             'PREFIX_SET': ['bgpd'],
             'COMMUNITY_SET': ['bgpd'],
             'EXTENDED_COMMUNITY_SET': ['bgpd'],
+            'MAC_ACCESS_LIST': ['bgpd'],
             'ROUTE_MAP': ['zebra', 'bgpd', 'ospfd'],
             'PREFIX': ['zebra', 'bgpd', 'ospfd', 'pimd'],
             'BGP_PEER_GROUP': ['bgpd'],
@@ -1939,6 +1940,8 @@ class BGPConfigDaemon:
                          ('match_local_pref',               '[bgpd]{no:no-prefix}match local-preference {}'),
                          ('match_community',                '[bgpd]{no:no-prefix}match community {}'),
                          ('match_ext_community',            '[bgpd]{no:no-prefix}match extcommunity {}'),
+                         ('match_evpn_route_type',          '[bgpd]{no:no-prefix}match evpn route-type {}'),
+                         ('match_mac_address',              '[bgpd]{no:no-prefix}match mac address {}'),
                          ('match_as_path',                  '[bgpd]{no:no-prefix}match as-path {}'),
                          ('match_src_vrf',                  '[bgpd]{no:no-prefix}match source-vrf {}'),
                          ('call_route_map',                 '{no:no-prefix}call {:enable-only}'),
@@ -2257,7 +2260,36 @@ class BGPConfigDaemon:
                 return False
         return True
 
+    @staticmethod
+    def __evpn_policy_input_is_valid(table, key, data):
+        def value(field):
+            item = data[field]
+            return item.data if isinstance(item, CachedDataWithOp) else item
+
+        def is_mac_acl_name(name):
+            return isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_.-]+', name) is not None
+
+        if table == 'MAC_ACCESS_LIST':
+            if not is_mac_acl_name(key):
+                return False
+            if 'mac_addresses' in data:
+                addresses = value('mac_addresses')
+                return (isinstance(addresses, list) and bool(addresses)
+                        and all(isinstance(mac, str) and re.fullmatch(
+                            r'[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}', mac) for mac in addresses)
+                        and len({mac.lower() for mac in addresses}) == len(addresses))
+        elif table == 'ROUTE_MAP':
+            if 'match_evpn_route_type' in data and value('match_evpn_route_type') not in (
+                    'ead', 'macip', 'multicast', 'es', 'prefix'):
+                return False
+            if 'match_mac_address' in data and not is_mac_acl_name(value('match_mac_address')):
+                return False
+        return True
+
     def __validate_bgp_table_input(self, table, key, data):
+        if not self.__evpn_policy_input_is_valid(table, key, data):
+            syslog.syslog(syslog.LOG_ERR, 'invalid EVPN policy input for table {} key {!r}'.format(table, key))
+            return None
         self.__normalize_bgp_table_data(table, data)
         if self.__vrf_based_table(table):
             key = self.__normalize_bgp_table_key(table, key)
@@ -2502,6 +2534,7 @@ class BGPConfigDaemon:
             ('PREFIX', self.bgp_table_handler_common),
             ('COMMUNITY_SET', self.comm_set_handler),
             ('EXTENDED_COMMUNITY_SET', self.comm_set_handler),
+            ('MAC_ACCESS_LIST', self.bgp_table_handler_common),
             ('ROUTE_MAP', self.bgp_table_handler_common),
             ('BGP_PEER_GROUP', self.bgp_neighbor_handler),
             ('BGP_NEIGHBOR', self.bgp_neighbor_handler),
@@ -3307,6 +3340,21 @@ class BGPConfigDaemon:
                     continue
                 else:
                     data['route-target-type'].status = CachedDataWithOp.STAT_SUCC
+            elif table == 'MAC_ACCESS_LIST':
+                addresses = data.get('mac_addresses')
+                if addresses is None or addresses.op == CachedDataWithOp.OP_NONE:
+                    continue
+                command = ['vtysh', '-c', 'configure terminal']
+                if addresses.op in (CachedDataWithOp.OP_UPDATE, CachedDataWithOp.OP_DELETE):
+                    command += ['-c', 'no mac access-list {}'.format(prefix)]
+                if addresses.op != CachedDataWithOp.OP_DELETE:
+                    for sequence, mac in enumerate(addresses.data, start=1):
+                        command += ['-c', 'mac access-list {} seq {} permit {}'.format(
+                            prefix, sequence * 10, mac.lower())]
+                if not self.__run_command(table, command):
+                    syslog.syslog(syslog.LOG_ERR, 'failed to configure MAC access list {}'.format(prefix))
+                    continue
+                addresses.status = CachedDataWithOp.STAT_SUCC
             elif table == 'ROUTE_MAP':
                 map_name = prefix
                 seq_no = key

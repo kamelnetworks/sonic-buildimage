@@ -21,6 +21,12 @@ route-map {{rm_key[0]}} {{rm_val['route_operation']}} {{rm_key[1]}}
 {% if 'match_tag' in rm_val %}
  match tag {{rm_val['match_tag'][0]}}
 {% endif %}
+{% if 'match_evpn_route_type' in rm_val %}
+ match evpn route-type {{rm_val['match_evpn_route_type']}}
+{% endif %}
+{% if 'match_mac_address' in rm_val %}
+ match mac address {{rm_val['match_mac_address']}}
+{% endif %}
 {% if 'match_src_vrf' in rm_val %}
  match source-vrf {{rm_val['match_src_vrf']}}
 {% endif %}

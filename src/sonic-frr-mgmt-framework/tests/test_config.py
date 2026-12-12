@@ -529,3 +529,59 @@ def test_bgp_confederation_template():
         BGP_GLOBALS={'default': {'local_asn': '65100'}}
     )
     assert 'bgp confederation' not in result
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_evpn_mac_access_list_and_route_map_live_updates(run_cmd):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    daemon = BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+    handle('MAC_ACCESS_LIST', 'EVPN-MACS', {'mac_addresses': ['02:00:00:00:00:01']})
+    assert run_cmd.call_args.args[1][-1] == 'mac access-list EVPN-MACS seq 10 permit 02:00:00:00:00:01'
+    handle('MAC_ACCESS_LIST', 'EVPN-MACS', {'mac_addresses': ['02:00:00:00:00:02']})
+    assert run_cmd.call_args.args[1][3:] == [
+        '-c', 'no mac access-list EVPN-MACS',
+        '-c', 'mac access-list EVPN-MACS seq 10 permit 02:00:00:00:00:02',
+    ]
+
+    handle('ROUTE_MAP', 'EVPN-OUT|20', {
+        'route_operation': 'permit', 'match_evpn_route_type': 'macip', 'match_mac_address': 'EVPN-MACS',
+    })
+    for statement in ('match evpn route-type macip', 'match mac address EVPN-MACS'):
+        assert any(call.args[1][-1] == statement and call.args[3] == ['bgpd']
+                   for call in run_cmd.call_args_list)
+
+    handle('MAC_ACCESS_LIST', 'EVPN-MACS', None)
+    assert run_cmd.call_args.args[1][-1] == 'no mac access-list EVPN-MACS'
+    run_cmd.reset_mock()
+    handle('MAC_ACCESS_LIST', 'EVPN-MACS', {'mac_addresses': ['any']})
+    handle('ROUTE_MAP', 'EVPN-OUT|30', {'route_operation': 'permit', 'match_evpn_route_type': 'bogus'})
+    run_cmd.assert_not_called()
+
+
+def test_evpn_mac_policy_startup_template():
+    from pathlib import Path
+    from jinja2 import Environment, FileSystemLoader
+
+    template_dir = Path(__file__).resolve().parents[1] / 'templates/bgpd'
+    env = Environment(loader=FileSystemLoader(template_dir))
+    template = env.get_template('bgpd.conf.db.j2')
+    lines = [line.strip() for line in template.render(
+        MAC_ACCESS_LIST={'EVPN-MACS': {'mac_addresses': ['02:00:00:00:00:01']}},
+        ROUTE_MAP={
+            ('EVPN-OUT', '10'): {'route_operation': 'permit', 'match_evpn_route_type': 'multicast'},
+            ('EVPN-OUT', '20'): {
+                'route_operation': 'permit', 'match_evpn_route_type': 'macip',
+                'match_mac_address': 'EVPN-MACS',
+            },
+            ('EVPN-OUT', '30'): {'route_operation': 'deny'},
+        },
+    ).splitlines() if line.strip() and not line.startswith('!')]
+    assert lines == [
+        'mac access-list EVPN-MACS seq 10 permit 02:00:00:00:00:01',
+        'route-map EVPN-OUT permit 10', 'match evpn route-type multicast',
+        'route-map EVPN-OUT permit 20', 'match evpn route-type macip', 'match mac address EVPN-MACS',
+        'route-map EVPN-OUT deny 30',
+    ]
