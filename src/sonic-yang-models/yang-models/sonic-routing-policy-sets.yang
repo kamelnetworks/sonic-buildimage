@@ -11,6 +11,10 @@ module sonic-routing-policy-sets {
         prefix ext;
     }
 
+    import ietf-yang-types {
+        prefix yang;
+    }
+
     organization
         "SONiC";
 
@@ -80,6 +84,25 @@ module sonic-routing-policy-sets {
     }
 
     container sonic-routing-policy-sets {
+
+        container MAC_ACCESS_LIST {
+            description "Exact MAC allowlists used by the FRR BGP route map.";
+            list MAC_ACCESS_LIST_LIST {
+                key "name";
+
+                leaf name {
+                    type string {
+                        pattern '[A-Za-z0-9_.-]+';
+                    }
+                }
+
+                leaf-list mac_addresses {
+                    type yang:mac-address;
+                    min-elements 1;
+                    ordered-by user;
+                }
+            }
+        }
 
         container PREFIX_SET {
 

@@ -529,3 +529,131 @@ def test_bgp_confederation_template():
         BGP_GLOBALS={'default': {'local_asn': '65100'}}
     )
     assert 'bgp confederation' not in result
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_evpn_mac_access_list_and_route_map_live_updates(run_cmd):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    daemon = BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+    handle('MAC_ACCESS_LIST', 'EVPN-MACS', {'mac_addresses': ['02:00:00:00:00:01']})
+    assert run_cmd.call_args.args[1][-1] == 'mac access-list EVPN-MACS seq 10 permit 02:00:00:00:00:01'
+    handle('MAC_ACCESS_LIST', 'EVPN-MACS', {'mac_addresses': ['02:00:00:00:00:02']})
+    assert run_cmd.call_args.args[1][3:] == [
+        '-c', 'no mac access-list EVPN-MACS',
+        '-c', 'mac access-list EVPN-MACS seq 10 permit 02:00:00:00:00:02',
+    ]
+
+    handle('ROUTE_MAP', 'EVPN-OUT|20', {
+        'route_operation': 'permit', 'match_evpn_route_type': 'macip', 'match_mac_address': 'EVPN-MACS',
+    })
+    for statement in ('match evpn route-type macip', 'match mac address EVPN-MACS'):
+        assert any(call.args[1][-1] == statement and call.args[3] == ['bgpd']
+                   for call in run_cmd.call_args_list)
+
+    handle('MAC_ACCESS_LIST', 'EVPN-MACS', None)
+    assert run_cmd.call_args.args[1][-1] == 'no mac access-list EVPN-MACS'
+    run_cmd.reset_mock()
+    handle('MAC_ACCESS_LIST', 'EVPN-MACS', {'mac_addresses': ['any']})
+    handle('ROUTE_MAP', 'EVPN-OUT|30', {'route_operation': 'permit', 'match_evpn_route_type': 'bogus'})
+    run_cmd.assert_not_called()
+
+
+def test_evpn_mac_policy_startup_template():
+    from pathlib import Path
+    from jinja2 import Environment, FileSystemLoader
+
+    template_dir = Path(__file__).resolve().parents[1] / 'templates/bgpd'
+    env = Environment(loader=FileSystemLoader(template_dir))
+    template = env.get_template('bgpd.conf.db.j2')
+    lines = [line.strip() for line in template.render(
+        MAC_ACCESS_LIST={'EVPN-MACS': {'mac_addresses': ['02:00:00:00:00:01']}},
+        ROUTE_MAP={
+            ('EVPN-OUT', '10'): {'route_operation': 'permit', 'match_evpn_route_type': 'multicast'},
+            ('EVPN-OUT', '20'): {
+                'route_operation': 'permit', 'match_evpn_route_type': 'macip',
+                'match_mac_address': 'EVPN-MACS',
+            },
+            ('EVPN-OUT', '30'): {'route_operation': 'deny'},
+        },
+    ).splitlines() if line.strip() and not line.startswith('!')]
+    assert lines == [
+        'mac access-list EVPN-MACS seq 10 permit 02:00:00:00:00:01',
+        'route-map EVPN-OUT permit 10', 'match evpn route-type multicast',
+        'route-map EVPN-OUT permit 20', 'match evpn route-type macip', 'match mac address EVPN-MACS',
+        'route-map EVPN-OUT deny 30',
+    ]
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_zebra_source_policy_live_updates(run_cmd):
+    from frrcfgd.frrcfgd import BGPConfigDaemon, BgpdClientMgr
+
+    daemon = BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+    handle('ROUTE_MAP', 'BGP-SRC|10', {'route_operation': 'permit', 'set_src': '192.0.2.1'})
+    assert run_cmd.call_args.args[1][-1] == 'set src 192.0.2.1'
+    assert run_cmd.call_args.args[3] == ['zebra']
+    handle('ZEBRA_IP_PROTOCOL', 'ipv4|bgp', {'route_map': 'BGP-SRC'})
+    assert run_cmd.call_args.args[1][-1] == 'ip protocol bgp route-map BGP-SRC'
+    assert BgpdClientMgr.TABLE_DAEMON['ZEBRA_IP_PROTOCOL'] == ['zebra']
+    handle('ZEBRA_IP_PROTOCOL', 'ipv4|bgp', {'route_map': 'BGP-OTHER'})
+    assert run_cmd.call_args.args[1][-1] == 'ip protocol bgp route-map BGP-OTHER'
+    handle('ZEBRA_IP_PROTOCOL', 'ipv4|bgp', None)
+    assert run_cmd.call_args.args[1][-1] == 'no ip protocol bgp'
+    handle('ZEBRA_IP_PROTOCOL', 'ipv6|bgp', {'route_map': 'BGP-SRC-V6'})
+    assert run_cmd.call_args.args[1][-1] == 'ipv6 protocol bgp route-map BGP-SRC-V6'
+    handle('ROUTE_MAP', 'BGP-SRC|10', {'route_operation': 'permit'})
+    assert run_cmd.call_args.args[1][-1] == 'no set src 192.0.2.1'
+    run_cmd.reset_mock()
+    handle('ROUTE_MAP', 'BGP-SRC|10', {'route_operation': 'permit', 'set_src': '2001:db8::1%eth0'})
+    handle('ZEBRA_IP_PROTOCOL', 'ipv4|bgp', {'route_map': 'invalid name'})
+    handle('ZEBRA_IP_PROTOCOL', 'ipv4|unknown', {'route_map': 'BGP-SRC'})
+    run_cmd.assert_not_called()
+
+
+def test_unified_startup_renders_zebra_source_policy_and_numeric_prefix_ranges():
+    from pathlib import Path
+    from jinja2 import Environment, FileSystemLoader
+
+    repo = Path(__file__).resolve().parents[3]
+    root = Path(__file__).resolve().parents[1] / 'templates'
+    directories = [str(path) for path in root.iterdir() if path.is_dir()]
+    directories.append(str(repo / 'dockers/docker-fpm-frr/frr'))
+    env = Environment(loader=FileSystemLoader(directories))
+    env.filters['pfx_filter'] = lambda interfaces: []
+    template = env.get_template('frr.conf.j2')
+    rendered = template.render(
+        DEVICE_METADATA={'localhost': {}},
+        PREFIX_SET={'V4': {'mode': 'IPv4'}, 'V6': {'mode': 'IPv6'}},
+        PREFIX={
+            ('V4', '10', '10.0.0.0/8', '24..32'): {},
+            ('V4', '20', '172.16.0.0/12', '12..24'): {},
+            ('V6', '10', '2001:db8::/64', '128..128'): {},
+            ('V6', '20', '2001:db8:0:1::/64', '96..120'): {},
+            ('V6', '30', '2001:db8:0:2::/64', 'exact'): {},
+        },
+        ROUTE_MAP={
+            ('BGP-SRC', '10'): {'route_operation': 'permit', 'set_src': '192.0.2.1'},
+            ('BGP-SRC-V6', '10'): {'route_operation': 'permit', 'set_src': '2001:db8::1'},
+        },
+        ZEBRA_IP_PROTOCOL={
+            ('ipv4', 'bgp'): {'route_map': 'BGP-SRC'},
+            ('ipv6', 'bgp'): {'route_map': 'BGP-SRC-V6'},
+        },
+    )
+    lines = [line.strip() for line in rendered.splitlines() if line.strip()]
+    assert [line for line in lines if ' prefix-list ' in line] == [
+        'ip prefix-list V4 seq 10 permit 10.0.0.0/8 ge 24',
+        'ip prefix-list V4 seq 20 permit 172.16.0.0/12 le 24',
+        'ipv6 prefix-list V6 seq 10 permit 2001:db8::/64 ge 128',
+        'ipv6 prefix-list V6 seq 20 permit 2001:db8:0:1::/64 ge 96 le 120',
+        'ipv6 prefix-list V6 seq 30 permit 2001:db8:0:2::/64',
+    ]
+    for name, source, af in [('BGP-SRC', '192.0.2.1', 'ip'), ('BGP-SRC-V6', '2001:db8::1', 'ipv6')]:
+        statement = lines.index('route-map {} permit 10'.format(name))
+        assert lines[statement + 1] == 'set src ' + source
+        assert lines.index('{} protocol bgp route-map {}'.format(af, name)) > statement

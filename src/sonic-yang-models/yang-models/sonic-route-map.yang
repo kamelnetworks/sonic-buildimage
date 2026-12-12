@@ -260,6 +260,24 @@ module sonic-route-map {
                     description "Match based on extended community value";
                 }
 
+                leaf match_evpn_route_type {
+                    type enumeration {
+                        enum ead;
+                        enum macip;
+                        enum multicast;
+                        enum es;
+                        enum prefix;
+                    }
+                    description "Match the EVPN route type.";
+                }
+
+                leaf match_mac_address {
+                    type leafref {
+                        path "/rpolsets:sonic-routing-policy-sets/rpolsets:MAC_ACCESS_LIST/rpolsets:MAC_ACCESS_LIST_LIST/rpolsets:name";
+                    }
+                    description "Match the MAC of an EVPN MAC/IP route against an allowlist.";
+                }
+
                 leaf match_as_path{
                     type leafref {
                         path "/rpolsets:sonic-routing-policy-sets/rpolsets:AS_PATH_SET/rpolsets:AS_PATH_SET_LIST/rpolsets:name";
@@ -306,6 +324,11 @@ module sonic-route-map {
                 leaf set_next_hop{
                     type string;
                     description "Set IP nexthop";
+                }
+
+                leaf set_src {
+                    type inet:ip-address-no-zone;
+                    description "Set the preferred source address for routes installed by zebra.";
                 }
 
                 leaf set_ipv6_next_hop_global {
@@ -363,6 +386,34 @@ module sonic-route-map {
                     type uint32;
                     description
                         "Value of the tag set member";
+                }
+            }
+        }
+
+        container ZEBRA_IP_PROTOCOL {
+            description "Default-VRF route-map attachments for routes from BGP to zebra.";
+
+            list ZEBRA_IP_PROTOCOL_LIST {
+                key "address_family protocol";
+
+                leaf address_family {
+                    type enumeration {
+                        enum ipv4;
+                        enum ipv6;
+                    }
+                }
+
+                leaf protocol {
+                    type enumeration {
+                        enum bgp;
+                    }
+                }
+
+                leaf route_map {
+                    type leafref {
+                        path "/rmap:sonic-route-map/rmap:ROUTE_MAP_SET/rmap:ROUTE_MAP_SET_LIST/rmap:name";
+                    }
+                    mandatory true;
                 }
             }
         }
