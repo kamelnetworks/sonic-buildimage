@@ -10,8 +10,9 @@ nexthop_utils, iproute2, sonic-platform-vs and two gearbox/syncd dockers.
 
 This test parses slave.mk for each release platform, without a build, in a
 scratch worktree of this checkout (plus its uncommitted changes) and checks
-that only packages that are downloaded or copied rather than built (the vendor
-SAI debs, sonic_version.yml) are left out of the cache.
+the full profile so the source-package cache is checked even for packages
+omitted from the default installer. Only packages that are downloaded or
+copied (vendor SAI debs and sonic_version.yml) may be left out of the cache.
 
 Needs git and make. Run with: python3 -m pytest tests/test_dpkg_cache_coverage.py
 """
@@ -75,6 +76,7 @@ class DpkgCacheCoverageTest(unittest.TestCase):
         cmd = ['make', '-f', 'slave.mk', '--no-print-directory', '-n',
                f'PLATFORM={platform}', 'PLATFORM_ARCH=amd64', f'BLDENV={BLDENV}',
                'SLAVE_BASE_TAG=test', 'SONIC_DPKG_CACHE_METHOD=rwcache',
+               'ENABLE_LOW_MEMORY_PROFILE=n',
                'SONIC_BUILD_QUIETER=1', 'INSHOOKS=', '.platform']
         p = subprocess.run(cmd, cwd=self.tree, text=True, env=GIT_ENV,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
