@@ -36,6 +36,12 @@ fpm address 127.0.0.1
 !
 {% include "bgpd.conf.db.j2" %}
 !
+{% for (af, protocol), policy in (ZEBRA_IP_PROTOCOL | default({})).items() %}
+{% if 'route_map' in policy %}
+{{ 'ip' if af == 'ipv4' else 'ipv6' }} protocol {{ protocol }} route-map {{ policy['route_map'] }}
+{% endif %}
+{% endfor %}
+!
 {% include "ospfd.conf.j2" %}
 !
 {% include "bfdd.conf.j2" %}

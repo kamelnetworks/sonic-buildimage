@@ -326,6 +326,11 @@ module sonic-route-map {
                     description "Set IP nexthop";
                 }
 
+                leaf set_src {
+                    type inet:ip-address-no-zone;
+                    description "Set the preferred source address for routes installed by zebra.";
+                }
+
                 leaf set_ipv6_next_hop_global {
                     type string;
                     description "Set IPv6 global next hop";
@@ -381,6 +386,34 @@ module sonic-route-map {
                     type uint32;
                     description
                         "Value of the tag set member";
+                }
+            }
+        }
+
+        container ZEBRA_IP_PROTOCOL {
+            description "Default-VRF route-map attachments for routes from BGP to zebra.";
+
+            list ZEBRA_IP_PROTOCOL_LIST {
+                key "address_family protocol";
+
+                leaf address_family {
+                    type enumeration {
+                        enum ipv4;
+                        enum ipv6;
+                    }
+                }
+
+                leaf protocol {
+                    type enumeration {
+                        enum bgp;
+                    }
+                }
+
+                leaf route_map {
+                    type leafref {
+                        path "/rmap:sonic-route-map/rmap:ROUTE_MAP_SET/rmap:ROUTE_MAP_SET_LIST/rmap:name";
+                    }
+                    mandatory true;
                 }
             }
         }

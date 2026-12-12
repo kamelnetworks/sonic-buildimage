@@ -87,6 +87,7 @@ class BgpdClientMgr(threading.Thread):
             'EXTENDED_COMMUNITY_SET': ['bgpd'],
             'MAC_ACCESS_LIST': ['bgpd'],
             'ROUTE_MAP': ['zebra', 'bgpd', 'ospfd'],
+            'ZEBRA_IP_PROTOCOL': ['zebra'],
             'PREFIX': ['zebra', 'bgpd', 'ospfd', 'pimd'],
             'BGP_PEER_GROUP': ['bgpd'],
             'BGP_NEIGHBOR': ['bgpd'],
@@ -1948,6 +1949,7 @@ class BGPConfigDaemon:
                          ('set_origin',                     '[bgpd]{no:no-prefix}set origin {:tolower}'),
                          ('set_local_pref',                 '[bgpd]{no:no-prefix}set local-preference {}'),
                          ('set_next_hop',                   '{no:no-prefix}set ip next-hop {}'),
+                         ('set_src',                        '[zebra]{no:no-prefix}set src {}'),
                          ('set_ipv6_next_hop_global',       '[bgpd]{no:no-prefix}set ipv6 next-hop global {}'),
                          ('set_ipv6_next_hop_prefer_global', '[bgpd]{no:no-prefix}set ipv6 next-hop prefer-global', ['true', 'false']),
                          (['set_metric_action', '+set_metric', '+set_med'], '{}set metric {} ', handle_rmap_set_metric),
@@ -2261,16 +2263,16 @@ class BGPConfigDaemon:
         return True
 
     @staticmethod
-    def __evpn_policy_input_is_valid(table, key, data):
+    def __routing_policy_input_is_valid(table, key, data):
         def value(field):
             item = data[field]
             return item.data if isinstance(item, CachedDataWithOp) else item
 
-        def is_mac_acl_name(name):
+        def is_policy_name(name):
             return isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_.-]+', name) is not None
 
         if table == 'MAC_ACCESS_LIST':
-            if not is_mac_acl_name(key):
+            if not is_policy_name(key):
                 return False
             if 'mac_addresses' in data:
                 addresses = value('mac_addresses')
@@ -2282,13 +2284,24 @@ class BGPConfigDaemon:
             if 'match_evpn_route_type' in data and value('match_evpn_route_type') not in (
                     'ead', 'macip', 'multicast', 'es', 'prefix'):
                 return False
-            if 'match_mac_address' in data and not is_mac_acl_name(value('match_mac_address')):
+            if 'match_mac_address' in data and not is_policy_name(value('match_mac_address')):
                 return False
+            if 'set_src' in data:
+                address = value('set_src')
+                if not isinstance(address, str) or '%' in address:
+                    return False
+                try:
+                    ipaddress.ip_address(address)
+                except ValueError:
+                    return False
+        elif table == 'ZEBRA_IP_PROTOCOL':
+            return (key in ('ipv4|bgp', 'ipv6|bgp')
+                    and ('route_map' not in data or is_policy_name(value('route_map'))))
         return True
 
     def __validate_bgp_table_input(self, table, key, data):
-        if not self.__evpn_policy_input_is_valid(table, key, data):
-            syslog.syslog(syslog.LOG_ERR, 'invalid EVPN policy input for table {} key {!r}'.format(table, key))
+        if not self.__routing_policy_input_is_valid(table, key, data):
+            syslog.syslog(syslog.LOG_ERR, 'invalid routing policy input for table {} key {!r}'.format(table, key))
             return None
         self.__normalize_bgp_table_data(table, data)
         if self.__vrf_based_table(table):
@@ -2536,6 +2549,7 @@ class BGPConfigDaemon:
             ('EXTENDED_COMMUNITY_SET', self.comm_set_handler),
             ('MAC_ACCESS_LIST', self.bgp_table_handler_common),
             ('ROUTE_MAP', self.bgp_table_handler_common),
+            ('ZEBRA_IP_PROTOCOL', self.bgp_table_handler_common),
             ('BGP_PEER_GROUP', self.bgp_neighbor_handler),
             ('BGP_NEIGHBOR', self.bgp_neighbor_handler),
             ('BGP_PEER_GROUP_AF', self.bgp_table_handler_common),
@@ -3395,6 +3409,20 @@ class BGPConfigDaemon:
                         syslog.syslog(syslog.LOG_ERR, 'failed running route-map delete command')
                         continue
                     self.__delete_route_map(map_name, seq_no, data)
+            elif table == 'ZEBRA_IP_PROTOCOL':
+                route_map = data.get('route_map')
+                if route_map is None or route_map.op == CachedDataWithOp.OP_NONE:
+                    continue
+                af = 'ip' if prefix == 'ipv4' else 'ipv6'
+                command = ['vtysh', '-c', 'configure terminal', '-c']
+                if route_map.op == CachedDataWithOp.OP_DELETE:
+                    command.append('no {} protocol {}'.format(af, key))
+                else:
+                    command.append('{} protocol {} route-map {}'.format(af, key, route_map.data))
+                if not self.__run_command(table, command):
+                    syslog.syslog(syslog.LOG_ERR, 'failed to configure {} protocol {} route-map'.format(af, key))
+                    continue
+                route_map.status = CachedDataWithOp.STAT_SUCC
             elif table == 'ROUTE_REDISTRIBUTE':
                 src_proto, dst_proto, af = key.split('|')
                 if af == 'ipv6' and src_proto == 'ospf3':
