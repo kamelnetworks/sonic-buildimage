@@ -312,8 +312,9 @@ static struct device* fpgafwdev = NULL; ///< The device-driver device struct poi
 #define SET_REG_BIT_L(REG,BIT) iowrite8(ioread8(REG) & ~(0x01 << BIT),REG)
 
 static struct mutex fpga_i2c_master_locks[I2C_MASTER_CH_TOTAL];
-/* Store lasted switch address and channel */
-static uint16_t fpga_i2c_lasted_access_port[I2C_MASTER_CH_TOTAL];
+/* The high byte is the mux address and the low byte is the selected channel. */
+#define FPGA_I2C_MUX_CHANNEL_UNKNOWN 0xff
+static uint16_t fpga_i2c_mux_selection[I2C_MASTER_CH_TOTAL];
 
 enum PORT_TYPE {
     NONE,
@@ -1590,41 +1591,43 @@ static int fpga_i2c_access(struct i2c_adapter *adapter, u16 addr,
               unsigned short flags, char rw, u8 cmd,
               int size, union i2c_smbus_data *data)
 {
-    int error = 0;
-    struct i2c_dev_data *dev_data;
-    dev_data = i2c_get_adapdata(adapter);
+    struct i2c_dev_data *dev_data = i2c_get_adapdata(adapter);
     unsigned char master_bus = dev_data->pca9548.master_bus;
     unsigned char switch_addr = dev_data->pca9548.switch_addr;
     unsigned char channel = dev_data->pca9548.channel;
+    uint16_t *selection = &fpga_i2c_mux_selection[master_bus - 1];
+    uint16_t requested = (switch_addr << 8) | channel;
+    int error;
 
-    // Acquire the master resource.
-    mutex_lock(&fpga_i2c_master_locks[master_bus-1]);
-    uint16_t prev_port = fpga_i2c_lasted_access_port[master_bus-1];
+    mutex_lock(&fpga_i2c_master_locks[master_bus - 1]);
 
-    if(switch_addr != 0xFF){
-        // Check lasted access switch address on a master
-        if((unsigned char)(prev_port >> 8) == switch_addr){
-            // check if channel is the same
-            if((unsigned char)(prev_port & 0x00FF) != channel){
-                // set new PCA9548 at switch_addr to current
-                error= smbus_access(adapter,switch_addr,flags,I2C_SMBUS_WRITE,1 << channel,I2C_SMBUS_BYTE,NULL);
-                // update lasted port
-                fpga_i2c_lasted_access_port[master_bus-1] = switch_addr << 8 | channel;
-            }
-        }else{
-            // reset prev_port PCA9548 chip
-            error= smbus_access(adapter,(u16)(prev_port >> 8),flags,I2C_SMBUS_WRITE,0x00,I2C_SMBUS_BYTE,NULL);
-            // set PCA9548 to current channel
-            error= smbus_access(adapter,switch_addr,flags,I2C_SMBUS_WRITE,1 << channel,I2C_SMBUS_BYTE,NULL);
-            // update lasted port
-            fpga_i2c_lasted_access_port[master_bus-1] = switch_addr << 8 | channel;
+    if (switch_addr != 0xff && *selection != requested) {
+        unsigned char previous_addr = *selection >> 8;
+
+        if (previous_addr && previous_addr != switch_addr) {
+            /* Keep track of a mux that might still be enabled after an error. */
+            *selection = (previous_addr << 8) | FPGA_I2C_MUX_CHANNEL_UNKNOWN;
+            error = smbus_access(adapter, previous_addr, flags, I2C_SMBUS_WRITE,
+                                 0, I2C_SMBUS_BYTE, NULL);
+            if (error)
+                goto unlock;
         }
+
+        *selection = (switch_addr << 8) | FPGA_I2C_MUX_CHANNEL_UNKNOWN;
+        error = smbus_access(adapter, switch_addr, flags, I2C_SMBUS_WRITE,
+                             1 << channel, I2C_SMBUS_BYTE, NULL);
+        if (error)
+            goto unlock;
+
+        *selection = requested;
     }
 
-    // Do SMBus communication
-    error = smbus_access(adapter,addr,flags,rw,cmd,size,data);
-    // reset the channel
-    mutex_unlock(&fpga_i2c_master_locks[master_bus-1]);
+    error = smbus_access(adapter, addr, flags, rw, cmd, size, data);
+    if (error && switch_addr != 0xff)
+        *selection = (switch_addr << 8) | FPGA_I2C_MUX_CHANNEL_UNKNOWN;
+
+unlock:
+    mutex_unlock(&fpga_i2c_master_locks[master_bus - 1]);
     return error;
 }
 
@@ -1750,7 +1753,9 @@ static int seastone2_drv_probe(struct platform_device *pdev)
     int ret = 0;
     int portid_count;
     uint8_t cpld1_version, cpld2_version;
+#ifndef TEST_MODE
     uint16_t prev_i2c_switch = 0;
+#endif
 
     /* The device class need to be instantiated before this function called */
     BUG_ON(fpgafwclass == NULL);
@@ -1769,6 +1774,7 @@ static int seastone2_drv_probe(struct platform_device *pdev)
     mutex_init(&fpga_data->fpga_lock);
     for(ret=I2C_MASTER_CH_1 ;ret <= I2C_MASTER_CH_TOTAL; ret++){
         mutex_init(&fpga_i2c_master_locks[ret-1]);
+        fpga_i2c_mux_selection[ret-1] = 0;
     }
 
     res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -1876,6 +1882,35 @@ static int seastone2_drv_probe(struct platform_device *pdev)
     }
 
 
+#ifndef TEST_MODE
+    /* Clear the muxes before optoe exposes any transceiver EEPROM. */
+    for (portid_count = 0; portid_count < VIRTUAL_I2C_PORT_LENGTH; portid_count++) {
+        struct i2c_adapter *adapter = fpga_data->i2c_adapter[portid_count];
+        struct i2c_dev_data *dev_data;
+        unsigned char master_bus, switch_addr;
+        uint16_t mux;
+
+        if (!adapter)
+            continue;
+        dev_data = i2c_get_adapdata(adapter);
+        master_bus = dev_data->pca9548.master_bus;
+        switch_addr = dev_data->pca9548.switch_addr;
+        mux = (master_bus << 8) | switch_addr;
+        if (switch_addr == 0xff || mux == prev_i2c_switch)
+            continue;
+
+        mutex_lock(&fpga_i2c_master_locks[master_bus - 1]);
+        ret = smbus_access(adapter, switch_addr, 0, I2C_SMBUS_WRITE, 0, I2C_SMBUS_BYTE, NULL);
+        if (ret)
+            dev_warn(&pdev->dev, "I2C master %u: could not clear mux %#x: %d\n",
+                     master_bus, switch_addr, ret);
+        else if ((fpga_i2c_mux_selection[master_bus - 1] >> 8) == switch_addr)
+            fpga_i2c_mux_selection[master_bus - 1] = 0;
+        mutex_unlock(&fpga_i2c_master_locks[master_bus - 1]);
+        prev_i2c_switch = mux;
+    }
+#endif
+
     /* Init SFF devices */
     for(portid_count=0; portid_count < SFF_PORT_TOTAL; portid_count++){
         struct i2c_adapter *i2c_adap = fpga_data->i2c_adapter[portid_count];
@@ -1909,24 +1944,6 @@ static int seastone2_drv_probe(struct platform_device *pdev)
     printk(KERN_INFO "CPLD1 VERSON: %2.2x\n", cpld1_version);
     printk(KERN_INFO "CPLD2 VERSON: %2.2x\n", cpld2_version);
 
-    /* Init I2C buses that has PCA9548 switch device. */
-    for(portid_count = 0; portid_count < VIRTUAL_I2C_PORT_LENGTH; portid_count++){
-
-       struct i2c_dev_data *dev_data;
-       dev_data = i2c_get_adapdata(fpga_data->i2c_adapter[portid_count]);
-       unsigned char master_bus = dev_data->pca9548.master_bus;
-       unsigned char switch_addr = dev_data->pca9548.switch_addr;
-       unsigned char channel = dev_data->pca9548.channel;
-
-       if(switch_addr != 0xFF){
-
-           if(prev_i2c_switch != ( (master_bus << 8) | switch_addr) ){
-               // Found the bus with PCA9548, trying to clear all switch in it.
-               smbus_access(fpga_data->i2c_adapter[portid_count],switch_addr,0x00,I2C_SMBUS_WRITE,0x00,I2C_SMBUS_BYTE,NULL);
-               prev_i2c_switch = ( master_bus << 8 ) | switch_addr;
-           }
-       }
-    }
     return 0;
 }
 
