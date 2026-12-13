@@ -38,6 +38,7 @@
 #include <linux/ioport.h>
 #include <linux/init.h>
 #include <linux/i2c.h>
+#include <linux/delay.h>
 #include <linux/acpi.h>
 #include <linux/io.h>
 #include <linux/dmi.h>
@@ -314,7 +315,9 @@ static struct device* fpgafwdev = NULL; ///< The device-driver device struct poi
 static struct mutex fpga_i2c_master_locks[I2C_MASTER_CH_TOTAL];
 /* The high byte is the mux address and the low byte is the selected channel. */
 #define FPGA_I2C_MUX_CHANNEL_UNKNOWN 0xff
+#define FPGA_I2C_STARTUP_CLEAR_ATTEMPTS 3
 static uint16_t fpga_i2c_mux_selection[I2C_MASTER_CH_TOTAL];
+static int fpga_i2c_startup_error[I2C_MASTER_CH_TOTAL];
 
 enum PORT_TYPE {
     NONE,
@@ -1601,6 +1604,10 @@ static int fpga_i2c_access(struct i2c_adapter *adapter, u16 addr,
 
     mutex_lock(&fpga_i2c_master_locks[master_bus - 1]);
 
+    error = fpga_i2c_startup_error[master_bus - 1];
+    if (error)
+        goto unlock;
+
     if (switch_addr != 0xff && *selection != requested) {
         unsigned char previous_addr = *selection >> 8;
 
@@ -1630,6 +1637,36 @@ unlock:
     mutex_unlock(&fpga_i2c_master_locks[master_bus - 1]);
     return error;
 }
+
+#ifndef TEST_MODE
+static int fpga_i2c_startup_clear_mux(struct i2c_adapter *adapter, bool optics)
+{
+    struct i2c_dev_data *dev_data = i2c_get_adapdata(adapter);
+    unsigned int master = dev_data->pca9548.master_bus - 1;
+    unsigned char addr = dev_data->pca9548.switch_addr;
+    int attempt, ret;
+
+    mutex_lock(&fpga_i2c_master_locks[master]);
+    for (attempt = 0; attempt < FPGA_I2C_STARTUP_CLEAR_ATTEMPTS; attempt++) {
+        if (attempt)
+            usleep_range(10000, 20000);
+        ret = smbus_access(adapter, addr, 0, I2C_SMBUS_WRITE, 0, I2C_SMBUS_BYTE, NULL);
+        if (ret != -ETIMEDOUT)
+            break;
+    }
+
+    if (ret && optics) {
+        /* More than one mux may still be enabled. Block transfers on this
+         * master until the next probe, even if a later mux clear succeeds.
+         */
+        fpga_i2c_startup_error[master] = ret;
+    } else if (!ret && (fpga_i2c_mux_selection[master] >> 8) == addr) {
+        fpga_i2c_mux_selection[master] = 0;
+    }
+    mutex_unlock(&fpga_i2c_master_locks[master]);
+    return ret;
+}
+#endif
 
 
 
@@ -1775,6 +1812,7 @@ static int seastone2_drv_probe(struct platform_device *pdev)
     for(ret=I2C_MASTER_CH_1 ;ret <= I2C_MASTER_CH_TOTAL; ret++){
         mutex_init(&fpga_i2c_master_locks[ret-1]);
         fpga_i2c_mux_selection[ret-1] = 0;
+        fpga_i2c_startup_error[ret-1] = 0;
     }
 
     res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -1889,6 +1927,7 @@ static int seastone2_drv_probe(struct platform_device *pdev)
         struct i2c_dev_data *dev_data;
         unsigned char master_bus, switch_addr;
         uint16_t mux;
+        bool optics;
 
         if (!adapter)
             continue;
@@ -1899,14 +1938,11 @@ static int seastone2_drv_probe(struct platform_device *pdev)
         if (switch_addr == 0xff || mux == prev_i2c_switch)
             continue;
 
-        mutex_lock(&fpga_i2c_master_locks[master_bus - 1]);
-        ret = smbus_access(adapter, switch_addr, 0, I2C_SMBUS_WRITE, 0, I2C_SMBUS_BYTE, NULL);
+        optics = fpga_i2c_bus_dev[portid_count].port_type != NONE;
+        ret = fpga_i2c_startup_clear_mux(adapter, optics);
         if (ret)
-            dev_warn(&pdev->dev, "I2C master %u: could not clear mux %#x: %d\n",
-                     master_bus, switch_addr, ret);
-        else if ((fpga_i2c_mux_selection[master_bus - 1] >> 8) == switch_addr)
-            fpga_i2c_mux_selection[master_bus - 1] = 0;
-        mutex_unlock(&fpga_i2c_master_locks[master_bus - 1]);
+            dev_warn(&pdev->dev, "I2C master %u: could not clear mux %#x: %d%s\n",
+                     master_bus, switch_addr, ret, optics ? "; transfers on this master blocked" : "");
         prev_i2c_switch = mux;
     }
 #endif
