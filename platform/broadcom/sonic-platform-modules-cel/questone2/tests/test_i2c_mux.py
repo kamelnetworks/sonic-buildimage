@@ -20,11 +20,16 @@ def library(tmp_path_factory):
         pytest.skip('the SMBus wrapper test requires a C compiler')
 
     source = DRIVER.read_text()
-    start = source.index('static int fpga_i2c_access(', source.index('Wrapper of smbus_access'))
-    end = source.index('\n}', start) + len('\n}')
-    definition = re.search(r'^#define FPGA_I2C_MUX_CHANNEL_UNKNOWN .*$', source, re.MULTILINE).group()
+    def function(name):
+        start = source.index(f'static int {name}(', source.index('Wrapper of smbus_access'))
+        return source[start:source.index('\n}', start) + len('\n}')]
+
+    definitions = re.findall(r'^#define FPGA_I2C_(?:MUX_CHANNEL_UNKNOWN|STARTUP_CLEAR_ATTEMPTS) .*$',
+                             source, re.MULTILINE)
     harness = r'''
 #include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -46,7 +51,8 @@ union i2c_smbus_data {
 
 static int fpga_i2c_master_locks[10];
 static uint16_t fpga_i2c_mux_selection[10];
-static int calls[32], failures[32], call_count;
+static int fpga_i2c_startup_error[10];
+static int calls[32], failures[32], call_count, retry_delays;
 
 static void mutex_lock(int *lock) {
     assert(!*lock);
@@ -56,6 +62,11 @@ static void mutex_lock(int *lock) {
 static void mutex_unlock(int *lock) {
     assert(*lock);
     *lock = 0;
+}
+
+static void usleep_range(unsigned long min, unsigned long max) {
+    assert(min > 0 && max >= min);
+    ++retry_delays;
 }
 
 static struct i2c_dev_data *i2c_get_adapdata(struct i2c_adapter *adapter) {
@@ -78,13 +89,21 @@ static int smbus_access(struct i2c_adapter *adapter, u16 addr,
     bindings = r'''
 void reset(void) {
     memset(fpga_i2c_mux_selection, 0, sizeof(fpga_i2c_mux_selection));
+    memset(fpga_i2c_startup_error, 0, sizeof(fpga_i2c_startup_error));
     memset(failures, 0, sizeof(failures));
     call_count = 0;
+    retry_delays = 0;
 }
 
 void fail_call(int index, int error) { failures[index] = error; }
 int calls_made(void) { return call_count; }
 int get_call(int index) { return calls[index]; }
+int delays_used(void) { return retry_delays; }
+
+int clear_mux(int master, int mux, int optics) {
+    struct i2c_adapter adapter = { .data = {.pca9548 = { master, mux, 0 }} };
+    return fpga_i2c_startup_clear_mux(&adapter, optics);
+}
 
 int read_cage(int master, int mux, int channel, int offset) {
     struct i2c_adapter adapter = { .data = {.pca9548 = { master, mux, channel }} };
@@ -96,7 +115,8 @@ int read_cage(int master, int mux, int channel, int offset) {
     directory = tmp_path_factory.mktemp('questone_mux')
     test_source = directory / 'mux.c'
     shared_library = directory / 'mux.so'
-    test_source.write_text('\n'.join((harness, definition, source[start:end], bindings)))
+    test_source.write_text('\n'.join((harness, *definitions, function('fpga_i2c_access'),
+                                      function('fpga_i2c_startup_clear_mux'), bindings)))
     subprocess.run(
         [compiler, '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
          str(test_source), '-o', str(shared_library)],
@@ -148,3 +168,41 @@ def test_failed_eeprom_transfer_reselects_only_its_own_master(mux):
 def test_mux_reset_precedes_optoe_client_registration():
     source = DRIVER.read_text()
     assert source.index('could not clear mux') < source.index('i2c_new_client_device(i2c_adap')
+
+
+def test_fan_startup_clear_recovers_on_last_attempt(mux):
+    mux.fail_call(0, -errno.ETIMEDOUT)
+    mux.fail_call(1, -errno.ETIMEDOUT)
+    assert mux.clear_mux(7, 0x77, 0) == 0
+    assert calls(mux) == [0x7700] * 3
+    assert mux.delays_used() == 2
+
+
+def test_exhausted_optics_startup_clear_blocks_only_its_master(mux):
+    for index in range(3):
+        mux.fail_call(index, -errno.ETIMEDOUT)
+    assert mux.clear_mux(10, 0x72, 1) == -errno.ETIMEDOUT
+    assert mux.delays_used() == 2
+    assert mux.clear_mux(10, 0x77, 1) == 0
+    assert mux.read_cage(10, 0x77, 1, 0) == -errno.ETIMEDOUT
+    assert calls(mux) == [0x7200] * 3 + [0x7700]
+
+    assert mux.read_cage(2, 0x74, 3, 0) == 0
+    assert calls(mux)[-2:] == [0x7408, 0x5000]
+
+
+def test_exhausted_fan_startup_clear_leaves_lazy_select_available(mux):
+    for index in range(3):
+        mux.fail_call(index, -errno.ETIMEDOUT)
+    assert mux.clear_mux(7, 0x77, 0) == -errno.ETIMEDOUT
+    assert calls(mux) == [0x7700] * 3
+    assert mux.read_cage(7, 0x77, 0, 0) == 0
+    assert calls(mux)[-2:] == [0x7701, 0x5000]
+
+
+def test_non_timeout_startup_error_is_not_retried(mux):
+    mux.fail_call(0, -errno.ENXIO)
+    assert mux.clear_mux(2, 0x74, 1) == -errno.ENXIO
+    assert mux.read_cage(2, 0x74, 3, 0) == -errno.ENXIO
+    assert calls(mux) == [0x7400]
+    assert mux.delays_used() == 0
