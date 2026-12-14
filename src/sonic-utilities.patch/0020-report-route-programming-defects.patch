@@ -1,5 +1,5 @@
 diff --git a/scripts/route_check.py b/scripts/route_check.py
-index 48cb2cf..754af32 100755
+index 48cb2cf..8fbed4d 100755
 --- a/scripts/route_check.py
 +++ b/scripts/route_check.py
 @@ -322,30 +322,70 @@ def get_appdb_routes(namespace):
@@ -99,7 +99,7 @@ index 48cb2cf..754af32 100755
      # Release the subscriber. If we keep the subscriber open then route updates will accumulate in the subscriber queue
      # causing high client memory usage in redis.
      del subs
-@@ -1037,8 +1079,15 @@ def check_routes_for_namespace(namespace):
+@@ -1037,12 +1079,22 @@ def check_routes_for_namespace(namespace):
      if rt_frr_failed:
          results["failed_FRR_routes"] = rt_frr_failed
  
@@ -112,12 +112,21 @@ index 48cb2cf..754af32 100755
 +
      if results:
 -        if rt_frr_miss and not rt_appl_miss and not rt_asic_miss:
-+        if rt_frr_miss and not rt_appl_miss and not rt_asic_miss and not invalid_forward_routes:
++        # FRR pending checks cover only the default VRF and always include a prefix length.
++        degraded = {add_prefix_ifnot(key.lower()) for key in temporary_next_hops if not is_vrf(key)}
++        eligible_frr_misses = [entry for entry in rt_frr_miss if entry["prefix"] not in degraded]
++        if eligible_frr_misses and not rt_appl_miss and not rt_asic_miss and not invalid_forward_routes:
              print_message(syslog.LOG_ERR, "Some routes are not set offloaded in FRR{} \
-                           but all routes in APPL_DB and ASIC_DB are in sync".format(namespace))
+-                          but all routes in APPL_DB and ASIC_DB are in sync".format(namespace))
++                          but all route keys in APPL_DB and ASIC_DB are in sync".format(namespace))
              if is_suppress_fib_pending_enabled(namespace):
+-                mitigate_installed_not_offloaded_frr_routes(namespace, rt_frr_miss, rt_appl)
++                mitigate_installed_not_offloaded_frr_routes(namespace, eligible_frr_misses, rt_appl)
+         if rt_frr_failed:
+             print_message(syslog.LOG_ERR, "Some routes have failed state in FRR {} \
+                           : {}".format(namespace, rt_frr_failed))
 diff --git a/tests/route_check_test.py b/tests/route_check_test.py
-index 1cbb8b7..5bd81d9 100644
+index 1cbb8b7..fe3cb7f 100644
 --- a/tests/route_check_test.py
 +++ b/tests/route_check_test.py
 @@ -14,8 +14,8 @@ from sonic_py_common import device_info
@@ -139,7 +148,7 @@ index 1cbb8b7..5bd81d9 100644
              "CONFIG_DB": ConfigDB(ns)
              }
  
-@@ -269,6 +270,47 @@ class TestRouteCheck(object):
+@@ -269,6 +270,81 @@ class TestRouteCheck(object):
          set_test_case_data(ct_data)
          self.run_test(ct_data)
  
@@ -159,6 +168,40 @@ index 1cbb8b7..5bd81d9 100644
 +        ct_data[RESULT] = {DEFAULTNS: {"routes_with_temporary_next_hop": [prefix]}}
 +        set_test_case_data(ct_data)
 +        self.run_test(ct_data)
++
++    @pytest.mark.parametrize(("fallback_key", "degraded"), [
++        ("10.10.196.12/31", "10.10.196.12/31"),
++        ("10.1.0.1", "10.1.0.1/32"),
++        ("2001:0DB8:0:0::1", "2001:db8::1/128"),
++    ])
++    def test_temporary_next_hop_is_excluded_from_offload_mitigation(self, mock_dbs, fallback_key, degraded):
++        self.init()
++        ct_data = copy.deepcopy(TEST_DATA["0"])
++        healthy = "10.10.196.20/31"
++        routes = ct_data[PRE][DEFAULTNS][APPL_DB]["ROUTE_TABLE"]
++        routes.setdefault(fallback_key, routes[healthy].copy())
++        routes["VrfTest:" + healthy] = routes[healthy].copy()
++        asic_routes = ct_data[PRE][DEFAULTNS][ASIC_DB][RT_ENTRY_TABLE]
++        asic_routes.setdefault(ASIC_RT_ENTRY_KEY_PREFIX + degraded + ASIC_RT_ENTRY_KEY_SUFFIX, {})
++        named_vrf_suffix = ASIC_RT_ENTRY_KEY_SUFFIX.replace("oid:0x3000000000023", "oid:0x3000000000024")
++        asic_routes[ASIC_RT_ENTRY_KEY_PREFIX + healthy + named_vrf_suffix] = {}
++        fallback = {"desired_nexthops": "2", "programmed_nexthops": "1"}
++        ct_data[PRE][DEFAULTNS]["STATE_DB"] = {"ROUTE_FALLBACK_TABLE": {
++            fallback_key: fallback,
++            "VrfTest:" + healthy: fallback,
++        }}
++        pending = [{"prefix": prefix, "protocol": "bgp"} for prefix in (degraded, healthy)]
++        set_test_case_data(ct_data)
++        init_db_conns([DEFAULTNS])
++
++        with patch("route_check.check_frr_pending_routes", return_value=(pending, [])), \
++                patch("route_check.is_suppress_fib_pending_enabled", return_value=True), \
++                patch("route_check.mitigate_installed_not_offloaded_frr_routes") as mitigate:
++            results, _, _ = route_check.check_routes_for_namespace(DEFAULTNS)
++
++        assert results["missed_FRR_routes"] == pending
++        assert results["routes_with_temporary_next_hop"] == [fallback_key, "VrfTest:" + healthy]
++        assert [call["prefix"] for call in mitigate.call_args.args[1]] == [healthy]
 +
 +    @pytest.mark.parametrize("reconciles", [False, True])
 +    def test_explicit_null_next_hop_on_forwarding_route(self, mock_dbs, reconciles):
