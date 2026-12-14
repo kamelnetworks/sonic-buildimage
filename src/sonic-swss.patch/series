@@ -2,3 +2,5 @@
 0002-Remove-lock-option-when-cargo-build.patch
 0003-Defer-debug-counter-stats-until-APPLY_VIEW.patch
 0004-CRM-clear-previously-published-invalid-availability.patch
+0005-guard-and-report-route-group-fallback.patch
+0006-update-serde-json-lockfile.patch
