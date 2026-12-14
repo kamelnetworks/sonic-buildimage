@@ -157,3 +157,7 @@ read by the CLI and preserves the hardware-only path.
 (#318). It matches the legacy index and lane group against the current
 HwSKU and updates only the index field. The migration is idempotent and
 runs through common_migration_ops without adding a database version.
+
+0021 adds read-only queue and buffer pool occupancy commands. They display
+the last polled COUNTERS_DB values in bytes and use N/A for a mapped object
+whose sample is missing or invalid (#267).
