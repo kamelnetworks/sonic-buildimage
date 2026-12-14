@@ -333,9 +333,16 @@ struct i2c_switch{
     char calling_name[20];      // Calling name.
 };
 
+struct fpga_i2c_startup_observation {
+    u8 ack_step;
+    u8 status;
+    bool timed_out;
+};
+
 struct i2c_dev_data {
     int portid;
     struct i2c_switch pca9548;
+    struct fpga_i2c_startup_observation *startup_observation;
 };
 
 #ifdef SEASTONE2
@@ -1259,10 +1266,17 @@ static int i2c_wait_ack(struct i2c_adapter *a,unsigned long timeout,int writing)
     check(pci_bar+REG_SR0);
     check(pci_bar+REG_CR0);
 
+    if (new_data->startup_observation)
+        new_data->startup_observation->ack_step++;
+
     timeout = jiffies + msecs_to_jiffies(timeout);
     while(1){
         Status = ioread8(pci_bar+REG_SR0);
         if(jiffies > timeout){
+            if (new_data->startup_observation) {
+                new_data->startup_observation->status = Status;
+                new_data->startup_observation->timed_out = true;
+            }
             info("Status %2.2X",Status);
             info("Error Timeout");
             error = -ETIMEDOUT;
@@ -1644,13 +1658,18 @@ static int fpga_i2c_startup_clear_mux(struct i2c_adapter *adapter, bool optics)
     struct i2c_dev_data *dev_data = i2c_get_adapdata(adapter);
     unsigned int master = dev_data->pca9548.master_bus - 1;
     unsigned char addr = dev_data->pca9548.switch_addr;
+    bool observe = !optics && dev_data->pca9548.master_bus == I2C_MASTER_CH_7 && addr == 0x77;
+    struct fpga_i2c_startup_observation observations[FPGA_I2C_STARTUP_CLEAR_ATTEMPTS] = {};
     int attempt, ret;
 
     mutex_lock(&fpga_i2c_master_locks[master]);
     for (attempt = 0; attempt < FPGA_I2C_STARTUP_CLEAR_ATTEMPTS; attempt++) {
         if (attempt)
             usleep_range(10000, 20000);
+        if (observe)
+            dev_data->startup_observation = &observations[attempt];
         ret = smbus_access(adapter, addr, 0, I2C_SMBUS_WRITE, 0, I2C_SMBUS_BYTE, NULL);
+        dev_data->startup_observation = NULL;
         if (ret != -ETIMEDOUT)
             break;
     }
@@ -1664,6 +1683,15 @@ static int fpga_i2c_startup_clear_mux(struct i2c_adapter *adapter, bool optics)
         fpga_i2c_mux_selection[master] = 0;
     }
     mutex_unlock(&fpga_i2c_master_locks[master]);
+
+    if (observe) {
+        for (attempt = 0; attempt < FPGA_I2C_STARTUP_CLEAR_ATTEMPTS; attempt++) {
+            if (!observations[attempt].timed_out)
+                continue;
+            pr_info("I2C master 7 mux 0x77 startup ACK observation: attempt %d ack %u status 0x%02x clear result %d\n",
+                    attempt + 1, observations[attempt].ack_step, observations[attempt].status, ret);
+        }
+    }
     return ret;
 }
 #endif
