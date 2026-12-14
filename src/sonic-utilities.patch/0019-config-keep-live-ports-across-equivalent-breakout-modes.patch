@@ -1,0 +1,224 @@
+--- a/config/main.py
++++ b/config/main.py
+@@ -5807,70 +5807,87 @@ def breakout(ctx, interface_name, mode,
+     if not _validate_interface_mode(ctx, breakout_cfg_file, interface_name, mode, cur_brkout_mode):
+         raise click.Abort()
+ 
+-    """ Interface Deletion Logic """
+-    # Get list of interfaces to be deleted
+     del_ports = get_child_ports(interface_name, cur_brkout_mode, breakout_cfg_file)
+-    del_intf_dict = {intf: del_ports[intf]["speed"] for intf in del_ports}
+-
+-    if del_intf_dict:
+-        click.echo("\nPorts to be deleted : \n {}".format(json.dumps(del_intf_dict, indent=4)))
+-    else:
++    if not del_ports:
+         click.secho("[ERROR] del_intf_dict is None! No interfaces are there to be deleted", fg='red')
+         raise click.Abort()
+ 
+-    """ Interface Addition Logic """
+-    # Get list of interfaces to be added
+     add_ports = get_child_ports(interface_name, target_brkout_mode, breakout_cfg_file)
+-    add_intf_dict = {intf: add_ports[intf]["speed"] for intf in add_ports}
+-
+-    if add_intf_dict:
+-        click.echo("Ports to be added : \n {}".format(json.dumps(add_intf_dict, indent=4)))
+-    else:
++    if not add_ports:
+         click.secho("[ERROR] port_dict is None!", fg='red')
+         raise click.Abort()
+ 
+-    # validate all del_ports before calling breakOutPort
+-    for intf in del_intf_dict.keys():
+-        if not interface_name_is_valid(config_db, intf):
+-            click.secho("[ERROR] Interface name {} is invalid".format(intf))
+-            raise click.Abort()
+-
+-    port_dict = {}
+-    for intf in add_intf_dict:
+-        if intf in add_ports:
+-            port_dict[intf] = add_ports[intf]
+-
+-    # writing JSON object
+-    with open('new_port_config.json', 'w') as f:
+-        json.dump(port_dict, f, indent=4)
+-
+-    # Start Iteration with Dy Port BreakOut Config Mgmt
+     try:
+-        """ Load config for the commands which are capable of change in config DB """
+-        cm = load_ConfigMgmt(verbose)
++        change_layout = True
++        if not load_predefined_config and del_ports == add_ports:
++            live_ports = config_db.get_table('PORT')
++            change_layout = any(
++                live_ports.get(port, {}).get(field) != value
++                for port, fields in add_ports.items()
++                for field, value in fields.items()
++            )
++            if not change_layout:
++                # PORT can still contain rows for interfaces the SAI refused.
++                asic_db = SonicV2Connector(host="127.0.0.1")
++                asic_db.connect(asic_db.COUNTERS_DB)
++                asic_db.connect(asic_db.ASIC_DB)
++                port_oids = asic_db.get_all(asic_db.COUNTERS_DB, 'COUNTERS_PORT_NAME_MAP', blocking=False) or {}
++                change_layout = any(
++                    port not in port_oids
++                    or not asic_db.exists(asic_db.ASIC_DB, 'ASIC_STATE:SAI_OBJECT_TYPE_PORT:' + port_oids[port])
++                    for port in add_ports
++                )
++
++        if change_layout:
++            del_intf_dict = {intf: fields["speed"] for intf, fields in del_ports.items()}
++            add_intf_dict = {intf: fields["speed"] for intf, fields in add_ports.items()}
++            click.echo("\nPorts to be deleted : \n {}".format(json.dumps(del_intf_dict, indent=4)))
++            click.echo("\nPorts to be added : \n {}".format(json.dumps(add_intf_dict, indent=4)))
++
++            # validate all del_ports before calling breakOutPort
++            for intf in del_intf_dict.keys():
++                if not interface_name_is_valid(config_db, intf):
++                    click.secho("[ERROR] Interface name {} is invalid".format(intf))
++                    raise click.Abort()
++
++            port_dict = {}
++            for intf in add_intf_dict:
++                if intf in add_ports:
++                    port_dict[intf] = add_ports[intf]
++
++            # writing JSON object
++            with open('new_port_config.json', 'w') as f:
++                json.dump(port_dict, f, indent=4)
++
++            # Start Iteration with Dy Port BreakOut Config Mgmt
++
++            """ Load config for the commands which are capable of change in config DB """
++            cm = load_ConfigMgmt(verbose)
++
++            """ Delete all ports if forced else print dependencies using ConfigMgmt API """
++            final_delPorts = [intf for intf in del_intf_dict]
++            """ Warn user if tables without yang models exist and have final_delPorts """
++            breakout_warnUser_extraTables(cm, final_delPorts, confirm=True)
++
++            # Create a dictionary containing all the added ports with its capabilities like alias, lanes, speed etc.
++            portJson = dict(); portJson['PORT'] = port_dict
+ 
+-        """ Delete all ports if forced else print dependencies using ConfigMgmt API """
+-        final_delPorts = [intf for intf in del_intf_dict]
+-        """ Warn user if tables without yang models exist and have final_delPorts """
+-        breakout_warnUser_extraTables(cm, final_delPorts, confirm=True)
+-
+-        # Create a dictionary containing all the added ports with its capabilities like alias, lanes, speed etc.
+-        portJson = dict(); portJson['PORT'] = port_dict
+-
+-        # breakout_Ports will abort operation on failure, So no need to check return
+-        try:
+-            breakout_Ports(cm, delPorts=final_delPorts, portJson=portJson, force=force_remove_dependencies,
+-                           loadDefConfig=load_predefined_config, verbose=verbose)
+-        except PortsNotCreatedInAsicDb as e:
+-            # The PORT rows of target_brkout_mode were written before the SAI
+-            # refused some ports. Point BREAKOUT_CFG at that mode so it matches
+-            # those rows and a corrective breakout deletes the right ports,
+-            # then still fail naming the refused ports (#236).
++            # breakout_Ports will abort operation on failure, So no need to check return
+             try:
+-                config_db.set_entry("BREAKOUT_CFG", interface_name, {'brkout_mode': target_brkout_mode})
+-            except ValueError as err:
+-                click.secho("[ERROR] Failed to update BREAKOUT_CFG: {}".format(err), fg='red')
+-            raise
++                breakout_Ports(cm, delPorts=final_delPorts, portJson=portJson, force=force_remove_dependencies,
++                               loadDefConfig=load_predefined_config, verbose=verbose)
++            except PortsNotCreatedInAsicDb as e:
++                # The PORT rows of target_brkout_mode were written before the SAI
++                # refused some ports. Point BREAKOUT_CFG at that mode so it matches
++                # those rows and a corrective breakout deletes the right ports,
++                # then still fail naming the refused ports (#236).
++                try:
++                    config_db.set_entry("BREAKOUT_CFG", interface_name, {'brkout_mode': target_brkout_mode})
++                except ValueError as err:
++                    click.secho("[ERROR] Failed to update BREAKOUT_CFG: {}".format(err), fg='red')
++                raise
++        else:
++            click.echo("The existing port configuration matches the target mode. Updating the breakout mode only.")
+ 
+         # Set Current Breakout mode in config DB
+         brkout_cfg_keys = config_db.get_keys('BREAKOUT_CFG')
+--- a/tests/config_dpb_test.py
++++ b/tests/config_dpb_test.py
+@@ -65,6 +65,78 @@ BRKOUT_CFG_FILE_JSON = {
+     }
+ }
+ 
++
++@pytest.mark.parametrize(
++    "current_mode,target_mode,live_speed,load_predefined,asic_state,expect_port_update",
++    [
++        ("1x100G[40G]", "1x100G", "100000", False, "present", False),
++        ("1x100G", "1x100G[40G]", "100000", False, "present", False),
++        ("1x100G[40G]", "1x100G", "40000", False, "present", True),
++        ("1x100G[40G]", "1x100G", "100000", True, "present", True),
++        ("1x100G[40G]", "2x50G", "100000", False, "present", True),
++        ("1x100G[40G]", "1x100G", "100000", False, "no-counter-map", True),
++        ("1x100G[40G]", "1x100G", "100000", False, "stale-counter-map", True),
++    ],
++)
++def test_breakout_preserves_equivalent_live_ports(
++    monkeypatch, tmp_path, current_mode, target_mode, live_speed, load_predefined, asic_state, expect_port_update
++):
++    interface = "Ethernet0"
++    configuration = {
++        "interfaces": {
++            interface: {
++                "index": "1,1,1,1",
++                "lanes": "65,66,67,68",
++                "breakout_modes": {
++                    "1x100G[40G]": ["Eth1"],
++                    "1x100G": ["Eth1"],
++                    "2x50G": ["Eth1/1", "Eth1/3"],
++                },
++            },
++        },
++    }
++    platform = tmp_path / "platform.json"
++    platform.write_text(json.dumps(configuration))
++    ports = config.get_child_ports(interface, current_mode, str(platform))
++    ports[interface].update(speed=live_speed, admin_status="up", fec="rs")
++    before = json.loads(json.dumps(ports))
++    tables = {"PORT": ports, "BREAKOUT_CFG": {interface: {"brkout_mode": current_mode}}}
++    db = mock.Mock()
++    db.get_table.side_effect = tables.__getitem__
++    db.get_keys.side_effect = lambda name: tables[name].keys()
++    asic = mock.Mock(COUNTERS_DB="COUNTERS_DB", ASIC_DB="ASIC_DB")
++    asic.get_all.return_value = None if asic_state == "no-counter-map" else {interface: "oid:0x1"}
++    asic.exists.return_value = asic_state == "present"
++    apply_ports = mock.Mock()
++    load_config = mock.Mock()
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setattr(config, "ValidatedConfigDBConnector", lambda connector: connector)
++    monkeypatch.setattr(config, "SonicV2Connector", lambda **kwargs: asic)
++    monkeypatch.setattr(config.device_info, "get_path_to_port_config_file", lambda: str(platform))
++    monkeypatch.setattr(config, "interface_name_is_valid", lambda connector, name: name in ports)
++    monkeypatch.setattr(config, "load_ConfigMgmt", load_config)
++    monkeypatch.setattr(config, "breakout_warnUser_extraTables", mock.Mock())
++    monkeypatch.setattr(config, "breakout_Ports", apply_ports)
++
++    args = [interface, target_mode, "-y", "-f"]
++    if load_predefined:
++        args.append("-l")
++    command = config.config.commands["interface"].commands["breakout"]
++    result = CliRunner().invoke(command, args, obj={"config_db": db})
++
++    assert result.exit_code == 0, result.output
++    db.set_entry.assert_called_once_with("BREAKOUT_CFG", interface, {"brkout_mode": target_mode})
++    assert ports == before
++    if expect_port_update:
++        apply_ports.assert_called_once()
++        load_config.assert_called_once()
++    else:
++        apply_ports.assert_not_called()
++        load_config.assert_not_called()
++        asic.exists.assert_called_once_with("ASIC_DB", "ASIC_STATE:SAI_OBJECT_TYPE_PORT:oid:0x1")
++        assert not (tmp_path / "new_port_config.json").exists()
++
++
+ # Default Parameter
+ PREFIX = "Ethernet"
+ SPEED_LANE_MAP = {
