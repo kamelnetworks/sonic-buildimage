@@ -15,6 +15,22 @@ config interface fec <port> rs
 
 Evidence: [#47 comment 7348676647](https://github.com/kamelnetworks/sonic-buildimage/issues/47#issuecomment-7348676647).
 
+## VLAN_ID matches can differ on untagged ingress
+
+The SONiC ACL `VLAN_ID` qualifier programs SAI `OUTER_VLAN_ID`. A rule can be
+`Active` even when it does not match untagged traffic entering an access port.
+In the lab, Silverstone-X (Teralynx 7) matched frames tagged with VLAN 920 and
+let untagged frames classified into that same VLAN pass. The tested
+Trident 3 switches matched the untagged access traffic.
+
+For an untagged member port, bind the ingress ACL table to the intended port
+or LAG. If a port has multiple VLANs, test tagged and untagged traffic
+separately before relying on a VLAN match. Verify both the rule counters and
+what reaches the receiver.
+
+See the [hardware results](https://github.com/kamelnetworks/sonic-buildimage/issues/47#issuecomment-7519633857)
+and [#295](https://github.com/kamelnetworks/sonic-buildimage/issues/295).
+
 ## Control-plane ACLs need allow tables for management services
 
 `caclmgrd` adds a final default DROP to both the IPv4 and IPv6 INPUT chains as
