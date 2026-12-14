@@ -1,0 +1,77 @@
+diff --git a/config/main.py b/config/main.py
+--- a/config/main.py
++++ b/config/main.py
+@@ -5766,6 +5766,19 @@
+         command += ["-vv"]
+     clicommon.run_command(command, display_cmd=verbose)
+ 
++def _asic_breakout_port_matches(asic_db, oid, fields):
++    if not oid:
++        return False
++
++    asic_port = asic_db.get_all(asic_db.ASIC_DB, 'ASIC_STATE:SAI_OBJECT_TYPE_PORT:' + oid, blocking=False) or {}
++    if asic_port.get('SAI_PORT_ATTR_SPEED') != fields['speed']:
++        return False
++
++    lanes = fields['lanes'].split(',')
++    count, _, asic_lanes = asic_port.get('SAI_PORT_ATTR_HW_LANE_LIST', '').partition(':')
++    return count == str(len(lanes)) and sorted(asic_lanes.split(',')) == sorted(lanes)
++
++
+ #
+ # 'breakout' subcommand
+ #
+@@ -5833,9 +5846,8 @@
+                 asic_db.connect(asic_db.ASIC_DB)
+                 port_oids = asic_db.get_all(asic_db.COUNTERS_DB, 'COUNTERS_PORT_NAME_MAP', blocking=False) or {}
+                 change_layout = any(
+-                    port not in port_oids
+-                    or not asic_db.exists(asic_db.ASIC_DB, 'ASIC_STATE:SAI_OBJECT_TYPE_PORT:' + port_oids[port])
+-                    for port in add_ports
++                    not _asic_breakout_port_matches(asic_db, port_oids.get(port), fields)
++                    for port, fields in add_ports.items()
+                 )
+ 
+         if change_layout:
+diff --git a/tests/config_dpb_test.py b/tests/config_dpb_test.py
+--- a/tests/config_dpb_test.py
++++ b/tests/config_dpb_test.py
+@@ -76,6 +76,9 @@
+         ("1x100G[40G]", "2x50G", "100000", False, "present", True),
+         ("1x100G[40G]", "1x100G", "100000", False, "no-counter-map", True),
+         ("1x100G[40G]", "1x100G", "100000", False, "stale-counter-map", True),
++        ("1x100G[40G]", "1x100G", "100000", False, "wrong-lanes", True),
++        ("1x100G[40G]", "1x100G", "100000", False, "wrong-speed", True),
++        ("1x100G[40G]", "1x100G", "100000", False, "permuted-lanes", False),
+     ],
+ )
+ def test_breakout_preserves_equivalent_live_ports(
+@@ -105,8 +108,17 @@
+     db.get_table.side_effect = tables.__getitem__
+     db.get_keys.side_effect = lambda name: tables[name].keys()
+     asic = mock.Mock(COUNTERS_DB="COUNTERS_DB", ASIC_DB="ASIC_DB")
+-    asic.get_all.return_value = None if asic_state == "no-counter-map" else {interface: "oid:0x1"}
+-    asic.exists.return_value = asic_state == "present"
++    asic_port = {
++        "SAI_PORT_ATTR_HW_LANE_LIST": {
++            "wrong-lanes": "4:65,66,67,69",
++            "permuted-lanes": "4:68,65,66,67",
++        }.get(asic_state, "4:65,66,67,68"),
++        "SAI_PORT_ATTR_SPEED": "40000" if asic_state == "wrong-speed" else "100000",
++    }
++    asic.get_all.side_effect = lambda db, key, blocking: {
++        ("COUNTERS_DB", "COUNTERS_PORT_NAME_MAP"): None if asic_state == "no-counter-map" else {interface: "oid:0x1"},
++        ("ASIC_DB", "ASIC_STATE:SAI_OBJECT_TYPE_PORT:oid:0x1"): None if asic_state == "stale-counter-map" else asic_port,
++    }[db, key]
+     apply_ports = mock.Mock()
+     load_config = mock.Mock()
+     monkeypatch.chdir(tmp_path)
+@@ -133,7 +145,7 @@
+     else:
+         apply_ports.assert_not_called()
+         load_config.assert_not_called()
+-        asic.exists.assert_called_once_with("ASIC_DB", "ASIC_STATE:SAI_OBJECT_TYPE_PORT:oid:0x1")
++        asic.get_all.assert_any_call("ASIC_DB", "ASIC_STATE:SAI_OBJECT_TYPE_PORT:oid:0x1", blocking=False)
+         assert not (tmp_path / "new_port_config.json").exists()
+ 
+ 

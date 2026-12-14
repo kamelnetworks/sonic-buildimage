@@ -18,3 +18,4 @@
 0018-db_migrator-fix-questone2-transceiver-indexes.patch
 0019-config-keep-live-ports-across-equivalent-breakout-modes.patch
 0020-report-route-programming-defects.patch
+0021-verify-live-breakout-asic-identity.patch
