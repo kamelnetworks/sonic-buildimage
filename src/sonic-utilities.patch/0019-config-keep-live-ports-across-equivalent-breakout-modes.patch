@@ -1,3 +1,4 @@
+diff --git a/config/main.py b/config/main.py
 --- a/config/main.py
 +++ b/config/main.py
 @@ -5807,70 +5807,87 @@ def breakout(ctx, interface_name, mode,
@@ -141,6 +142,7 @@
  
          # Set Current Breakout mode in config DB
          brkout_cfg_keys = config_db.get_keys('BREAKOUT_CFG')
+diff --git a/tests/config_dpb_test.py b/tests/config_dpb_test.py
 --- a/tests/config_dpb_test.py
 +++ b/tests/config_dpb_test.py
 @@ -65,6 +65,78 @@ BRKOUT_CFG_FILE_JSON = {
