@@ -316,8 +316,11 @@ static struct mutex fpga_i2c_master_locks[I2C_MASTER_CH_TOTAL];
 /* The high byte is the mux address and the low byte is the selected channel. */
 #define FPGA_I2C_MUX_CHANNEL_UNKNOWN 0xff
 #define FPGA_I2C_STARTUP_CLEAR_ATTEMPTS 3
+#define FPGA_I2C_RECOVERY_DELAY_MS 1000
 static uint16_t fpga_i2c_mux_selection[I2C_MASTER_CH_TOTAL];
 static int fpga_i2c_startup_error[I2C_MASTER_CH_TOTAL];
+static bool fpga_i2c_recovery_armed[I2C_MASTER_CH_TOTAL];
+static unsigned long fpga_i2c_retry_at[I2C_MASTER_CH_TOTAL];
 
 enum PORT_TYPE {
     NONE,
@@ -1310,8 +1313,8 @@ static int i2c_wait_ack(struct i2c_adapter *a,unsigned long timeout,int writing)
     return 0;
 }
 
-static int smbus_access(struct i2c_adapter *adapter, u16 addr,
-              unsigned short flags, char rw, u8 cmd,
+static int smbus_access_on_port(struct i2c_adapter *adapter, unsigned int portid,
+              u16 addr, unsigned short flags, char rw, u8 cmd,
               int size, union i2c_smbus_data *data)
 {
         int error = 0;
@@ -1319,7 +1322,6 @@ static int smbus_access(struct i2c_adapter *adapter, u16 addr,
         /* Write the command register */
         dev_data = i2c_get_adapdata(adapter);
 
-        unsigned int  portid = dev_data->portid;
         void __iomem *pci_bar = fpga_dev.data_base_addr;
 
 #ifdef DEBUG_KERN
@@ -1582,6 +1584,52 @@ Done:
         return error;
 }
 
+static int smbus_access(struct i2c_adapter *adapter, u16 addr,
+              unsigned short flags, char rw, u8 cmd,
+              int size, union i2c_smbus_data *data)
+{
+    struct i2c_dev_data *dev_data = i2c_get_adapdata(adapter);
+
+    return smbus_access_on_port(adapter, dev_data->portid, addr, flags,
+                               rw, cmd, size, data);
+}
+
+/* Caller holds fpga_i2c_master_locks[master]. */
+static int fpga_i2c_recover_master(struct i2c_adapter *adapter, unsigned int master)
+{
+    bool cleared[128] = {};
+    unsigned int portid;
+    int ret;
+
+    if (!fpga_i2c_recovery_armed[master] ||
+        time_before(jiffies, fpga_i2c_retry_at[master]))
+        return fpga_i2c_startup_error[master];
+
+    for (portid = 0; portid < ARRAY_SIZE(fpga_i2c_bus_dev); portid++) {
+        const struct i2c_switch *device = &fpga_i2c_bus_dev[portid];
+        unsigned char addr = device->switch_addr;
+
+        if (device->master_bus != master + 1 ||
+            addr >= ARRAY_SIZE(cleared) || cleared[addr])
+            continue;
+
+        /* Match the FPGA port ID used by the mux's first virtual adapter. */
+        ret = smbus_access_on_port(adapter, portid, addr, 0,
+                                  I2C_SMBUS_WRITE, 0, I2C_SMBUS_BYTE, NULL);
+        if (ret) {
+            fpga_i2c_startup_error[master] = ret;
+            fpga_i2c_retry_at[master] = jiffies + msecs_to_jiffies(FPGA_I2C_RECOVERY_DELAY_MS);
+            return ret;
+        }
+
+        cleared[addr] = true;
+    }
+
+    fpga_i2c_mux_selection[master] = 0;
+    fpga_i2c_startup_error[master] = 0;
+    return 0;
+}
+
 /**
  * Wrapper of smbus_access access with PCA9548 I2C switch management.
  * This function set PCA9548 switches to the proper slave channel.
@@ -1604,9 +1652,11 @@ static int fpga_i2c_access(struct i2c_adapter *adapter, u16 addr,
 
     mutex_lock(&fpga_i2c_master_locks[master_bus - 1]);
 
-    error = fpga_i2c_startup_error[master_bus - 1];
-    if (error)
-        goto unlock;
+    if (fpga_i2c_startup_error[master_bus - 1]) {
+        error = fpga_i2c_recover_master(adapter, master_bus - 1);
+        if (error)
+            goto unlock;
+    }
 
     if (switch_addr != 0xff && *selection != requested) {
         unsigned char previous_addr = *selection >> 8;
@@ -1656,10 +1706,11 @@ static int fpga_i2c_startup_clear_mux(struct i2c_adapter *adapter, bool optics)
     }
 
     if (ret && optics) {
-        /* More than one mux may still be enabled. Block transfers on this
-         * master until the next probe, even if a later mux clear succeeds.
+        /* More than one mux may still be enabled. Keep transfers blocked
+         * until a single recovery pass clears every mux on this master.
          */
         fpga_i2c_startup_error[master] = ret;
+        fpga_i2c_retry_at[master] = jiffies + msecs_to_jiffies(FPGA_I2C_RECOVERY_DELAY_MS);
     } else if (!ret && (fpga_i2c_mux_selection[master] >> 8) == addr) {
         fpga_i2c_mux_selection[master] = 0;
     }
@@ -1792,6 +1843,7 @@ static int seastone2_drv_probe(struct platform_device *pdev)
     uint8_t cpld1_version, cpld2_version;
 #ifndef TEST_MODE
     uint16_t prev_i2c_switch = 0;
+    unsigned int master;
 #endif
 
     /* The device class need to be instantiated before this function called */
@@ -1813,6 +1865,7 @@ static int seastone2_drv_probe(struct platform_device *pdev)
         mutex_init(&fpga_i2c_master_locks[ret-1]);
         fpga_i2c_mux_selection[ret-1] = 0;
         fpga_i2c_startup_error[ret-1] = 0;
+        fpga_i2c_recovery_armed[ret-1] = false;
     }
 
     res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -1944,6 +1997,13 @@ static int seastone2_drv_probe(struct platform_device *pdev)
             dev_warn(&pdev->dev, "I2C master %u: could not clear mux %#x: %d%s\n",
                      master_bus, switch_addr, ret, optics ? "; transfers on this master blocked" : "");
         prev_i2c_switch = mux;
+    }
+
+    /* A lazy recovery must not interleave with the startup clear pass. */
+    for (master = 0; master < I2C_MASTER_CH_TOTAL; master++) {
+        mutex_lock(&fpga_i2c_master_locks[master]);
+        fpga_i2c_recovery_armed[master] = true;
+        mutex_unlock(&fpga_i2c_master_locks[master]);
     }
 #endif
 
