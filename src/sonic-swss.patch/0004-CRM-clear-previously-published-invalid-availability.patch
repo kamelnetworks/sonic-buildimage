@@ -1,0 +1,68 @@
+From 4846564088f75dc40ec71736058c538c34fb0ce9 Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Mon, 14 Dec 2026 09:39:29 +0100
+Subject: [PATCH] CRM: clear previously published invalid availability
+
+---
+ orchagent/crmorch.cpp           |  3 ++-
+ tests/mock_tests/crmorch_ut.cpp | 32 ++++++++++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/orchagent/crmorch.cpp b/orchagent/crmorch.cpp
+index 74bb158..bf8afe1 100644
+--- a/orchagent/crmorch.cpp
++++ b/orchagent/crmorch.cpp
+@@ -1111,7 +1111,8 @@ void CrmOrch::updateCrmCountersTable()
+             {
+                 if (!isValidCrmAvailableCount(cnt.second.availableCounter))
+                 {
+-                    // Do not publish an underflowed / garbage availability.
++                    // A previously reported availability is no longer valid.
++                    m_countersCrmTable->hdel(cnt.first, i.first);
+                     continue;
+                 }
+ 
+diff --git a/tests/mock_tests/crmorch_ut.cpp b/tests/mock_tests/crmorch_ut.cpp
+index f07b9f9..f5d0c9b 100644
+--- a/tests/mock_tests/crmorch_ut.cpp
++++ b/tests/mock_tests/crmorch_ut.cpp
+@@ -102,4 +102,36 @@ namespace crmorch_test
+             gCrmOrch, "ACL_TABLE:zero", "crm_stats_acl_counter_available", value));
+         EXPECT_EQ(value, "0");
+     }
++
++    TEST_F(CrmOrchTest, InvalidSampleWithdrawsPreviousAvailability)
++    {
++        auto &resource = aclCounterResource();
++        resource.resStatus = CrmResourceStatus::CRM_RES_SUPPORTED;
++        const std::string key = "ACL_TABLE:invalid-sample";
++        const std::string available = "crm_stats_acl_counter_available";
++        const std::string used = "crm_stats_acl_counter_used";
++        auto &cnt = counter(resource, key);
++        cnt.usedCounter = 5;
++        cnt.availableCounter = 22;
++        auto publish = [&] { Portal::CrmOrchInternal::updateCrmCountersTable(gCrmOrch); };
++        auto read = [&](const std::string &field, std::string &value) {
++            return Portal::CrmOrchInternal::getCrmCounterValue(gCrmOrch, key, field, value);
++        };
++
++        std::string value;
++        publish();
++        ASSERT_TRUE(read(available, value));
++        EXPECT_EQ(value, "22");
++
++        cnt.availableCounter = std::numeric_limits<uint32_t>::max() - 4;
++        publish();
++        EXPECT_FALSE(read(available, value));
++        ASSERT_TRUE(read(used, value));
++        EXPECT_EQ(value, "5");
++
++        cnt.availableCounter = 0;
++        publish();
++        ASSERT_TRUE(read(available, value));
++        EXPECT_EQ(value, "0");
++    }
+ }
+-- 
+2.52.0
+

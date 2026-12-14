@@ -1,0 +1,248 @@
+From c29822126f88098ebe7fbde3b428e0132568f2fd Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Mon, 14 Dec 2026 09:43:46 +0100
+Subject: [PATCH] Defer debug counter index reads until warm view is applied
+
+---
+ orchagent/debugcounterorch.cpp    | 74 ++++++++++++++++++++++++++-----
+ orchagent/debugcounterorch.h      |  5 +++
+ tests/mock_tests/portsorch_ut.cpp | 73 ++++++++++++++++++++++++++++++
+ 3 files changed, 141 insertions(+), 11 deletions(-)
+
+diff --git a/orchagent/debugcounterorch.cpp b/orchagent/debugcounterorch.cpp
+index 1242de8..b12df18 100644
+--- a/orchagent/debugcounterorch.cpp
++++ b/orchagent/debugcounterorch.cpp
+@@ -64,10 +64,49 @@ DebugCounterOrch::~DebugCounterOrch(void)
+     SWSS_LOG_ENTER();
+ }
+ 
++bool DebugCounterOrch::bake()
++{
++    m_isWarmRestoreStage = true;
++    return Orch::bake();
++}
++
++void DebugCounterOrch::onWarmBootEnd()
++{
++    if (!m_isWarmRestoreStage)
++    {
++        return;
++    }
++
++    m_isWarmRestoreStage = false;
++    for (auto it = debug_counters.begin(); it != debug_counters.end();)
++    {
++        const auto &name = it->first;
++        const auto &counter = it->second;
++        auto type = counter->getCounterType();
++        try
++        {
++            registerDebugCounterStat(name, type, counter->getDebugCounterSAIStat());
++            ++it;
++        }
++        catch (const std::runtime_error &error)
++        {
++            SWSS_LOG_ERROR("Failed to restore debug counter '%s' after APPLY_VIEW: %s", name.c_str(), error.what());
++            eraseDebugCounterStat(name, type);
++            it = debug_counters.erase(it);
++        }
++    }
++}
++
+ void DebugCounterOrch::update(SubjectType type, void *cntx)
+ {
+     SWSS_LOG_ENTER();
+ 
++    // The full port set will be registered after syncd applies the view.
++    if (m_isWarmRestoreStage)
++    {
++        return;
++    }
++
+     if (type == SUBJECT_TYPE_PORT_CHANGE) 
+     {
+         if (!cntx) 
+@@ -418,18 +457,12 @@ task_process_status DebugCounterOrch::uninstallDebugCounter(const string& counte
+ 
+     DebugCounter *counter = it->second.get();
+     string counter_type = counter->getCounterType();
+-    string counter_stat = counter->getDebugCounterSAIStat();
+-
+-    uninstallDebugFlexCounters(counter_type, counter_stat, SAI_NULL_OBJECT_ID, counter_name);
+-
+-    if (counter_type == PORT_INGRESS_DROPS || counter_type == PORT_EGRESS_DROPS)
+-    {
+-        m_counterNameToPortStatMap->hdel("", counter_name);
+-    }
+-    else
++    if (!m_isWarmRestoreStage)
+     {
+-        m_counterNameToSwitchStatMap->hdel("", counter_name);
++        string counter_stat = counter->getDebugCounterSAIStat();
++        uninstallDebugFlexCounters(counter_type, counter_stat, SAI_NULL_OBJECT_ID, counter_name);
+     }
++    eraseDebugCounterStat(counter_name, counter_type);
+     debug_counters.erase(it);
+ 
+     SWSS_LOG_NOTICE("Successfully deleted drop counter %s", counter_name.c_str());
+@@ -765,8 +798,15 @@ std::string DebugCounterOrch::getDebugCounterType(const vector<FieldValueTuple>&
+ void DebugCounterOrch::createDropCounter(const string& counter_name, const string& counter_type, const unordered_set<string>& drop_reasons)
+ {
+     auto counter = std::unique_ptr<DropCounter>(new DropCounter(counter_name, counter_type, drop_reasons));
+-    std::string counter_stat = counter->getDebugCounterSAIStat();
++    if (!m_isWarmRestoreStage)
++    {
++        registerDebugCounterStat(counter_name, counter_type, counter->getDebugCounterSAIStat());
++    }
+     debug_counters.emplace(counter_name, std::move(counter));
++}
++
++void DebugCounterOrch::registerDebugCounterStat(const string& counter_name, const string& counter_type, const string& counter_stat)
++{
+     installDebugFlexCounters(counter_type, counter_stat);
+ 
+     if (counter_type == PORT_INGRESS_DROPS || counter_type == PORT_EGRESS_DROPS)
+@@ -779,6 +819,18 @@ void DebugCounterOrch::createDropCounter(const string& counter_name, const strin
+     }
+ }
+ 
++void DebugCounterOrch::eraseDebugCounterStat(const string& counter_name, const string& counter_type)
++{
++    if (counter_type == PORT_INGRESS_DROPS || counter_type == PORT_EGRESS_DROPS)
++    {
++        m_counterNameToPortStatMap->hdel("", counter_name);
++    }
++    else
++    {
++        m_counterNameToSwitchStatMap->hdel("", counter_name);
++    }
++}
++
+ bool DebugCounterOrch::getDebugMonitorStatus()
+ {
+     return debug_monitor_enabled;
+diff --git a/orchagent/debugcounterorch.h b/orchagent/debugcounterorch.h
+index 7df76ef..d2372cf 100644
+--- a/orchagent/debugcounterorch.h
++++ b/orchagent/debugcounterorch.h
+@@ -31,6 +31,8 @@ public:
+     virtual ~DebugCounterOrch(void);
+ 
+     void doTask(Consumer& consumer);
++    bool bake() override;
++    void onWarmBootEnd() override;
+ 
+     void update(SubjectType, void *cntx);
+ 
+@@ -54,6 +56,8 @@ private:
+ 
+     // Flex Counter Management Functions
+     CounterType getFlexCounterType(const std::string& counter_type) noexcept(false);
++    void registerDebugCounterStat(const std::string& name, const std::string& type, const std::string& stat);
++    void eraseDebugCounterStat(const std::string& name, const std::string& type);
+     void installDebugFlexCounters(
+             const std::string& counter_type,
+             const std::string& counter_stat,
+@@ -96,6 +100,7 @@ private:
+     FlexCounterStatManager flex_counter_manager;
+ 
+     DebugCounterMap debug_counters;
++    bool m_isWarmRestoreStage = false;
+ 
+     // portDebugStatIds will store the debug counter stats that have been
+     // configured
+diff --git a/tests/mock_tests/portsorch_ut.cpp b/tests/mock_tests/portsorch_ut.cpp
+index 62c5887..70b1858 100644
+--- a/tests/mock_tests/portsorch_ut.cpp
++++ b/tests/mock_tests/portsorch_ut.cpp
+@@ -48,6 +48,7 @@ extern string gMySwitchType;
+ extern string gMyHostName;
+ extern string gMyAsicName;
+ extern bool gMultiAsicVoq;
++extern sai_debug_counter_api_t *sai_debug_counter_api;
+ using ::testing::_;
+ using ::testing::StrictMock;
+ 
+@@ -6509,6 +6510,78 @@ namespace portsorch_test
+ 	_unhook_sai_switch_api();
+     }
+ 
++    TEST_F(PortsOrchTest, WarmDebugCounterStatIsDeferredUntilApplyView)
++    {
++        static unsigned int creates, gets, removes;
++        static bool applied;
++        creates = gets = removes = 0;
++        applied = false;
++        sai_debug_counter_api_t api{};
++        api.create_debug_counter = [](sai_object_id_t *oid, sai_object_id_t, uint32_t,
++                                      const sai_attribute_t *) -> sai_status_t {
++            *oid = ++creates;
++            return SAI_STATUS_SUCCESS;
++        };
++        api.get_debug_counter_attribute = [](sai_object_id_t oid, uint32_t count,
++                                             sai_attribute_t *attribute) -> sai_status_t {
++            ++gets;
++            EXPECT_EQ(oid, 1u);
++            EXPECT_EQ(count, 1u);
++            EXPECT_EQ(attribute->id, SAI_DEBUG_COUNTER_ATTR_INDEX);
++            if (!applied)
++            {
++                return SAI_STATUS_FAILURE;
++            }
++            attribute->value.u32 = 7;
++            return SAI_STATUS_SUCCESS;
++        };
++        api.remove_debug_counter = [](sai_object_id_t) -> sai_status_t {
++            ++removes;
++            return SAI_STATUS_SUCCESS;
++        };
++        struct RestoreApi
++        {
++            sai_debug_counter_api_t *original;
++            ~RestoreApi()
++            {
++                sai_debug_counter_api = original;
++            }
++        } restore{sai_debug_counter_api};
++        sai_debug_counter_api = &api;
++
++        auto *orch = gDebugCounterOrch;
++        orch->supported_counter_types.insert(SWITCH_INGRESS_DROPS);
++        orch->supported_ingress_drop_reasons.insert("ACL_ANY");
++        orch->bake();
++        ASSERT_EQ(orch->installDebugCounter("retained", {{COUNTER_TYPE, SWITCH_INGRESS_DROPS}}), task_success);
++        ASSERT_EQ(orch->addDropReason("retained", "ACL_ANY"), task_success);
++        ASSERT_EQ(orch->installDebugCounter("deleted", {{COUNTER_TYPE, SWITCH_INGRESS_DROPS}}), task_success);
++        ASSERT_EQ(orch->addDropReason("deleted", "ACL_ANY"), task_success);
++
++        EXPECT_EQ(creates, 2u);
++        EXPECT_EQ(gets, 0u);
++        string stat;
++        EXPECT_FALSE(orch->m_counterNameToSwitchStatMap->hget("", "retained", stat));
++        PortUpdate update{};
++        update.add = true;
++        orch->update(SUBJECT_TYPE_PORT_CHANGE, &update);
++        EXPECT_EQ(orch->uninstallDebugCounter("deleted"), task_success);
++        EXPECT_EQ(removes, 1u);
++        EXPECT_EQ(gets, 0u);
++
++        applied = true;
++        orch->onWarmBootEnd();
++        EXPECT_EQ(gets, 1u);
++        EXPECT_EQ(creates, 2u);
++        EXPECT_TRUE(orch->m_counterNameToSwitchStatMap->hget("", "retained", stat));
++        EXPECT_EQ(stat, "SAI_SWITCH_STAT_IN_CONFIGURED_DROP_REASONS_7_DROPPED_PKTS");
++        EXPECT_FALSE(orch->m_counterNameToSwitchStatMap->hget("", "deleted", stat));
++        orch->onWarmBootEnd();
++        EXPECT_EQ(gets, 1u);
++        EXPECT_EQ(orch->uninstallDebugCounter("retained"), task_success);
++        EXPECT_EQ(removes, 2u);
++    }
++
+     TEST_F(PortsOrchTest, DebugDropMonitorToggle)
+     {
+         // setup the tables with data
+-- 
+2.52.0
+
