@@ -8,3 +8,7 @@ denial names the read-only identity rather than starting with an empty user.
 and the patch adds tests for a read-only Set, System.Reboot and a missing-path
 File.Remove. This follows upstream sonic-gnmi commits ab0b91e (map role denials)
 and 482840d (populate the certificate user).
+
+The read-only System registration keeps Ping available when both gNMI write
+modes are off. It leaves the host-changing System methods on their default
+Unimplemented handlers (CUJ-24 and CUJ-33).
