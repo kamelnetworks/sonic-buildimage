@@ -160,7 +160,7 @@ runs through common_migration_ops without adding a database version.
 
 0019 preserves live ports when switching between breakout mode aliases that
 generate the same layout on a port (#102). It updates only BREAKOUT_CFG if
-the generated fields agree with CONFIG_DB and every affected ASIC port is
-present. Explicit predefined configs, a different layout or missing ASIC
-ports still use the existing dependency and port-recreation path, including
-the failure handling carried by 0008.
+the generated fields agree with CONFIG_DB and each affected ASIC port has
+the expected speed and lane set. Explicit predefined configs, layout changes
+and missing or mismatched ASIC ports still use the existing dependency and
+port-recreation path, including the failure handling carried by 0008.
