@@ -5,10 +5,12 @@ checks statuses, successful RID/VID mappings, discovery and Redis calls without
 building syncd or requiring a vendor SAI. It is not a full syncd/SAI integration
 test; the image and refused-breakout hardware gates remain required.
 """
+import io
 from pathlib import Path
 import re
 import resource
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -45,10 +47,10 @@ class SairedisPatchTest(unittest.TestCase):
         cls.series = [line.split('#', 1)[0].strip() for line in
                       (PATCH_DIR / 'series').read_text().splitlines()
                       if line.split('#', 1)[0].strip()]
-        for filename in ('Syncd.cpp', 'RedisClient.cpp'):
-            target = cls.root / 'syncd' / filename
-            target.parent.mkdir(exist_ok=True)
-            target.write_text(run(['git', 'show', 'HEAD:syncd/' + filename], SUBMODULE).stdout)
+        archive = subprocess.run(['git', 'archive', '--format=tar', 'HEAD'],
+                                 cwd=SUBMODULE, check=True, capture_output=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+            source.extractall(cls.root, filter='data')
         for name in cls.series:
             run(['git', 'apply', '--whitespace=error', str(PATCH_DIR / name)], cls.root)
         cls.methods = '\n'.join((
