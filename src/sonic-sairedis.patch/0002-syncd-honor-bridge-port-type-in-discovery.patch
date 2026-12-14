@@ -59,7 +59,7 @@ index b7a0e17..5054518 100644
  				TestFlexCounter.cpp \
 diff --git a/unittest/syncd/TestSaiDiscovery.cpp b/unittest/syncd/TestSaiDiscovery.cpp
 new file mode 100644
-index 0000000..d9f061c
+index 0000000..9079a4c
 --- /dev/null
 +++ b/unittest/syncd/TestSaiDiscovery.cpp
 @@ -0,0 +1,100 @@
@@ -73,13 +73,13 @@ index 0000000..d9f061c
 +
 +namespace
 +{
++constexpr sai_object_id_t bridgePort = 0x3a00000008400001;
++constexpr sai_object_id_t physicalPort = 0x1000000080001;
++constexpr sai_object_id_t invalidPortId = 0x4;
++
 +class BridgePortDiscovery : public ::testing::Test
 +{
 +    protected:
-+        static constexpr sai_object_id_t bridgePort = 0x3a00000008400001;
-+        static constexpr sai_object_id_t physicalPort = 0x1000000080001;
-+        static constexpr sai_object_id_t invalidPortId = 0x4;
-+
 +        std::shared_ptr<MockableSaiInterface> sai = std::make_shared<MockableSaiInterface>();
 +        sai_bridge_port_type_t type = SAI_BRIDGE_PORT_TYPE_TUNNEL;
 +        sai_status_t typeStatus = SAI_STATUS_SUCCESS;
