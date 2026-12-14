@@ -32,3 +32,13 @@ corrected configuration recovery and complete restoration. Root owns those
 hardware operations and any restart authorization.
 
 Remove the carried patch after the corresponding upstream fix is in the pin.
+
+Warm VXLAN discovery (#330)
+=========================
+
+0002 checks the bridge port type before following PORT_ID. SAI defines that
+attribute on PORT and SUB_PORT bridge ports. Keep the existing fallback
+when the type query is unavailable, physical port ID validation and other
+discovery. The regression checks the tunnel RID reported in #330 and the
+physical and sub-port controls. Verify the supported Teralynx warm EVPN
+path and restore with the exact built image.
