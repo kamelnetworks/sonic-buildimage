@@ -39,8 +39,17 @@ enough to cut SSH, SNMP and metrics. Always add allow tables for every
 management service that must remain reachable, not just BGP. This is upstream
 `caclmgrd` behaviour (`num_ctrl_plane_acl_rules`).
 
-Minimal safe `CONFIG_DB` example (replace the documentation prefixes with the
-real BGP peer and management/monitoring sources):
+Before applying a control-plane ACL, check the complete IPv4 and IPv6 rule
+sets against every required management path. For a proxy or jump host, use
+the client address as seen by the switch. Keep a working console available
+for rollback, especially if deployment writes the rules in stages. After the
+change, open a fresh SSH connection on each required management path before
+continuing. An existing SSH session can keep working through conntrack even
+when new connections are blocked.
+
+This `CONFIG_DB` example permits BGP, SSH, SNMP and metrics from the specified
+sources. Replace the documentation prefixes and include every other service
+your switch needs:
 
 ```json
 {
