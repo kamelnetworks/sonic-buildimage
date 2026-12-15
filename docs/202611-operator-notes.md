@@ -1,5 +1,7 @@
 # 202611 operator notes
 
+See the [Trident 3 EVPN notes](202611-td3-evpn.md) for tunnel capacity and remote ARP behavior.
+
 ## FEC after a breakout round trip through 10G
 
 Breaking out a 100G/50G port with RS-FEC to `4x10G` gives the 10G children
