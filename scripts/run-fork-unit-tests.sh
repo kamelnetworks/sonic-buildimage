@@ -38,6 +38,8 @@ SUBMODULES=(
     # tests/test_sonic_gnmi_patch_series.py applies src/sonic-gnmi.patch to
     # the pinned submodule; nothing imports it.
     src/sonic-gnmi
+    # tests/test_frr_evpn_vlan_lookup.py compiles the patched lookup functions.
+    src/sonic-frr/frr
 )
 PYPATH=(
     src/sonic-platform-common
