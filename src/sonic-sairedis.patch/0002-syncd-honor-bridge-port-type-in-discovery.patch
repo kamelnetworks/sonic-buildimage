@@ -1,0 +1,168 @@
+From b74719962d0a27b6a4efcde965669fbc48639637 Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Mon, 14 Dec 2026 09:29:12 +0100
+Subject: [PATCH] syncd: query bridge port IDs only where they apply
+
+---
+ syncd/SaiDiscovery.cpp              |  22 ++++--
+ unittest/syncd/Makefile.am          |   1 +
+ unittest/syncd/TestSaiDiscovery.cpp | 100 ++++++++++++++++++++++++++++
+ 3 files changed, 118 insertions(+), 5 deletions(-)
+ create mode 100644 unittest/syncd/TestSaiDiscovery.cpp
+
+diff --git a/syncd/SaiDiscovery.cpp b/syncd/SaiDiscovery.cpp
+index bbb5923..fd8e995 100644
+--- a/syncd/SaiDiscovery.cpp
++++ b/syncd/SaiDiscovery.cpp
+@@ -171,13 +171,25 @@ void SaiDiscovery::discover(
+                 if (md->attrid == SAI_BRIDGE_PORT_ATTR_TUNNEL_ID ||
+                         md->attrid == SAI_BRIDGE_PORT_ATTR_RIF_ID)
+                 {
+-                    /*
+-                     * We know that bridge port is bound on PORT, no need
+-                     * to query those attributes.
+-                     */
+-
++                    // Keep the existing discovery scope for tunnel and RIF IDs.
+                     continue;
+                 }
++
++                if (md->attrid == SAI_BRIDGE_PORT_ATTR_PORT_ID)
++                {
++                    sai_attribute_t type = {};
++                    type.id = SAI_BRIDGE_PORT_ATTR_TYPE;
++                    auto status = m_sai->get(mk.objecttype, mk.objectkey.key.object_id, 1, &type);
++
++                    // PORT_ID only applies to physical ports and sub-ports.
++                    // Preserve discovery if a vendor cannot report the type.
++                    if (status == SAI_STATUS_SUCCESS &&
++                            type.value.s32 != SAI_BRIDGE_PORT_TYPE_PORT &&
++                            type.value.s32 != SAI_BRIDGE_PORT_TYPE_SUB_PORT)
++                    {
++                        continue;
++                    }
++                }
+             }
+ 
+             SWSS_LOG_DEBUG("getting %s for %s", md->attridname,
+diff --git a/unittest/syncd/Makefile.am b/unittest/syncd/Makefile.am
+index b7a0e17..5054518 100644
+--- a/unittest/syncd/Makefile.am
++++ b/unittest/syncd/Makefile.am
+@@ -11,6 +11,7 @@ tests_SOURCES = main.cpp \
+ 				TestBestCandidateFinder.cpp \
+ 				TestMySidWarmboot.cpp \
+ 				TestAttrVersionChecker.cpp \
++				TestSaiDiscovery.cpp \
+ 				TestCommandLineOptions.cpp \
+ 				TestConcurrentQueue.cpp \
+ 				TestFlexCounter.cpp \
+diff --git a/unittest/syncd/TestSaiDiscovery.cpp b/unittest/syncd/TestSaiDiscovery.cpp
+new file mode 100644
+index 0000000..9079a4c
+--- /dev/null
++++ b/unittest/syncd/TestSaiDiscovery.cpp
+@@ -0,0 +1,100 @@
++#include <gtest/gtest.h>
++
++#include "MockableSaiInterface.h"
++#include "SaiDiscovery.h"
++#include "VendorSaiOptions.h"
++
++using namespace syncd;
++
++namespace
++{
++constexpr sai_object_id_t bridgePort = 0x3a00000008400001;
++constexpr sai_object_id_t physicalPort = 0x1000000080001;
++constexpr sai_object_id_t invalidPortId = 0x4;
++
++class BridgePortDiscovery : public ::testing::Test
++{
++    protected:
++        std::shared_ptr<MockableSaiInterface> sai = std::make_shared<MockableSaiInterface>();
++        sai_bridge_port_type_t type = SAI_BRIDGE_PORT_TYPE_TUNNEL;
++        sai_status_t typeStatus = SAI_STATUS_SUCCESS;
++        sai_object_id_t portId = invalidPortId;
++        unsigned int portIdGets = 0;
++
++        void SetUp() override
++        {
++            sai->setOptions(VendorSaiOptions::OPTIONS_KEY, std::make_shared<VendorSaiOptions>());
++            sai->mock_objectTypeQuery = [](sai_object_id_t rid)
++            {
++                if (rid == bridgePort)
++                    return SAI_OBJECT_TYPE_BRIDGE_PORT;
++                if (rid == physicalPort)
++                    return SAI_OBJECT_TYPE_PORT;
++                return SAI_OBJECT_TYPE_NULL;
++            };
++
++            sai->mock_get = [this](sai_object_type_t objectType, sai_object_id_t rid,
++                    uint32_t count, sai_attribute_t *attrs) -> sai_status_t
++            {
++                if (objectType != SAI_OBJECT_TYPE_BRIDGE_PORT || rid != bridgePort || count != 1)
++                    return SAI_STATUS_NOT_SUPPORTED;
++
++                if (attrs[0].id == SAI_BRIDGE_PORT_ATTR_TYPE)
++                {
++                    if (typeStatus == SAI_STATUS_SUCCESS)
++                        attrs[0].value.s32 = type;
++                    return typeStatus;
++                }
++
++                if (attrs[0].id == SAI_BRIDGE_PORT_ATTR_PORT_ID)
++                {
++                    ++portIdGets;
++                    attrs[0].value.oid = portId;
++                    return SAI_STATUS_SUCCESS;
++                }
++
++                return SAI_STATUS_NOT_SUPPORTED;
++            };
++        }
++};
++}
++
++TEST_F(BridgePortDiscovery, DoesNotGetInvalidPortIdFromTunnel)
++{
++    SaiDiscovery discovery(sai);
++    auto discovered = discovery.discover(bridgePort);
++    EXPECT_EQ(discovered, std::set<sai_object_id_t>{bridgePort});
++    EXPECT_EQ(portIdGets, 0u);
++    EXPECT_EQ(discovery.getDefaultOidMap().count(bridgePort), 0u);
++}
++
++TEST_F(BridgePortDiscovery, FollowsPortIdOnPhysicalBridgePorts)
++{
++    for (auto physicalType : {SAI_BRIDGE_PORT_TYPE_PORT, SAI_BRIDGE_PORT_TYPE_SUB_PORT})
++    {
++        type = physicalType;
++        portId = physicalPort;
++        portIdGets = 0;
++        SaiDiscovery discovery(sai);
++        EXPECT_EQ(discovery.discover(bridgePort), (std::set<sai_object_id_t>{bridgePort, physicalPort}));
++        EXPECT_EQ(portIdGets, 1u);
++        EXPECT_EQ(discovery.getDefaultOidMap().at(bridgePort).at(SAI_BRIDGE_PORT_ATTR_PORT_ID), physicalPort);
++    }
++}
++
++TEST_F(BridgePortDiscovery, KeepsPortIdDiscoveryIfTypeIsUnavailable)
++{
++    typeStatus = SAI_STATUS_NOT_SUPPORTED;
++    portId = physicalPort;
++    SaiDiscovery discovery(sai);
++    EXPECT_EQ(discovery.discover(bridgePort), (std::set<sai_object_id_t>{bridgePort, physicalPort}));
++    EXPECT_EQ(portIdGets, 1u);
++}
++
++TEST_F(BridgePortDiscovery, RejectsInvalidPortIdOnPhysicalBridgePort)
++{
++    type = SAI_BRIDGE_PORT_TYPE_PORT;
++    SaiDiscovery discovery(sai);
++    EXPECT_THROW(discovery.discover(bridgePort), std::runtime_error);
++    EXPECT_EQ(portIdGets, 1u);
++}
+-- 
+2.52.0
+
