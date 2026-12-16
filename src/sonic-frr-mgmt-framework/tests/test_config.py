@@ -2,6 +2,8 @@ import copy
 import re
 from unittest.mock import MagicMock, NonCallableMagicMock, patch
 
+import pytest
+
 def mock_is_vrf_name_valid(name):
     return (isinstance(name, str) and name not in ('.', '..') and
             re.fullmatch(r'[A-Za-z0-9_.][A-Za-z0-9_.-]{0,14}', name) is not None)
@@ -529,3 +531,35 @@ def test_bgp_confederation_template():
         BGP_GLOBALS={'default': {'local_asn': '65100'}}
     )
     assert 'bgp confederation' not in result
+
+
+@pytest.mark.parametrize(('local_as_fields', 'expected_line'), [
+    ({'local_asn': '65049'}, 'local-as 65049'),
+    ({'local_asn': '65049', 'local_as_no_prepend': 'true',
+      'local_as_replace_as': 'false'}, 'local-as 65049 no-prepend'),
+    ({'local_asn': '65049', 'local_as_no_prepend': 'true',
+      'local_as_replace_as': 'true'}, 'local-as 65049 no-prepend replace-as'),
+    ({'local_asn': '65049', 'local_as_no_prepend': 'false',
+      'local_as_replace_as': 'true'}, 'local-as 65049'),
+    ({'local_asn': '65049', 'local_as_replace_as': 'true'}, 'local-as 65049'),
+    ({'local_as_no_prepend': 'true', 'local_as_replace_as': 'true'}, None),
+], ids=['bare', 'no-prepend', 'both', 'no-prepend-false', 'replace-as-only', 'no-asn'])
+def test_bgp_local_as_template(local_as_fields, expected_line):
+    from pathlib import Path
+    from jinja2 import Environment, FileSystemLoader
+
+    peer = '192.0.2.21'
+    template_dir = Path(__file__).resolve().parents[1] / 'templates' / 'bgpd'
+    env = Environment(loader=FileSystemLoader(template_dir))
+    env.filters['ipv4'] = lambda value: value == peer
+    env.filters['ipv6'] = lambda value: False
+
+    result = env.get_template('bgpd.conf.db.j2').render(
+        BGP_GLOBALS={'default': {'local_asn': '65002'}},
+        BGP_NEIGHBOR={('default', peer): {'asn': '65049', **local_as_fields}},
+    )
+    local_as_lines = [
+        line.strip() for line in result.splitlines()
+        if line.strip().startswith(f'neighbor {peer} local-as ')
+    ]
+    assert local_as_lines == ([f'neighbor {peer} {expected_line}'] if expected_line else [])
