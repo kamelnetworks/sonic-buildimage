@@ -1,2 +1,3 @@
 0001-syncd-don-t-discover-ports-after-a-bulk-create-that-.patch
 0002-syncd-honor-bridge-port-type-in-discovery.patch
+0003-syncd-ignore-snooped-vxlan-bridge-port-stubs.patch

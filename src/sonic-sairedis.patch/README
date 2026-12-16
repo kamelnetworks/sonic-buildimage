@@ -42,3 +42,23 @@ when the type query is unavailable, physical port ID validation and other
 discovery. The regression checks the tunnel RID reported in #330 and the
 physical and sub-port controls. Verify the supported Teralynx warm EVPN
 path and restore with the exact built image.
+
+Warm VXLAN view comparison (#330)
+================================
+
+0003 discards unreferenced TYPE-only tunnel bridge port rows snooped during
+INIT_VIEW when the current bridge port has a tunnel and bridge binding.
+This lets the regular matcher reconcile the replayed CREATE with the old
+hardware object. The cold-boot defaults and newly discovered warm-boot
+objects still follow the existing discovery rules.
+
+Run the linked sairedis syncd tests from the patched source tree:
+
+  unittest/syncd/tests --gtest_filter='VxlanWarmboot.*:BridgePortDiscovery.*'
+
+VxlanWarmboot uses the captured current and temporary bridge port rows and
+the L2MC member from warm A in #330. It checks that the replayed tunnel
+bridge port keeps the warm RID, with no ASIC creates or removes in the
+reduced view. On a Teralynx candidate, verify a same-image warm reboot
+through APPLY_VIEW and orchagent reconciliation, and check bidirectional
+L2VNI forwarding after EVPN recovery.

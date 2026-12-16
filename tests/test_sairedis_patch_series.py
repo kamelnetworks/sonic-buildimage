@@ -45,8 +45,10 @@ class SairedisPatchTest(unittest.TestCase):
         cls.series = [line.split('#', 1)[0].strip() for line in
                       (PATCH_DIR / 'series').read_text().splitlines()
                       if line.split('#', 1)[0].strip()]
-        for filename in ('syncd/Syncd.cpp', 'syncd/RedisClient.cpp',
-                         'syncd/SaiDiscovery.cpp', 'unittest/syncd/Makefile.am'):
+        for filename in ('syncd/AsicView.cpp', 'syncd/AsicView.h',
+                         'syncd/ComparisonLogic.cpp', 'syncd/Syncd.cpp',
+                         'syncd/RedisClient.cpp', 'syncd/SaiDiscovery.cpp',
+                         'unittest/syncd/Makefile.am'):
             target = cls.root / filename
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(run(['git', 'show', 'HEAD:' + filename], SUBMODULE).stdout)
