@@ -47,7 +47,8 @@ class SairedisPatchTest(unittest.TestCase):
                       if line.split('#', 1)[0].strip()]
         for filename in ('syncd/AsicView.cpp', 'syncd/AsicView.h',
                          'syncd/ComparisonLogic.cpp', 'syncd/ComparisonLogic.h',
-                         'syncd/Syncd.cpp', 'syncd/RedisClient.cpp', 'syncd/SaiDiscovery.cpp',
+                         'syncd/SaiAttr.cpp', 'syncd/SaiAttr.h', 'syncd/Syncd.cpp',
+                         'syncd/RedisClient.cpp', 'syncd/SaiDiscovery.cpp',
                          'unittest/syncd/Makefile.am'):
             target = cls.root / filename
             target.parent.mkdir(parents=True, exist_ok=True)

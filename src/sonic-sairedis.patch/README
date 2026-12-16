@@ -48,17 +48,21 @@ Warm VXLAN view comparison (#330)
 
 0003 retains a TYPE-only tunnel bridge port observed during INIT_VIEW until
 an equivalent replayed CREATE can take its RID. Equivalence is checked after
-resolving the tunnel and bridge dependencies. A temporary reference to the old
-VID, or the absence of an equivalent replay, keeps the old mapping and fills
-in missing attributes and dependencies from the current view.
+resolving the tunnel and bridge dependencies. On handoff, references in the
+temporary ASIC view move to the replay VID so the final maps have one VID
+for the warm RID. Without an equivalent replay, the observation keeps its
+original VID and RID and inherits missing attributes and dependencies.
 
 Run the linked sairedis syncd tests from the patched source tree:
 
   unittest/syncd/tests --gtest_filter='VxlanWarmboot.*:BridgePortDiscovery.*'
 
 VxlanWarmboot uses the captured current and temporary bridge port rows and
-the L2MC member from warm A in #330. It covers the warm RID handoff, a
-reference to the old VID, absent or different bridge-port replay, and a
-replayed tunnel whose bridge-port CREATE has yet to arrive. On a Teralynx
-candidate, verify a same-image warm reboot through APPLY_VIEW and orchagent
-reconciliation, and check bidirectional L2VNI forwarding after EVPN recovery.
+the L2MC member from warm A in #330. It covers the warm RID handoff with and
+without a reference to the old VID, absent or different bridge-port replay,
+and a replayed tunnel whose bridge-port CREATE has yet to arrive. The
+referenced replay test executes the ASIC operations against a mock SAI,
+verifies the L2MC members use the warm port, and checks the final VID/RID
+maps in both directions. On a Teralynx candidate, verify a same-image warm
+reboot through APPLY_VIEW and orchagent reconciliation, and check
+bidirectional L2VNI forwarding after EVPN recovery.
