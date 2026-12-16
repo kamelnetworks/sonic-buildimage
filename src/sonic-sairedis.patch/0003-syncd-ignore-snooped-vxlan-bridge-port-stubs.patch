@@ -1,25 +1,27 @@
-From 63d1d36c50af44ff5b95a86ddf8088113d831a55 Mon Sep 17 00:00:00 2001
+From c57e743e87fe7c92275e802bb9d0f92789393d50 Mon Sep 17 00:00:00 2001
 From: Christian Svensson <blue@cmd.nu>
-Date: Wed, 16 Dec 2026 02:13:02 +0100
-Subject: [PATCH] syncd: ignore snooped VXLAN bridge port stubs
+Date: Wed, 16 Dec 2026 06:53:16 +0100
+Subject: [PATCH] syncd: hand off snooped VXLAN bridge ports only on matching
+ replay
 
-An INIT_VIEW bridge port list and type GET can leave a TYPE-only observation of an orchagent-created tunnel bridge port. Exact VID matching would reserve the old hardware object for the observation and prevent the replayed CREATE from matching it.
+Resolve replayed tunnel and bridge dependencies before comparing ports. Keep the old VID and its dependencies when a temporary object references it or no equivalent CREATE can assume its RID.
 
-Discard unused observations before matching so the replayed bridge port can inherit the warm RID. Cover the two views captured in buildimage #330.
+Cover the #330 warm view and the cases where the old port must stay.
 ---
- syncd/AsicView.cpp                   |  35 ++++++-
- syncd/AsicView.h                     |   6 ++
- syncd/ComparisonLogic.cpp            |  28 ++++++
+ syncd/AsicView.cpp                   |  53 ++++++-
+ syncd/AsicView.h                     |  10 ++
+ syncd/ComparisonLogic.cpp            | 147 +++++++++++++++++
+ syncd/ComparisonLogic.h              |  10 ++
  unittest/syncd/Makefile.am           |   1 +
- unittest/syncd/TestVxlanWarmboot.cpp | 137 +++++++++++++++++++++++++++
- 5 files changed, 202 insertions(+), 5 deletions(-)
+ unittest/syncd/TestVxlanWarmboot.cpp | 228 +++++++++++++++++++++++++++
+ 6 files changed, 444 insertions(+), 5 deletions(-)
  create mode 100644 unittest/syncd/TestVxlanWarmboot.cpp
 
 diff --git a/syncd/AsicView.cpp b/syncd/AsicView.cpp
-index 64fde29..33d9744 100644
+index 64fde29..404fd71 100644
 --- a/syncd/AsicView.cpp
 +++ b/syncd/AsicView.cpp
-@@ -771,6 +771,35 @@ void AsicView::asicCreateObject(
+@@ -771,6 +771,53 @@ void AsicView::asicCreateObject(
      dumpRef("create");
  }
  
@@ -34,19 +36,37 @@ index 64fde29..33d9744 100644
 +    m_sotAll.at(obj->getObjectType()).erase(obj->m_str_object_id);
 +}
 +
-+void AsicView::discardUnmappedOid(
++void AsicView::addExistingAttribute(
++        _In_ const std::shared_ptr<SaiObj> &obj,
++        _In_ const std::shared_ptr<SaiAttr> &attr)
++{
++    SWSS_LOG_ENTER();
++
++    if (obj->hasAttr(attr->getSaiAttr()->id))
++    {
++        SWSS_LOG_THROW("object %s already has attribute %s",
++                obj->m_str_object_id.c_str(), attr->getStrAttrId().c_str());
++    }
++
++    obj->setAttr(attr);
++    bindNewLinks(attr);
++}
++
++void AsicView::discardMatchedOid(
 +        _In_ const std::shared_ptr<SaiObj> &obj)
 +{
 +    SWSS_LOG_ENTER();
 +
 +    const auto vid = obj->getVid();
-+    if (hasVid(vid) || getVidReferenceCount(vid) != 0 ||
-+            obj->getObjectStatus() != SAI_OBJECT_STATUS_NOT_PROCESSED)
++    if (!hasVid(vid) || getVidReferenceCount(vid) != 0 ||
++            obj->getObjectStatus() != SAI_OBJECT_STATUS_MATCHED)
 +    {
-+        SWSS_LOG_THROW("cannot discard mapped, referenced or processed object %s",
++        SWSS_LOG_THROW("cannot discard object %s without an unreferenced match",
 +                obj->m_str_object_id.c_str());
 +    }
 +
++    m_ridToVid.erase(m_vidToRid.at(vid));
++    m_vidToRid.erase(vid);
 +    releaseExisgingLinks(obj);
 +    eraseOidFromIndexes(obj);
 +    m_vidReference.erase(vid);
@@ -55,7 +75,7 @@ index 64fde29..33d9744 100644
  /**
   * @brief Generate ASIC remove operation for current existing object.
   *
-@@ -807,11 +836,7 @@ void AsicView::asicRemoveObject(
+@@ -807,11 +854,7 @@ void AsicView::asicRemoveObject(
                      count);
          }
  
@@ -69,20 +89,24 @@ index 64fde29..33d9744 100644
          m_vidReference[currentObj->m_meta_key.objectkey.key.object_id] -= 1;
  
 diff --git a/syncd/AsicView.h b/syncd/AsicView.h
-index 9f6a478..88dde2b 100644
+index 9f6a478..a53db24 100644
 --- a/syncd/AsicView.h
 +++ b/syncd/AsicView.h
-@@ -233,6 +233,9 @@ namespace syncd
+@@ -233,6 +233,13 @@ namespace syncd
              void asicRemoveObject(
                      _In_ const std::shared_ptr<SaiObj> &currentObj);
  
-+            void discardUnmappedOid(
++            void addExistingAttribute(
++                    _In_ const std::shared_ptr<SaiObj> &obj,
++                    _In_ const std::shared_ptr<SaiAttr> &attr);
++
++            void discardMatchedOid(
 +                    _In_ const std::shared_ptr<SaiObj> &obj);
 +
              std::vector<AsicOperation> asicGetWithOptimizedRemoveOperations() const;
  
              std::vector<AsicOperation> asicGetOperations() const;
-@@ -251,6 +254,9 @@ namespace syncd
+@@ -251,6 +258,9 @@ namespace syncd
  
          private:
  
@@ -93,44 +117,198 @@ index 9f6a478..88dde2b 100644
                      _In_ std::shared_ptr<SaiObj> &obj,
                      _In_ const swss::TableMap &map);
 diff --git a/syncd/ComparisonLogic.cpp b/syncd/ComparisonLogic.cpp
-index fd18ba9..d12f1f3 100644
+index fd18ba9..03acb1f 100644
 --- a/syncd/ComparisonLogic.cpp
 +++ b/syncd/ComparisonLogic.cpp
-@@ -191,6 +191,34 @@ void ComparisonLogic::matchOids(
-     SWSS_LOG_ENTER();
+@@ -11,6 +11,7 @@
+ #include "meta/sai_serialize.h"
+ #include "meta/SaiAttributeList.h"
  
-     auto coldBootDiscoveredVids = m_switch->getColdBootDiscoveredVids();
-+    auto warmBootNewDiscoveredVids = m_switch->getWarmBootNewDiscoveredVids();
++#include <algorithm>
+ #include <inttypes.h>
+ 
+ using namespace syncd;
+@@ -3076,6 +3077,150 @@ void ComparisonLogic::transferNotProcessed(
+     }
+ }
+ 
++void ComparisonLogic::restoreSnoopedAttributes(
++        _In_ AsicView &current,
++        _In_ AsicView &temp,
++        _In_ const std::shared_ptr<SaiObj> &existing,
++        _In_ const std::shared_ptr<SaiObj> &observation)
++{
++    SWSS_LOG_ENTER();
 +
-+    // PortsOrch reads the bridge's port list and then each port's TYPE.
-+    // INIT_VIEW snoops those GETs into a TYPE-only row for a tunnel bridge
-+    // port even though VxlanTunnelOrch replays its CREATE under a new VID.
-+    // Discard the unused observation so matching can reuse the current port.
-+    for (const auto &obj: temporaryView.getObjectsByObjectType(SAI_OBJECT_TYPE_BRIDGE_PORT))
++    for (const auto &entry: existing->getAllAttributes())
 +    {
-+        auto type = obj->tryGetSaiAttr(SAI_BRIDGE_PORT_ATTR_TYPE);
-+        auto vid = obj->getVid();
-+        if (obj->getAllAttributes().size() != 1 || !type ||
-+                type->getSaiAttr()->value.s32 != SAI_BRIDGE_PORT_TYPE_TUNNEL ||
-+                temporaryView.getVidReferenceCount(vid) != 0 ||
-+                coldBootDiscoveredVids.count(vid) || warmBootNewDiscoveredVids.count(vid))
++        if (observation->hasAttr(entry.first))
 +        {
 +            continue;
 +        }
 +
-+        auto current = currentView.m_oOids.find(vid);
-+        if (current != currentView.m_oOids.end() &&
-+                current->second->hasAttr(SAI_BRIDGE_PORT_ATTR_TUNNEL_ID) &&
-+                current->second->hasAttr(SAI_BRIDGE_PORT_ATTR_BRIDGE_ID))
++        for (auto vid: entry.second->getOidListFromAttribute())
 +        {
-+            SWSS_LOG_INFO("discarding unreferenced snooped tunnel bridge port %s",
-+                    obj->m_str_object_id.c_str());
-+            temporaryView.discardUnmappedOid(obj);
++            if (vid == SAI_NULL_OBJECT_ID)
++            {
++                continue;
++            }
++
++            auto rid = current.m_vidToRid.at(vid);
++            if (temp.hasRid(rid))
++            {
++                continue;
++            }
++
++            // Keep dependencies that orchagent has not replayed yet.
++            if (m_initViewRemovedVids.count(vid))
++            {
++                SWSS_LOG_THROW("snooped object %s still depends on removed VID %s",
++                        observation->m_str_object_id.c_str(), sai_serialize_object_id(vid).c_str());
++            }
++
++            auto parent = current.m_oOids.at(vid);
++            auto copy = temp.createDummyExistingObject(rid, vid);
++            restoreSnoopedAttributes(current, temp, parent, copy);
++            updateObjectStatus(current, temp, parent, copy);
++        }
++
++        // Translate in the reverse direction when copying current attributes.
++        auto attr = translateTemporaryVidsToCurrentVids(temp, current, observation, entry.second);
++        temp.addExistingAttribute(observation, attr);
++    }
++}
++
++void ComparisonLogic::reconcileSnoopedTunnelBridgePorts(
++        _In_ AsicView &current,
++        _In_ AsicView &temp)
++{
++    SWSS_LOG_ENTER();
++
++    const auto coldVids = m_switch->getColdBootDiscoveredVids();
++    const auto newWarmVids = m_switch->getWarmBootNewDiscoveredVids();
++    const auto ports = temp.getObjectsByObjectType(SAI_OBJECT_TYPE_BRIDGE_PORT);
++
++    // INIT_VIEW can snoop TYPE from a GET of an orchagent-created tunnel
++    // bridge port. Keep that observation until a replay claims its RID.
++    std::vector<std::shared_ptr<SaiObj>> observations;
++    for (const auto &observation: ports)
++    {
++        auto type = observation->tryGetSaiAttr(SAI_BRIDGE_PORT_ATTR_TYPE);
++        auto vid = observation->getVid();
++        if (observation->getObjectStatus() != SAI_OBJECT_STATUS_MATCHED ||
++                observation->getAllAttributes().size() != 1 || !type ||
++                type->getSaiAttr()->value.s32 != SAI_BRIDGE_PORT_TYPE_TUNNEL ||
++                coldVids.count(vid) || newWarmVids.count(vid))
++        {
++            continue;
++        }
++
++        const auto &existing = current.m_oOids.at(vid);
++        if (existing->hasAttr(SAI_BRIDGE_PORT_ATTR_TUNNEL_ID) &&
++                existing->hasAttr(SAI_BRIDGE_PORT_ATTR_BRIDGE_ID) &&
++                BestCandidateFinder::hasEqualAttribute(current, temp, existing, observation, SAI_BRIDGE_PORT_ATTR_TYPE))
++        {
++            observations.push_back(observation);
 +        }
 +    }
++
++    if (observations.empty())
++    {
++        return;
++    }
++
++    // Allow replayed tunnels to claim their RIDs before restoring any
++    // missing dependencies. A tunnel can be replayed before its bridge port.
++    for (const auto &tunnel: temp.getObjectsByObjectType(SAI_OBJECT_TYPE_TUNNEL))
++    {
++        processObjectForViewTransition(current, temp, tunnel);
++    }
++
++    for (const auto &observation: observations)
++    {
++        auto vid = observation->getVid();
++        if (temp.getVidReferenceCount(vid) != 0)
++        {
++            continue;
++        }
++
++        const auto &existing = current.m_oOids.at(vid);
++        for (const auto &replay: ports)
++        {
++            if (replay->getObjectStatus() != SAI_OBJECT_STATUS_NOT_PROCESSED ||
++                    !replay->hasAttr(SAI_BRIDGE_PORT_ATTR_TUNNEL_ID) ||
++                    !replay->hasAttr(SAI_BRIDGE_PORT_ATTR_BRIDGE_ID) ||
++                    !BestCandidateFinder::hasEqualAttribute(current, temp, existing, replay, SAI_BRIDGE_PORT_ATTR_TYPE) ||
++                    replay->getAllAttributes().size() != existing->getAllAttributes().size())
++            {
++                continue;
++            }
++
++            // Compare after reconciling dependencies so equality uses
++            // the RIDs of their actual matches, even when VIDs differ.
++            procesObjectAttributesForViewTransition(current, temp, replay);
++            const auto &attrs = existing->getAllAttributes();
++            if (!std::all_of(attrs.begin(), attrs.end(), [&](const auto &attr) {
++                return BestCandidateFinder::hasEqualAttribute(current, temp, existing, replay, attr.first);
++            }))
++            {
++                continue;
++            }
++
++            temp.discardMatchedOid(observation);
++            existing->setObjectStatus(SAI_OBJECT_STATUS_NOT_PROCESSED);
++            current.insertNewVidReference(replay->getVid());
++            updateObjectStatus(current, temp, existing, replay);
++            break;
++        }
++    }
++
++    for (const auto &observation: observations)
++    {
++        const auto &existing = current.m_oOids.at(observation->getVid());
++        if (existing->getObjectStatus() == SAI_OBJECT_STATUS_MATCHED)
++        {
++            SWSS_LOG_INFO("retaining snooped tunnel bridge port %s", observation->m_str_object_id.c_str());
++            restoreSnoopedAttributes(current, temp, existing, observation);
++            updateObjectStatus(current, temp, existing, observation);
++        }
++    }
++}
++
+ void ComparisonLogic::applyViewTransition(
+         _In_ AsicView &current,
+         _In_ AsicView &temp)
+@@ -3088,6 +3233,8 @@ void ComparisonLogic::applyViewTransition(
  
-     for (const auto &temporaryIt: temporaryView.m_oOids)
-     {
+     checkMatchedPorts(temp);
+ 
++    reconcileSnoopedTunnelBridgePorts(current, temp);
++
+     /*
+      * Process all objects
+      */
+diff --git a/syncd/ComparisonLogic.h b/syncd/ComparisonLogic.h
+index 261088e..1d72e90 100644
+--- a/syncd/ComparisonLogic.h
++++ b/syncd/ComparisonLogic.h
+@@ -46,6 +46,16 @@ namespace syncd
+                     _In_ AsicView& currentView,
+                     _In_ AsicView& temporaryView);
+ 
++            void restoreSnoopedAttributes(
++                    _In_ AsicView &current,
++                    _In_ AsicView &temp,
++                    _In_ const std::shared_ptr<SaiObj> &existing,
++                    _In_ const std::shared_ptr<SaiObj> &observation);
++
++            void reconcileSnoopedTunnelBridgePorts(
++                    _In_ AsicView &current,
++                    _In_ AsicView &temp);
++
+             void populateExistingObjects(
+                     _In_ AsicView& currentView,
+                     _In_ AsicView& temporaryView);
 diff --git a/unittest/syncd/Makefile.am b/unittest/syncd/Makefile.am
 index 5054518..ec29aa1 100644
 --- a/unittest/syncd/Makefile.am
@@ -145,10 +323,10 @@ index 5054518..ec29aa1 100644
  				TestCommandLineOptions.cpp \
 diff --git a/unittest/syncd/TestVxlanWarmboot.cpp b/unittest/syncd/TestVxlanWarmboot.cpp
 new file mode 100644
-index 0000000..79880fe
+index 0000000..99f166c
 --- /dev/null
 +++ b/unittest/syncd/TestVxlanWarmboot.cpp
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,228 @@
 +#include <gtest/gtest.h>
 +
 +#include "ComparisonLogic.h"
@@ -164,6 +342,11 @@ index 0000000..79880fe
 +constexpr sai_object_id_t tunnelPortVid = 0x3a000000000793;
 +constexpr sai_object_id_t tunnelPortRid = 0x3a00000008400002;
 +constexpr sai_object_id_t replayedTunnelPortVid = 0x3a0000000007e1;
++constexpr sai_object_id_t tunnelVid = 0x2a000000000791;
++constexpr sai_object_id_t replayedTunnelVid = 0x2a0000000007df;
++constexpr auto replayedPortKey = "SAI_OBJECT_TYPE_BRIDGE_PORT:oid:0x3a0000000007e1";
++constexpr auto replayedTunnelKey = "SAI_OBJECT_TYPE_TUNNEL:oid:0x2a0000000007df";
++constexpr auto replayedFloodMemberKey = "SAI_OBJECT_TYPE_L2MC_GROUP_MEMBER:oid:0x320000000007e4";
 +
 +class WarmSwitch : public unittests::MockableSaiSwitchInterface
 +{
@@ -215,9 +398,22 @@ index 0000000..79880fe
 +        {"SAI_BRIDGE_PORT_ATTR_FDB_LEARNING_MODE", "SAI_BRIDGE_PORT_FDB_LEARNING_MODE_DISABLE"},
 +    };
 +}
++
++class VxlanWarmboot : public ::testing::Test
++{
++    protected:
++        swss::TableDump currentDump;
++        swss::TableDump tempDump;
++        std::shared_ptr<AsicView> current;
++        std::shared_ptr<AsicView> temp;
++
++        void SetUp() override;
++        void compareViews();
++        void expectOldPortRetained();
++};
 +}
 +
-+TEST(VxlanWarmboot, ReplayedBridgePortReusesWarmRid)
++void VxlanWarmboot::SetUp()
 +{
 +    // #330 warm-A ASIC_STATE/TEMP_ASIC_STATE bridge-port rows and flood member.
 +    // Table::dump omits the Redis NULL marker from the attribute maps.
@@ -235,7 +431,7 @@ index 0000000..79880fe
 +        {"SAI_TUNNEL_ATTR_ENCAP_SRC_IP", "10.0.0.11"},
 +    };
 +
-+    auto currentDump = common;
++    currentDump = common;
 +    currentDump["SAI_OBJECT_TYPE_BRIDGE_PORT:oid:0x3a00000000076c"] =
 +        physicalBridgePort("oid:0x1000000000022", "SAI_BRIDGE_PORT_FDB_LEARNING_MODE_DISABLE");
 +    currentDump["SAI_OBJECT_TYPE_BRIDGE_PORT:oid:0x3a00000000076e"] =
@@ -249,7 +445,7 @@ index 0000000..79880fe
 +        {"SAI_L2MC_GROUP_MEMBER_ATTR_L2MC_ENDPOINT_IP", "10.0.0.21"},
 +    };
 +
-+    auto tempDump = common;
++    tempDump = common;
 +    tempDump["SAI_OBJECT_TYPE_BRIDGE_PORT:oid:0x3a000000000793"] = {
 +        {"SAI_BRIDGE_PORT_ATTR_TYPE", "SAI_BRIDGE_PORT_TYPE_TUNNEL"},
 +    };
@@ -257,17 +453,20 @@ index 0000000..79880fe
 +        physicalBridgePort("oid:0x1000000000022", "SAI_BRIDGE_PORT_FDB_LEARNING_MODE_HW");
 +    tempDump["SAI_OBJECT_TYPE_BRIDGE_PORT:oid:0x3a0000000007d3"] =
 +        physicalBridgePort("oid:0x1000000000428", "SAI_BRIDGE_PORT_FDB_LEARNING_MODE_HW");
-+    tempDump["SAI_OBJECT_TYPE_BRIDGE_PORT:oid:0x3a0000000007e1"] = tunnelBridgePort("oid:0x2a0000000007df");
-+    tempDump["SAI_OBJECT_TYPE_TUNNEL:oid:0x2a0000000007df"] = vxlan;
++    tempDump[replayedPortKey] = tunnelBridgePort("oid:0x2a0000000007df");
++    tempDump[replayedTunnelKey] = vxlan;
 +    tempDump["SAI_OBJECT_TYPE_L2MC_GROUP:oid:0x310000000007e3"] = {};
-+    tempDump["SAI_OBJECT_TYPE_L2MC_GROUP_MEMBER:oid:0x320000000007e4"] = {
++    tempDump[replayedFloodMemberKey] = {
 +        {"SAI_L2MC_GROUP_MEMBER_ATTR_L2MC_GROUP_ID", "oid:0x310000000007e3"},
 +        {"SAI_L2MC_GROUP_MEMBER_ATTR_L2MC_OUTPUT_ID", "oid:0x3a0000000007e1"},
 +        {"SAI_L2MC_GROUP_MEMBER_ATTR_L2MC_ENDPOINT_IP", "10.0.0.21"},
 +    };
++}
 +
-+    auto current = std::make_shared<AsicView>(currentDump);
-+    auto temp = std::make_shared<AsicView>(tempDump);
++void VxlanWarmboot::compareViews()
++{
++    current = std::make_shared<AsicView>(currentDump);
++    temp = std::make_shared<AsicView>(tempDump);
 +    auto vendor = std::make_shared<MockableSaiInterface>();
 +    vendor->mock_objectTypeQuery = [](sai_object_id_t rid) {
 +        return rid == tunnelPortRid ? SAI_OBJECT_TYPE_BRIDGE_PORT : VidManager::objectTypeQuery(rid);
@@ -275,16 +474,86 @@ index 0000000..79880fe
 +    ComparisonLogic comparison(vendor, std::make_shared<WarmSwitch>(*current), nullptr, {},
 +            current, temp, std::make_shared<BreakConfig>());
 +
-+    ASSERT_NO_THROW(comparison.compareViews());
++    comparison.compareViews();
++}
++
++TEST_F(VxlanWarmboot, ReplayedBridgePortReusesWarmRid)
++{
++    ASSERT_NO_THROW(compareViews());
 +    EXPECT_EQ(temp->getObjectsByObjectType(SAI_OBJECT_TYPE_BRIDGE_PORT).size(), 3u);
 +    EXPECT_EQ(temp->m_oOids.count(tunnelPortVid), 0u);
 +    EXPECT_EQ(temp->m_vidToRid.at(replayedTunnelPortVid), tunnelPortRid);
 +    EXPECT_EQ(temp->m_ridToVid.at(tunnelPortRid), replayedTunnelPortVid);
-+    EXPECT_EQ(temp->m_vidToRid.at(0x2a0000000007df), 0x2a000000000791u);
++    EXPECT_EQ(temp->m_vidToRid.at(replayedTunnelVid), tunnelVid);
 +    for (const auto &operation: current->asicGetOperations())
 +    {
 +        EXPECT_EQ(kfvOp(*operation.m_op), "set");
 +    }
++}
++
++
++void VxlanWarmboot::expectOldPortRetained()
++{
++    EXPECT_EQ(temp->m_vidToRid.at(tunnelPortVid), tunnelPortRid);
++    EXPECT_EQ(temp->m_ridToVid.at(tunnelPortRid), tunnelPortVid);
++    const auto &port = temp->m_oOids.at(tunnelPortVid);
++    EXPECT_EQ(port->getSaiAttr(SAI_BRIDGE_PORT_ATTR_BRIDGE_ID)->getStrAttrValue(), "oid:0x390000000003dc");
++    auto boundTunnelVid = port->getSaiAttr(SAI_BRIDGE_PORT_ATTR_TUNNEL_ID)->getSaiAttr()->value.oid;
++    EXPECT_EQ(temp->m_vidToRid.at(boundTunnelVid), tunnelVid);
++    for (const auto &operation: current->asicGetOperations())
++    {
++        if (operation.m_vid == tunnelPortVid || operation.m_vid == tunnelVid)
++        {
++            EXPECT_NE(kfvOp(*operation.m_op), "remove");
++        }
++    }
++}
++
++TEST_F(VxlanWarmboot, PreservesReferencedObservationWithEquivalentReplay)
++{
++    tempDump.at(replayedFloodMemberKey)["SAI_L2MC_GROUP_MEMBER_ATTR_L2MC_OUTPUT_ID"] = "oid:0x3a000000000793";
++
++    ASSERT_NO_THROW(compareViews());
++    expectOldPortRetained();
++    EXPECT_FALSE(temp->hasVid(replayedTunnelPortVid));
++    EXPECT_TRUE(temp->m_oOids.at(replayedTunnelPortVid)->m_createdObject);
++}
++
++TEST_F(VxlanWarmboot, PreservesUnreferencedObservationWhenReplayIsAbsent)
++{
++    tempDump.erase(replayedPortKey);
++    tempDump.erase(replayedTunnelKey);
++    tempDump.erase(replayedFloodMemberKey);
++    tempDump.erase("SAI_OBJECT_TYPE_L2MC_GROUP:oid:0x310000000007e3");
++
++    ASSERT_NO_THROW(compareViews());
++    expectOldPortRetained();
++    EXPECT_EQ(temp->getVidReferenceCount(tunnelPortVid), 0);
++    EXPECT_EQ(temp->m_oOids.at(tunnelVid)->getSaiAttr(SAI_TUNNEL_ATTR_ENCAP_SRC_IP)->getStrAttrValue(), "10.0.0.11");
++}
++
++TEST_F(VxlanWarmboot, PreservesUnreferencedObservationWhenReplayUsesAnotherTunnel)
++{
++    tempDump.at(replayedTunnelKey)["SAI_TUNNEL_ATTR_ENCAP_SRC_IP"] = "10.0.0.12";
++
++    ASSERT_NO_THROW(compareViews());
++    expectOldPortRetained();
++    EXPECT_FALSE(temp->hasVid(replayedTunnelPortVid));
++    EXPECT_TRUE(temp->m_oOids.at(replayedTunnelPortVid)->m_createdObject);
++}
++
++
++TEST_F(VxlanWarmboot, PreservesObservationWhenOnlyTunnelIsReplayed)
++{
++    tempDump.erase(replayedPortKey);
++    tempDump.erase(replayedFloodMemberKey);
++    tempDump.erase("SAI_OBJECT_TYPE_L2MC_GROUP:oid:0x310000000007e3");
++
++    ASSERT_NO_THROW(compareViews());
++    expectOldPortRetained();
++    EXPECT_EQ(temp->m_vidToRid.at(replayedTunnelVid), tunnelVid);
++    EXPECT_EQ(temp->m_oOids.at(tunnelPortVid)->getSaiAttr(SAI_BRIDGE_PORT_ATTR_TUNNEL_ID)->getStrAttrValue(),
++            "oid:0x2a0000000007df");
 +}
 -- 
 2.52.0

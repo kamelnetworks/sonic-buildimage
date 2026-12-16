@@ -46,19 +46,19 @@ path and restore with the exact built image.
 Warm VXLAN view comparison (#330)
 ================================
 
-0003 discards unreferenced TYPE-only tunnel bridge port rows snooped during
-INIT_VIEW when the current bridge port has a tunnel and bridge binding.
-This lets the regular matcher reconcile the replayed CREATE with the old
-hardware object. The cold-boot defaults and newly discovered warm-boot
-objects still follow the existing discovery rules.
+0003 retains a TYPE-only tunnel bridge port observed during INIT_VIEW until
+an equivalent replayed CREATE can take its RID. Equivalence is checked after
+resolving the tunnel and bridge dependencies. A temporary reference to the old
+VID, or the absence of an equivalent replay, keeps the old mapping and fills
+in missing attributes and dependencies from the current view.
 
 Run the linked sairedis syncd tests from the patched source tree:
 
   unittest/syncd/tests --gtest_filter='VxlanWarmboot.*:BridgePortDiscovery.*'
 
 VxlanWarmboot uses the captured current and temporary bridge port rows and
-the L2MC member from warm A in #330. It checks that the replayed tunnel
-bridge port keeps the warm RID, with no ASIC creates or removes in the
-reduced view. On a Teralynx candidate, verify a same-image warm reboot
-through APPLY_VIEW and orchagent reconciliation, and check bidirectional
-L2VNI forwarding after EVPN recovery.
+the L2MC member from warm A in #330. It covers the warm RID handoff, a
+reference to the old VID, absent or different bridge-port replay, and a
+replayed tunnel whose bridge-port CREATE has yet to arrive. On a Teralynx
+candidate, verify a same-image warm reboot through APPLY_VIEW and orchagent
+reconciliation, and check bidirectional L2VNI forwarding after EVPN recovery.
