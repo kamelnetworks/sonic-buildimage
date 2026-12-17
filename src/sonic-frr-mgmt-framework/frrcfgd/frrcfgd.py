@@ -822,8 +822,6 @@ class CommandArgument(object):
                        'rm-as-all': 'all',
                        'rm-as-repl': 'replace-AS',
                        'mp-as-set': ('as-set', 'no-as-set'),
-                       'no-prepend': 'no-prepend',
-                       'replace-as': 'replace-as',
                        'blackhole': 'blackhole'
         }
         if format == 'no-prefix':
@@ -943,6 +941,15 @@ class CommandArgument(object):
         elif format == 'pim_hello_parms':
             self.value = ' '.join(self.value.split(','))
         return self.to_str()
+
+def hdl_local_as(daemon, cmd_str, op, st_idx, args, data):
+    peer, asn, no_prepend, replace_as = args
+    options = ''
+    if no_prepend == 'true':
+        options = ' no-prepend'
+        if replace_as == 'true':
+            options += ' replace-as'
+    return get_command_cmn(daemon, cmd_str, op, st_idx, (peer, asn, options), data)
 
 def hdl_send_com(daemon, cmd_str, op, st_idx, args, data):
     if len(args) < 2:
@@ -1867,7 +1874,7 @@ class BGPConfigDaemon:
 
     cmn_key_map = [('asn&peer_type',                        '{no:no-prefix}neighbor {} remote-as {}'),
                    (['local_asn', '+local_as_no_prepend',
-                     '+local_as_replace_as'],               '{no:no-prefix}neighbor {} local-as {} {:no-prepend} {:replace-as}'),
+                     '+local_as_replace_as'],               '{no:no-prefix}neighbor {} local-as {}{}', hdl_local_as),
                    (['admin_status', '+shutdown_message'],  '{no:no-prefix}neighbor {} shutdown {:shutdown-msg}', hdl_admin_status_shutdown_msg),
                    ('local_addr',                           '{no:no-prefix}neighbor {} update-source {}'),
                    ('name',                                 '{no:no-prefix}neighbor {} description {}'),
