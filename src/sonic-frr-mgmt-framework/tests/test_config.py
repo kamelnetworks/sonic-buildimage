@@ -2,6 +2,8 @@ import copy
 import re
 from unittest.mock import MagicMock, NonCallableMagicMock, patch
 
+import pytest
+
 def mock_is_vrf_name_valid(name):
     return (isinstance(name, str) and name not in ('.', '..') and
             re.fullmatch(r'[A-Za-z0-9_.][A-Za-z0-9_.-]{0,14}', name) is not None)
@@ -529,3 +531,84 @@ def test_bgp_confederation_template():
         BGP_GLOBALS={'default': {'local_asn': '65100'}}
     )
     assert 'bgp confederation' not in result
+
+
+@pytest.mark.parametrize(('table', 'peer', 'ip_version'), [
+    ('BGP_PEER_GROUP', 'overlay', None),
+    ('BGP_NEIGHBOR', '192.0.2.21', 4),
+    ('BGP_NEIGHBOR', '2001:db8::21', 6),
+    ('BGP_NEIGHBOR', 'Ethernet112', None),
+], ids=['peer-group', 'ipv4', 'ipv6', 'interface'])
+@pytest.mark.parametrize('local_asn', ['65049', None], ids=['local-as', 'no-local-as'])
+@pytest.mark.parametrize('no_prepend', ['true', 'false', None],
+                         ids=['no-prepend-on', 'no-prepend-off', 'no-prepend-absent'])
+@pytest.mark.parametrize('replace_as', ['true', 'false', None],
+                         ids=['replace-as-on', 'replace-as-off', 'replace-as-absent'])
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_bgp_local_as_startup_and_live(run_cmd, table, peer, ip_version, local_asn, no_prepend, replace_as):
+    from pathlib import Path
+    from jinja2 import Environment, FileSystemLoader
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    peer_data = {'asn': '65049'}
+    peer_data.update({field: value for field, value in (
+        ('local_asn', local_asn),
+        ('local_as_no_prepend', no_prepend),
+        ('local_as_replace_as', replace_as),
+    ) if value is not None})
+
+    expected_lines = []
+    prefix = f'neighbor {peer} local-as '
+    if local_asn is not None:
+        expected_line = prefix + local_asn
+        if no_prepend == 'true':
+            expected_line += ' no-prepend'
+            if replace_as == 'true':
+                expected_line += ' replace-as'
+        expected_lines.append(expected_line)
+
+    template_dir = Path(__file__).resolve().parents[1] / 'templates' / 'bgpd'
+    env = Environment(loader=FileSystemLoader(template_dir))
+    env.filters['ipv4'] = lambda value: value == peer and ip_version == 4
+    env.filters['ipv6'] = lambda value: value == peer and ip_version == 6
+    result = env.get_template('bgpd.conf.db.j2').render(
+        BGP_GLOBALS={'default': {'local_asn': '65002'}},
+        **{table: {('default', peer): peer_data}},
+    )
+    startup_lines = [line.strip() for line in result.splitlines() if line.strip().startswith(prefix)]
+    assert startup_lines == expected_lines
+
+    daemon = BGPConfigDaemon()
+    daemon.bgp_asn['default'] = '65002'
+    daemon.bgp_neighbor_handler(table, f'default|{peer}', peer_data.copy())
+    live_commands = [call.args[1][-1].strip() for call in run_cmd.call_args_list]
+    assert f'neighbor {peer} remote-as 65049' in live_commands
+    assert [command for command in live_commands if command.removeprefix('no ').startswith(prefix)] == startup_lines
+
+
+@pytest.mark.parametrize('new_no_prepend', ['false', None], ids=['disable', 'remove'])
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_bgp_local_as_live_update(run_cmd, new_no_prepend):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    daemon = BGPConfigDaemon()
+    daemon.bgp_asn['default'] = '65002'
+    key = 'default|192.0.2.21'
+    peer_data = {'asn': '65049', 'local_asn': '65049', 'local_as_replace_as': 'true'}
+    daemon.bgp_neighbor_handler('BGP_NEIGHBOR', key, dict(peer_data, local_as_no_prepend='true'))
+
+    if new_no_prepend is not None:
+        peer_data['local_as_no_prepend'] = new_no_prepend
+    run_cmd.reset_mock()
+    daemon.bgp_neighbor_handler('BGP_NEIGHBOR', key, peer_data.copy())
+    assert [call.args[1][-1].strip() for call in run_cmd.call_args_list] == [
+        'neighbor 192.0.2.21 local-as 65049',
+    ]
+
+    run_cmd.reset_mock()
+    daemon.bgp_neighbor_handler('BGP_NEIGHBOR', key, dict(peer_data, local_as_no_prepend='true'))
+    assert [call.args[1][-1].strip() for call in run_cmd.call_args_list] == [
+        'neighbor 192.0.2.21 local-as 65049 no-prepend replace-as',
+    ]
