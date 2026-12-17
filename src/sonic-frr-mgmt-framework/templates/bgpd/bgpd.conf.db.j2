@@ -117,19 +117,19 @@ router bgp {{ bgp_sess['local_asn']}} vrf {{ vrf }}
 {% if 'gr_stale_routes_time' in bgp_sess %}
  bgp graceful-restart stalepath-time {{bgp_sess['gr_stale_routes_time']}}
 {% endif %}
-{% if 'gr_restart_time' in bgp_sess %}
- bgp graceful-restart restart-time {{bgp_sess['gr_restart_time']}}
+{% if 'gr_preserve_fw_state' in bgp_sess and bgp_sess['gr_preserve_fw_state'] == 'true' %}
+ bgp graceful-restart preserve-fw-state
 {% endif %}
 {% if 'graceful_restart_enable' in bgp_sess and bgp_sess['graceful_restart_enable'] == 'true' %}
  bgp graceful-restart
 {% endif %}
+{% if 'gr_restart_time' in bgp_sess %}
+ bgp graceful-restart restart-time {{bgp_sess['gr_restart_time']}}
+{% endif %}
+{# --------------------------bgp graceful-restart - end   ----------------------------- #}
 {% if 'graceful_shutdown' in bgp_sess and bgp_sess['graceful_shutdown'] == 'true' %}
  bgp graceful-shutdown
 {% endif %}
-{% if 'gr_preserve_fw_state' in bgp_sess and bgp_sess['gr_preserve_fw_state'] == 'true' %}
- bgp graceful-restart preserve-fw-state
-{% endif %}
-{# --------------------------bgp graceful-restart - end   ----------------------------- #}
 {# --------------------------bgp bestpath as-path - start ----------------------------- #}
 {% if 'ignore_as_path_length' in bgp_sess %}
  bgp bestpath as-path ignore
