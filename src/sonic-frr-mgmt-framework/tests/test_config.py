@@ -480,6 +480,60 @@ def test_bgp_neighbor_description_injection(run_cmd):
                 "injection payload not found as literal arg: {}".format(cmd)
 
 
+@pytest.mark.parametrize('vrf', ['default', 'Vrf_red'])
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_bgp_graceful_restart_startup_and_live(run_cmd, vrf):
+    from pathlib import Path
+    from jinja2 import Environment, FileSystemLoader
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    fields = {
+        'local_asn': '65002',
+        'graceful_restart_enable': 'true',
+        'gr_restart_time': '180',
+        'gr_stale_routes_time': '360',
+        'gr_preserve_fw_state': 'true',
+    }
+    template_dir = Path(__file__).resolve().parents[1] / 'templates' / 'bgpd'
+    env = Environment(loader=FileSystemLoader(template_dir))
+    template = env.get_template('bgpd.conf.db.j2')
+    expected = [
+        'bgp graceful-restart stalepath-time 360',
+        'bgp graceful-restart preserve-fw-state',
+        'bgp graceful-restart',
+        'bgp graceful-restart restart-time 180',
+    ]
+
+    result = template.render(BGP_GLOBALS={vrf: fields})
+    startup_commands = [line.strip() for line in result.splitlines()
+                        if line.strip().startswith('bgp graceful-restart')]
+    assert startup_commands == expected
+
+    daemon = BGPConfigDaemon()
+    daemon.bgp_global_handler('BGP_GLOBALS', vrf, fields.copy())
+    live_commands = [call.args[1][-1] for call in run_cmd.call_args_list
+                     if call.args[1][-1].startswith('bgp graceful-restart')]
+    assert live_commands == startup_commands
+
+    # A fresh instance starts in helper mode with preservation off. A live
+    # transition needs the explicit reset commands for those same defaults.
+    reset_fields = {
+        'local_asn': '65002',
+        'graceful_restart_enable': 'false',
+        'gr_preserve_fw_state': 'false',
+    }
+    assert 'bgp graceful-restart' not in template.render(BGP_GLOBALS={vrf: reset_fields})
+    run_cmd.reset_mock()
+    daemon.bgp_global_handler('BGP_GLOBALS', vrf, reset_fields.copy())
+    assert [call.args[1][-1] for call in run_cmd.call_args_list] == [
+        'no bgp graceful-restart stalepath-time 360',
+        'no bgp graceful-restart preserve-fw-state',
+        'no bgp graceful-restart',
+        'no bgp graceful-restart restart-time 180',
+    ]
+
+
 def test_bgp_confederation_template():
     """Verify bgpd.conf.db.j2 renders 'bgp confederation identifier/peers'
     from BGP_GLOBALS, and emits nothing when confed is not configured."""
