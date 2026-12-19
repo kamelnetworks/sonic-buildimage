@@ -1,0 +1,109 @@
+From 985299bb029525ba3528e621d8dda3dc5cbf7ca7 Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Mon, 14 Dec 2026 13:58:07 +0100
+Subject: [PATCH] Keep gNOI Ping available with gNMI writes disabled
+
+When both write modes are disabled, register an implementation of System that forwards only Ping. The embedded default handlers keep host-changing System operations unavailable, and Ping continues to use its existing read authorization.
+
+Co-Authored-By: Codex <noreply@openai.com>
+---
+ gnmi_server/gnoi_readonly_system_test.go | 51 ++++++++++++++++++++++++
+ gnmi_server/gnoi_system.go               | 10 +++++
+ gnmi_server/server.go                    |  2 +
+ 3 files changed, 63 insertions(+)
+ create mode 100644 gnmi_server/gnoi_readonly_system_test.go
+
+diff --git a/gnmi_server/gnoi_readonly_system_test.go b/gnmi_server/gnoi_readonly_system_test.go
+new file mode 100644
+index 0000000..98483f0
+--- /dev/null
++++ b/gnmi_server/gnoi_readonly_system_test.go
+@@ -0,0 +1,51 @@
++package gnmi
++
++import (
++	"context"
++	"net"
++	"testing"
++	"time"
++
++	syspb "github.com/openconfig/gnoi/system"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/credentials/insecure"
++	"google.golang.org/grpc/status"
++)
++
++func TestSystemPingRegisteredWithWritesDisabled(t *testing.T) {
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { listener.Close() })
++	server := grpc.NewServer()
++	t.Cleanup(server.Stop)
++	registerAllServices(server, &Server{config: &Config{}},
++		&FileServer{}, &OSServer{}, &ContainerzServer{}, &DebugServer{},
++		&HealthzServer{}, &OrasServer{}, &GNSICertzServer{}, &GNSIAuthzServer{},
++		&GNSIPathzServer{}, &GNSICredentialzServer{})
++	go func() { _ = server.Serve(listener) }()
++
++	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	client := syspb.NewSystemClient(conn)
++
++	// A missing destination reaches Ping validation without launching a process.
++	stream, err := client.Ping(ctx, &syspb.PingRequest{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := stream.Recv(); status.Code(err) != codes.InvalidArgument {
++		t.Fatalf("Ping status = %v, want InvalidArgument for empty destination", err)
++	}
++	// The zero-value request cannot request a reboot, even on regression.
++	if _, err := client.Reboot(ctx, &syspb.RebootRequest{}); status.Code(err) != codes.Unimplemented {
++		t.Fatalf("Reboot status = %v, want Unimplemented with writes disabled", err)
++	}
++}
+diff --git a/gnmi_server/gnoi_system.go b/gnmi_server/gnoi_system.go
+index fdc48e1..9d6c7c5 100644
+--- a/gnmi_server/gnoi_system.go
++++ b/gnmi_server/gnoi_system.go
+@@ -20,6 +20,16 @@ import (
+ 	pjson "google.golang.org/protobuf/encoding/protojson"
+ )
+ 
++// readOnlySystemServer exposes Ping without enabling host-changing System RPCs.
++type readOnlySystemServer struct {
++	syspb.UnimplementedSystemServer
++	srv *Server
++}
++
++func (s *readOnlySystemServer) Ping(req *syspb.PingRequest, stream syspb.System_PingServer) error {
++	return s.srv.Ping(req, stream)
++}
++
+ const (
+ 	rebootKey           = "Reboot"
+ 	rebootStatusKey     = "RebootStatus"
+diff --git a/gnmi_server/server.go b/gnmi_server/server.go
+index 57146a3..ccfb16c 100644
+--- a/gnmi_server/server.go
++++ b/gnmi_server/server.go
+@@ -375,6 +375,8 @@ func registerAllServices(s *grpc.Server, srv *Server, fileSrv *FileServer,
+ 		gnoi_containerz_pb.RegisterContainerzServer(s, containerzSrv)
+ 		gnoi_debug_pb.RegisterDebugServer(s, debugSrv)
+ 		gnoi_healthz_pb.RegisterHealthzServer(s, healthzSrv)
++	} else {
++		gnoi_system_pb.RegisterSystemServer(s, &readOnlySystemServer{srv: srv})
+ 	}
+ 	// ORAS Pull writes only into an allowlisted staging area inside the
+ 	// container; it has no relation to the gNMI write paths, so it is not
+-- 
+2.52.0
+

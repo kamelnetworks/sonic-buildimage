@@ -3,3 +3,4 @@
 0003-bound-ping-host-command-duration.patch
 0004-exclude-quilt-pc-from-go-files.patch
 0005-gnmi-permission-denied-for-readonly-rpcs.patch
+0006-keep-ping-with-writes-disabled.patch
