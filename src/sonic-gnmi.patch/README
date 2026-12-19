@@ -13,3 +13,7 @@ and 482840d (populate the certificate user).
 gNMI database clients. This keeps the Redis key separator in Subscribe
 keyspace patterns so updated queue and buffer-pool watermarks reach
 subscribers (#267).
+
+The read-only System registration keeps Ping available when both gNMI write
+modes are off. It leaves the host-changing System methods on their default
+Unimplemented handlers (CUJ-24 and CUJ-33).
