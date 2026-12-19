@@ -8,3 +8,8 @@ denial names the read-only identity rather than starting with an empty user.
 and the patch adds tests for a read-only Set, System.Reboot and a missing-path
 File.Remove. This follows upstream sonic-gnmi commits ab0b91e (map role denials)
 and 482840d (populate the certificate user).
+
+0006 classifies the three per-object watermark tables as keyed in the
+gNMI database clients. This keeps the Redis key separator in Subscribe
+keyspace patterns so updated queue and buffer-pool watermarks reach
+subscribers (#267).
