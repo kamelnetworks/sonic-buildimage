@@ -67,6 +67,22 @@ module sonic-flex_counter {
 
             /* below are in alphabetical order */
 
+            container BUFFER_POOL_OCCUPANCY {
+                description "Read-only polling configuration for current buffer pool occupancy";
+                leaf FLEX_COUNTER_STATUS {
+                    description "Enable or disable buffer pool occupancy polling";
+                    type flex_status;
+                }
+                leaf FLEX_COUNTER_DELAY_STATUS {
+                    description "Delay buffer pool occupancy polling until the system is ready";
+                    type flex_delay_status;
+                }
+                leaf POLL_INTERVAL {
+                    description "Buffer pool occupancy polling interval in milliseconds";
+                    type poll_interval;
+                }
+            }
+
             container BUFFER_POOL_WATERMARK {
                 description "Polling configuration for buffer pool watermark counters";
                 /* BUFFER_POOL_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP */
