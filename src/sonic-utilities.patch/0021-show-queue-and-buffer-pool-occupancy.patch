@@ -1,0 +1,158 @@
+From e678bba84770da4c0044ab2d3313f0c6ff5b6711 Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Mon, 14 Dec 2026 16:00:48 +0100
+Subject: [PATCH] Show the last polled queue and buffer pool occupancy
+
+Co-Authored-By: Codex <noreply@openai.com>
+---
+ show/main.py            | 36 ++++++++++++++++++
+ tests/occupancy_test.py | 83 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 119 insertions(+)
+ create mode 100644 tests/occupancy_test.py
+
+diff --git a/show/main.py b/show/main.py
+index 99fe9c9..53dadbc 100755
+--- a/show/main.py
++++ b/show/main.py
+@@ -800,6 +800,34 @@ def queue():
+     pass
+ 
+ 
++def _show_occupancy(namespace, name_map, stat_name, name_header, interface=None):
++    load_db_config()
++    for ns in multi_asic_util.multi_asic_get_ns_list(namespace):
++        db = SonicV2Connector(namespace=ns)
++        db.connect(db.COUNTERS_DB)
++        names = db.get_all(db.COUNTERS_DB, name_map) or {}
++        rows = []
++        for name in natsorted(names):
++            if interface is not None and name.rpartition(':')[0] != interface:
++                continue
++            value = db.get(db.COUNTERS_DB, f"COUNTERS:{names[name]}", stat_name)
++            rows.append((name, value if value and value.isascii() and value.isdecimal() else "N/A"))
++        if multi_asic.is_multi_asic():
++            click.echo(f"Namespace: {ns}")
++        click.echo(tabulate(rows, [name_header, "Current occupancy (bytes)"]))
++
++
++@queue.command('occupancy')
++@click.argument('interfacename', metavar='[INTERFACE_NAME]', required=False)
++@multi_asic_util.multi_asic_click_option_namespace
++def queue_occupancy(interfacename, namespace):
++    """Show current egress queue occupancy."""
++    if interfacename is not None and clicommon.get_interface_naming_mode() == "alias":
++        interfacename = iface_alias_converter.alias_to_name(interfacename)
++    _show_occupancy(namespace, "COUNTERS_QUEUE_NAME_MAP",
++                    "SAI_QUEUE_STAT_CURR_OCCUPANCY_BYTES", "Queue", interfacename)
++
++
+ # 'counters' subcommand ("show queue counters")
+ @queue.command()
+ @click.argument('interfacename', metavar='[INTERFACE_NAME]', required=False)
+@@ -1137,6 +1165,14 @@ def pwm_pg_shared(namespace, json_output):
+ def buffer_pool():
+     """Show details of the buffer pools"""
+ 
++@buffer_pool.command('occupancy')
++@multi_asic_util.multi_asic_click_option_namespace
++def buffer_pool_occupancy(namespace):
++    """Show current buffer pool occupancy."""
++    _show_occupancy(namespace, "COUNTERS_BUFFER_POOL_NAME_MAP",
++                    "SAI_BUFFER_POOL_STAT_CURR_OCCUPANCY_BYTES", "Pool")
++
++
+ @buffer_pool.command('watermark')
+ @click.option('--namespace',
+               '-n',
+diff --git a/tests/occupancy_test.py b/tests/occupancy_test.py
+new file mode 100644
+index 0000000..b77c046
+--- /dev/null
++++ b/tests/occupancy_test.py
+@@ -0,0 +1,83 @@
++from unittest.mock import Mock, call
++
++import pytest
++from click.testing import CliRunner
++
++import show.main as show
++
++
++@pytest.fixture
++def counters_db(monkeypatch):
++    db = Mock(COUNTERS_DB="COUNTERS_DB")
++    connect = Mock(return_value=db)
++    monkeypatch.setattr(show, "load_db_config", Mock())
++    monkeypatch.setattr(show, "SonicV2Connector", connect)
++    monkeypatch.setattr(show.multi_asic_util, "multi_asic_get_ns_list", Mock(return_value=[""]))
++    monkeypatch.setattr(show.multi_asic, "is_multi_asic", Mock(return_value=False))
++    monkeypatch.setattr(show.clicommon, "get_interface_naming_mode", Mock(return_value="default"))
++    return db, connect
++
++
++def test_queue_occupancy_filters_exact_interface_and_preserves_zero(counters_db):
++    db, connect = counters_db
++    db.get_all.return_value = {"Ethernet8:2": "oid:2", "Ethernet8:1": "oid:1",
++                               "Ethernet80:1": "oid:3"}
++    db.get.side_effect = ("0", None)
++
++    result = CliRunner().invoke(show.cli, ["queue", "occupancy", "Ethernet8"])
++    assert result.exit_code == 0, result.output
++    assert [line.split() for line in result.output.splitlines()[2:]] == [
++        ["Ethernet8:1", "0"], ["Ethernet8:2", "N/A"],
++    ]
++    connect.assert_called_once_with(namespace="")
++    db.connect.assert_called_once_with("COUNTERS_DB")
++    db.get_all.assert_called_once_with("COUNTERS_DB", "COUNTERS_QUEUE_NAME_MAP")
++    assert db.get.call_args_list == [
++        call("COUNTERS_DB", "COUNTERS:oid:1", "SAI_QUEUE_STAT_CURR_OCCUPANCY_BYTES"),
++        call("COUNTERS_DB", "COUNTERS:oid:2", "SAI_QUEUE_STAT_CURR_OCCUPANCY_BYTES"),
++    ]
++
++
++def test_buffer_pool_occupancy_distinguishes_invalid_and_valid_values(counters_db):
++    db, _ = counters_db
++    db.get_all.return_value = {"egress_lossy_pool": "oid:1", "ingress_lossless_pool": "oid:2"}
++    db.get.side_effect = ("-1", "32768")
++
++    result = CliRunner().invoke(show.cli, ["buffer_pool", "occupancy"])
++    assert result.exit_code == 0, result.output
++    assert [line.split() for line in result.output.splitlines()[2:]] == [
++        ["egress_lossy_pool", "N/A"], ["ingress_lossless_pool", "32768"],
++    ]
++    db.get_all.assert_called_once_with("COUNTERS_DB", "COUNTERS_BUFFER_POOL_NAME_MAP")
++    assert db.get.call_args_list == [
++        call("COUNTERS_DB", "COUNTERS:oid:1", "SAI_BUFFER_POOL_STAT_CURR_OCCUPANCY_BYTES"),
++        call("COUNTERS_DB", "COUNTERS:oid:2", "SAI_BUFFER_POOL_STAT_CURR_OCCUPANCY_BYTES"),
++    ]
++
++
++def test_absent_pool_map_prints_no_measurements(counters_db):
++    db, _ = counters_db
++    db.get_all.return_value = None
++
++    result = CliRunner().invoke(show.cli, ["buffer_pool", "occupancy"])
++    assert result.exit_code == 0, result.output
++    assert "Current occupancy (bytes)" in result.output
++    assert len(result.output.splitlines()) == 2
++    db.get.assert_not_called()
++
++
++def test_buffer_pool_occupancy_selects_namespace(counters_db, monkeypatch):
++    db, connect = counters_db
++    db.get_all.return_value = {"ingress_lossless_pool": "oid:2"}
++    db.get.return_value = "0"
++    monkeypatch.setattr(show.multi_asic, "is_multi_asic", Mock(return_value=True))
++    monkeypatch.setattr(show.multi_asic, "get_namespace_list", Mock(return_value=["asic0", "asic1"]))
++    namespace_list = Mock(return_value=["asic1"])
++    monkeypatch.setattr(show.multi_asic_util, "multi_asic_get_ns_list", namespace_list)
++
++    result = CliRunner().invoke(show.cli, ["buffer_pool", "occupancy", "-n", "asic1"])
++    assert result.exit_code == 0, result.output
++    assert "Namespace: asic1" in result.output
++    assert [line.split() for line in result.output.splitlines()[3:]] == [["ingress_lossless_pool", "0"]]
++    namespace_list.assert_called_once_with("asic1")
++    connect.assert_called_once_with(namespace="asic1")
+-- 
+2.52.0
+
