@@ -752,6 +752,42 @@ def test_zebra_source_policy_live_updates(run_cmd):
     run_cmd.assert_not_called()
 
 
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_set_src_only_update_targets_zebra(run_cmd):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    handle = BGPConfigDaemon().bgp_table_handler_common
+    handle('ROUTE_MAP', 'BGP-SRC|10', {'route_operation': 'permit', 'set_src': '192.0.2.1'})
+    run_cmd.reset_mock()
+
+    handle('ROUTE_MAP', 'BGP-SRC|10', {'route_operation': 'permit', 'set_src': '192.0.2.2'})
+
+    run_cmd.assert_called_once_with(
+        'ROUTE_MAP', ['vtysh', '-c', 'configure terminal', '-c', 'route-map BGP-SRC permit 10',
+                      '-c', 'set src 192.0.2.2'], True, ['zebra'], False,
+    )
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.syslog.syslog')
+def test_failed_policy_command_logs_frr_reply(log):
+    import syslog
+    from threading import Lock
+    from frrcfgd.frrcfgd import BgpdClientMgr
+
+    client = BgpdClientMgr.__new__(BgpdClientMgr)
+    client.lock = Lock()
+    command = ['vtysh', '-c', 'configure terminal', '-c', 'route-map BGP-SRC permit 10',
+               '-c', 'set src 192.0.2.2']
+    reply = '% Configuration validation failed'
+    with patch.object(client, '_BgpdClientMgr__proc_command', create=True,
+                      side_effect=[(True, ''), (True, ''), (False, reply), (True, '')]):
+        assert not client.run_vtysh_command('ROUTE_MAP', command, ['zebra'])
+
+    log.assert_any_call(syslog.LOG_ERR, 'FRR rejected ROUTE_MAP policy command: ' + reply)
+
+
 def test_unified_startup_renders_zebra_source_policy_and_numeric_prefix_ranges():
     from pathlib import Path
     from jinja2 import Environment, FileSystemLoader

@@ -304,8 +304,11 @@ class BgpdClientMgr(threading.Thread):
         ret_val = True
         with self.lock:
             for cmd in cmd_list:
-                succ, _ = self.__proc_command(cmd.strip(), daemons)
+                succ, reply = self.__proc_command(cmd.strip(), daemons)
                 if not succ:
+                    if reply and table in ('MAC_ACCESS_LIST', 'ROUTE_MAP', 'ZEBRA_IP_PROTOCOL'):
+                        syslog.syslog(syslog.LOG_ERR, 'FRR rejected %s policy command: %s' %
+                                      (table, reply.strip()))
                     ret_val = False
         return ret_val
     @staticmethod
