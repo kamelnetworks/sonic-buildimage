@@ -164,3 +164,7 @@ the generated fields agree with CONFIG_DB and each affected ASIC port has
 the expected speed and lane set. Explicit predefined configs, layout changes
 and missing or mismatched ASIC ports still use the existing dependency and
 port-recreation path, including the failure handling carried by 0008.
+
+0021 adds read-only queue and buffer pool occupancy commands. They display
+the last polled COUNTERS_DB values in bytes and use N/A for a mapped object
+whose sample is missing or invalid (#267).
