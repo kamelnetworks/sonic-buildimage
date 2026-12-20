@@ -1,0 +1,96 @@
+From 2c14635d238e036cb01594b8868302fd0691f473 Mon Sep 17 00:00:00 2001
+From: Christian Svensson <blue@cmd.nu>
+Date: Mon, 14 Dec 2026 13:44:23 +0100
+Subject: [PATCH] Subscribe to keyed COUNTERS_DB watermark hashes
+
+Watermark Lua scripts store each object under a colon-delimited Redis key. Classify the periodic, user and persistent watermark tables as keyed so both the legacy and native database clients preserve the separator in their keyspace subscriptions.
+
+Co-Authored-By: Codex <noreply@openai.com>
+---
+ sonic_data_client/db_client.go       | 14 +++++++++-----
+ sonic_data_client/mixed_db_client.go |  6 +++---
+ sonic_data_client/virtual_db_test.go |  4 +++-
+ 3 files changed, 15 insertions(+), 9 deletions(-)
+
+diff --git a/sonic_data_client/db_client.go b/sonic_data_client/db_client.go
+index cf2304e..f51b0e6 100644
+--- a/sonic_data_client/db_client.go
++++ b/sonic_data_client/db_client.go
+@@ -541,11 +541,15 @@ func ValToResp(val Value) (*gnmipb.SubscribeResponse, error) {
+ 	}
+ }
+ 
+-// countersDbHasTableKeys returns true if the given COUNTERS_DB table stores
+-// data under per-object keys (e.g. COUNTERS, PORT_PHY_ATTR).  Tables that are
+-// stored as a single hash without sub-keys return false.
++// countersDbHasTableKeys reports whether a COUNTERS_DB table uses per-object
++// keys such as USER_WATERMARKS:oid:0x123 instead of a single hash.
+ func countersDbHasTableKeys(tableName string) bool {
+-	return tableName == "COUNTERS" || tableName == "PORT_PHY_ATTR"
++	switch tableName {
++	case "COUNTERS", "PORT_PHY_ATTR", "PERIODIC_WATERMARKS", "USER_WATERMARKS", "PERSISTENT_WATERMARKS":
++		return true
++	default:
++		return false
++	}
+ }
+ 
+ func GetTableKeySeparator(target string, ns string) (string, error) {
+@@ -1017,7 +1021,7 @@ func TableData2Msi(tblPath *tablePath, useKey bool, op *string, msi *map[string]
+ 
+ 	//Only table name provided
+ 	if tblPath.tableKey == "" {
+-		// tables in COUNTERS_DB other than COUNTERS/PORT_PHY_ATTR don't have keys
++		// COUNTERS_DB name maps and other single hashes have no per-object keys.
+ 		if tblPath.dbName == "COUNTERS_DB" && !countersDbHasTableKeys(tblPath.tableName) {
+ 			pattern = tblPath.tableName
+ 		} else {
+diff --git a/sonic_data_client/mixed_db_client.go b/sonic_data_client/mixed_db_client.go
+index 6ca7fc5..b8708c1 100644
+--- a/sonic_data_client/mixed_db_client.go
++++ b/sonic_data_client/mixed_db_client.go
+@@ -814,7 +814,7 @@ func (c *MixedDbClient) getDbtablePath(path *gnmipb.Path, value *gnmipb.TypedVal
+ 	tblPath.tableName = ""
+ 	if len(stringSlice) > 1 {
+ 		tblPath.tableName = stringSlice[1]
+-		// tables in COUNTERS_DB other than COUNTERS/PORT_PHY_ATTR don't have keys
++		// COUNTERS_DB name maps and other single hashes have no per-object keys.
+ 		// Insert a dummy table key
+ 		if tblPath.dbName == "COUNTERS_DB" && !countersDbHasTableKeys(tblPath.tableName) {
+ 			if len(stringSlice) == 2 {
+@@ -992,7 +992,7 @@ func (c *MixedDbClient) tableData2Msi(tblPath *tablePath, useKey bool, op *strin
+ 		}
+ 	} else if tblPath.tableKey == "" {
+ 		// Only table name provided
+-		// tables in COUNTERS_DB other than COUNTERS/PORT_PHY_ATTR don't have keys
++		// COUNTERS_DB name maps and other single hashes have no per-object keys.
+ 		if tblPath.dbName == "COUNTERS_DB" && !countersDbHasTableKeys(tblPath.tableName) {
+ 			pattern = tblPath.tableName
+ 		} else {
+@@ -1226,7 +1226,7 @@ func (c *MixedDbClient) handleTableData(tblPaths []tablePath) error {
+ 		if tblPath.operation == opRemove {
+ 			//Only table name provided
+ 			if tblPath.tableKey == "" {
+-				// tables in COUNTERS_DB other than COUNTERS/PORT_PHY_ATTR don't have keys
++				// COUNTERS_DB name maps and other single hashes have no per-object keys.
+ 				if tblPath.dbName == "COUNTERS_DB" && !countersDbHasTableKeys(tblPath.tableName) {
+ 					pattern = tblPath.tableName
+ 				} else {
+diff --git a/sonic_data_client/virtual_db_test.go b/sonic_data_client/virtual_db_test.go
+index 3944c72..661d314 100644
+--- a/sonic_data_client/virtual_db_test.go
++++ b/sonic_data_client/virtual_db_test.go
+@@ -50,7 +50,9 @@ func TestCountersDbHasTableKeys(t *testing.T) {
+ 		{"PORT_PHY_ATTR", true},
+ 		{"COUNTERS_PORT_NAME_MAP", false},
+ 		{"RATES", false},
+-		{"PERIODIC_WATERMARKS", false},
++		{"PERIODIC_WATERMARKS", true},
++		{"USER_WATERMARKS", true},
++		{"PERSISTENT_WATERMARKS", true},
+ 		{"ACL_COUNTER_RULE_MAP", false},
+ 		{"", false},
+ 	}
+-- 
+2.52.0
+
