@@ -13,6 +13,7 @@
   * [ASIC SDK health event](#asic-sdk-health-event)
   * [BGP Device Global](#bgp-device-global)
   * [BGP Sessions](#bgp-sessions)
+  * [BGP Link-Local Allow](#bgp-link-local-allow)
   * [BUFFER_PG](#buffer_pg)
   * [Buffer pool](#buffer-pool)
   * [Buffer profile](#buffer-profile)
@@ -597,6 +598,35 @@ form, `vrf_name` accepts a VRF name (e.g. `default`, `Vrf1`) or a VNet name
         "src_address": "10.1.0.32"
      }
   }
+}
+```
+
+### BGP Link-Local Allow
+
+The `BGP_LINK_LOCAL_ALLOW` table permits incoming IPv6 link-local BGP
+(TCP/179) and BFD (UDP/3784 and UDP/4784) through the control-plane ACL.
+Both source and destination must be in `fe80::/10`. Use this table for
+interface peers configured directly in FRR in `split` or `split-unified`
+mode, where the peers may have no `BGP_NEIGHBOR` rows.
+
+Use an Ethernet, PortChannel, VLAN SVI or subinterface name to enable the
+permit for that interface. For a VRF-bound interface, Linux 6.12 can present
+the VRF master to the INPUT chain, so the permit also covers the other
+member interfaces of that VRF. Use the `global` key to enable the permit
+on all non-management ingress. An absent row or `"enabled": "false"`
+adds no permit. An enabled global row still covers interfaces whose
+individual rows are disabled.
+
+```json
+{
+    "BGP_LINK_LOCAL_ALLOW": {
+        "global": {
+            "enabled": "false"
+        },
+        "Vlan3122": {
+            "enabled": "true"
+        }
+    }
 }
 ```
 
