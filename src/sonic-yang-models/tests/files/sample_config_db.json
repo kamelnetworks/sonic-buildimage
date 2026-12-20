@@ -1887,6 +1887,14 @@
                 "status": "enabled"
             }
         },
+        "BGP_LINK_LOCAL_ALLOW": {
+            "global": {
+                "enabled": "false"
+            },
+            "Vlan111": {
+                "enabled": "true"
+            }
+        },
         "BGP_GLOBALS": {
             "default": {
                 "router_id": "5.5.5.5",
