@@ -1646,6 +1646,12 @@ static int fpga_i2c_startup_clear_mux(struct i2c_adapter *adapter, bool optics)
     unsigned char addr = dev_data->pca9548.switch_addr;
     int attempt, ret;
 
+    /* Master 7 has a single fan mux. Its first transfer selects one
+     * channel and deselects the rest in the same control-byte write.
+     */
+    if (!optics && dev_data->pca9548.master_bus == I2C_MASTER_CH_7 && addr == 0x77)
+        return 0;
+
     mutex_lock(&fpga_i2c_master_locks[master]);
     for (attempt = 0; attempt < FPGA_I2C_STARTUP_CLEAR_ATTEMPTS; attempt++) {
         if (attempt)
