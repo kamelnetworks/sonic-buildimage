@@ -1,0 +1,49 @@
+{
+    "BGP_LINK_LOCAL_ALLOW_VALID_KEYS": {
+        "sonic-bgp-link-local-allow:sonic-bgp-link-local-allow": {
+            "BGP_LINK_LOCAL_ALLOW": {
+                "BGP_LINK_LOCAL_ALLOW_LIST": [
+                    {"interface": "global", "enabled": "false"},
+                    {"interface": "Vlan3122", "enabled": "true"},
+                    {"interface": "Ethernet0.10", "enabled": "true"},
+                    {"interface": "Po1.10", "enabled": "true"}
+                ]
+            }
+        }
+    },
+    "BGP_LINK_LOCAL_ALLOW_VRF_NAME": {
+        "sonic-bgp-link-local-allow:sonic-bgp-link-local-allow": {
+            "BGP_LINK_LOCAL_ALLOW": {
+                "BGP_LINK_LOCAL_ALLOW_LIST": [{"interface": "Vrfsvc", "enabled": "true"}]
+            }
+        }
+    },
+    "BGP_LINK_LOCAL_ALLOW_MANAGEMENT_PORT": {
+        "sonic-bgp-link-local-allow:sonic-bgp-link-local-allow": {
+            "BGP_LINK_LOCAL_ALLOW": {
+                "BGP_LINK_LOCAL_ALLOW_LIST": [{"interface": "eth0", "enabled": "true"}]
+            }
+        }
+    },
+    "BGP_LINK_LOCAL_ALLOW_OVERLONG_INTERFACE": {
+        "sonic-bgp-link-local-allow:sonic-bgp-link-local-allow": {
+            "BGP_LINK_LOCAL_ALLOW": {
+                "BGP_LINK_LOCAL_ALLOW_LIST": [{"interface": "Ethernet12345678", "enabled": "true"}]
+            }
+        }
+    },
+    "BGP_LINK_LOCAL_ALLOW_INVALID_ENABLED": {
+        "sonic-bgp-link-local-allow:sonic-bgp-link-local-allow": {
+            "BGP_LINK_LOCAL_ALLOW": {
+                "BGP_LINK_LOCAL_ALLOW_LIST": [{"interface": "global", "enabled": "yes"}]
+            }
+        }
+    },
+    "BGP_LINK_LOCAL_ALLOW_MISSING_ENABLED": {
+        "sonic-bgp-link-local-allow:sonic-bgp-link-local-allow": {
+            "BGP_LINK_LOCAL_ALLOW": {
+                "BGP_LINK_LOCAL_ALLOW_LIST": [{"interface": "global"}]
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+{
+    "BGP_LINK_LOCAL_ALLOW_VALID_KEYS": {
+        "desc": "Accept the global key, a VLAN SVI, and Ethernet and PortChannel subinterfaces"
+    },
+    "BGP_LINK_LOCAL_ALLOW_VRF_NAME": {
+        "desc": "Reject a VRF name as the interface key",
+        "eStrKey": "Pattern",
+        "eStr": ["Vrfsvc"]
+    },
+    "BGP_LINK_LOCAL_ALLOW_MANAGEMENT_PORT": {
+        "desc": "Reject eth0 as the interface key",
+        "eStrKey": "Pattern",
+        "eStr": ["eth0"]
+    },
+    "BGP_LINK_LOCAL_ALLOW_OVERLONG_INTERFACE": {
+        "desc": "Reject a 16-character interface name with an otherwise valid pattern",
+        "eStrKey": "Length"
+    },
+    "BGP_LINK_LOCAL_ALLOW_INVALID_ENABLED": {
+        "desc": "Reject yes as the enabled value",
+        "eStrKey": "InvalidValue",
+        "eStr": ["enabled"]
+    },
+    "BGP_LINK_LOCAL_ALLOW_MISSING_ENABLED": {
+        "desc": "Require an enabled value",
+        "eStrKey": "Mandatory",
+        "eStr": ["enabled"]
+    }
+}

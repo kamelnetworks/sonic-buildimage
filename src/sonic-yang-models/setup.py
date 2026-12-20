@@ -88,6 +88,7 @@ yang_files = [
     'sonic-bgp-device-global.yang',
     'sonic-bgp-global.yang',
     'sonic-bgp-internal-neighbor.yang',
+    'sonic-bgp-link-local-allow.yang',
     'sonic-bgp-monitor.yang',
     'sonic-bgp-neighbor.yang',
     'sonic-bgp-peergroup.yang',
