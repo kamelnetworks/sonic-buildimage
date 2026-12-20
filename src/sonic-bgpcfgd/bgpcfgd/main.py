@@ -29,6 +29,7 @@ from .managers_device_global import DeviceGlobalCfgMgr
 from .managers_chassis_app_db import ChassisAppDbMgr
 from .managers_bfd import BfdMgr
 from .managers_vrf import VRFMgr
+from .managers_vrf_vni import VrfVniMgr
 from .managers_srv6 import SRv6Mgr
 from .managers_prefix_list import PrefixListMgr
 from .managers_as_path import AsPathMgr
@@ -120,6 +121,8 @@ def do_work():
         AggregateAddressMgr(common_objs, "CONFIG_DB", BGP_AGGREGATE_ADDRESS_TABLE_NAME),
         # VRF Manager
         VRFMgr(common_objs, "APPL_DB", "VRF_TABLE"),
+        # VRF L3VNI Manager
+        VrfVniMgr(common_objs, "CONFIG_DB", "VRF"),
         # SRv6 Manager
         SRv6Mgr(common_objs, "CONFIG_DB", "SRV6_MY_SIDS"),
         SRv6Mgr(common_objs, "CONFIG_DB", "SRV6_MY_LOCATORS"),
