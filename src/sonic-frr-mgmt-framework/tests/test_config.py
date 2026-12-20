@@ -733,10 +733,11 @@ def test_zebra_source_policy_live_updates(run_cmd):
     handle = daemon.bgp_table_handler_common
     handle('ROUTE_MAP', 'BGP-SRC|10', {'route_operation': 'permit', 'set_src': '192.0.2.1'})
     assert run_cmd.call_args.args[1][-1] == 'set src 192.0.2.1'
-    assert run_cmd.call_args.args[3] == ['zebra']
+    assert run_cmd.call_args.args[3] == ['mgmtd']
     handle('ZEBRA_IP_PROTOCOL', 'ipv4|bgp', {'route_map': 'BGP-SRC'})
     assert run_cmd.call_args.args[1][-1] == 'ip protocol bgp route-map BGP-SRC'
-    assert BgpdClientMgr.TABLE_DAEMON['ZEBRA_IP_PROTOCOL'] == ['zebra']
+    assert BgpdClientMgr.TABLE_DAEMON['ZEBRA_IP_PROTOCOL'] == ['mgmtd']
+    assert BgpdClientMgr.TABLE_DAEMON['ROUTE_MAP'] == ['mgmtd', 'bgpd', 'ospfd']
     handle('ZEBRA_IP_PROTOCOL', 'ipv4|bgp', {'route_map': 'BGP-OTHER'})
     assert run_cmd.call_args.args[1][-1] == 'ip protocol bgp route-map BGP-OTHER'
     handle('ZEBRA_IP_PROTOCOL', 'ipv4|bgp', None)
@@ -754,7 +755,7 @@ def test_zebra_source_policy_live_updates(run_cmd):
 
 @patch.dict('sys.modules', **mockmapping)
 @patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
-def test_set_src_only_update_targets_zebra(run_cmd):
+def test_set_src_only_update_targets_mgmtd(run_cmd):
     from frrcfgd.frrcfgd import BGPConfigDaemon
 
     handle = BGPConfigDaemon().bgp_table_handler_common
@@ -765,8 +766,44 @@ def test_set_src_only_update_targets_zebra(run_cmd):
 
     run_cmd.assert_called_once_with(
         'ROUTE_MAP', ['vtysh', '-c', 'configure terminal', '-c', 'route-map BGP-SRC permit 10',
-                      '-c', 'set src 192.0.2.2'], True, ['zebra'], False,
+                      '-c', 'set src 192.0.2.2'], True, ['mgmtd'], False,
     )
+
+
+@pytest.mark.parametrize(('family', 'cli_family', 'first', 'second'), [
+    ('ipv4', 'ip', '192.0.2.1', '192.0.2.2'),
+    ('ipv6', 'ipv6', '2001:db8::1', '2001:db8::2'),
+])
+@patch.dict('sys.modules', **mockmapping)
+def test_live_zebra_policy_uses_mgmtd_socket(family, cli_family, first, second):
+    from threading import Lock
+    from unittest.mock import call
+    from frrcfgd import frrcfgd
+
+    client = frrcfgd.BgpdClientMgr.__new__(frrcfgd.BgpdClientMgr)
+    client.lock = Lock()
+    agent = frrcfgd.BGPConfigDaemon()
+    handle = agent.bgp_table_handler_common
+    route_map_key = 'BGP-SRC|10'
+    protocol_key = family + '|bgp'
+    agent.route_map['BGP-SRC'] = {'10': 'permit'}
+    agent.table_data_cache['ROUTE_MAP&&' + route_map_key] = {
+        'route_operation': 'permit', 'set_src': first,
+    }
+    agent.table_data_cache['ZEBRA_IP_PROTOCOL&&' + protocol_key] = {'route_map': 'BGP-SRC'}
+
+    with patch.object(frrcfgd, 'bgpd_client', client), \
+            patch.object(client, '_BgpdClientMgr__proc_command', return_value=(True, '')) as send:
+        handle('ROUTE_MAP', route_map_key, {'route_operation': 'permit', 'set_src': second})
+        handle('ZEBRA_IP_PROTOCOL', protocol_key, None)
+        handle('ZEBRA_IP_PROTOCOL', protocol_key, {'route_map': 'BGP-SRC'})
+        handle('ROUTE_MAP', route_map_key, {'route_operation': 'permit'})
+
+    args = [('configure terminal', 'route-map BGP-SRC permit 10', 'set src ' + second, 'end'),
+            ('configure terminal', 'no ' + cli_family + ' protocol bgp', 'end'),
+            ('configure terminal', cli_family + ' protocol bgp route-map BGP-SRC', 'end'),
+            ('configure terminal', 'route-map BGP-SRC permit 10', 'no set src ' + second, 'end')]
+    assert send.call_args_list == [call(cmd, ['mgmtd']) for batch in args for cmd in batch]
 
 
 @patch.dict('sys.modules', **mockmapping)
@@ -783,7 +820,7 @@ def test_failed_policy_command_logs_frr_reply(log):
     reply = '% Configuration validation failed'
     with patch.object(client, '_BgpdClientMgr__proc_command', create=True,
                       side_effect=[(True, ''), (True, ''), (False, reply), (True, '')]):
-        assert not client.run_vtysh_command('ROUTE_MAP', command, ['zebra'])
+        assert not client.run_vtysh_command('ROUTE_MAP', command, ['mgmtd'])
 
     log.assert_any_call(syslog.LOG_ERR, 'FRR rejected ROUTE_MAP policy command: ' + reply)
 
