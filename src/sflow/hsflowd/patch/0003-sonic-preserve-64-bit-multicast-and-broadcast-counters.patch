@@ -1,0 +1,24 @@
+diff --git a/src/Linux/mod_sonic.c b/src/Linux/mod_sonic.c
+--- a/src/Linux/mod_sonic.c
++++ b/src/Linux/mod_sonic.c
+@@ -1712,16 +1712,16 @@
+ 	    prt->ctrs.bytes_out = db_getU64(c_val);
+ 
+ 	  if(my_strequal(c_name->str, HSP_SONIC_FIELD_IFIN_MCASTS))
+-	    prt->et_ctrs.mcasts_in = db_getU32(c_val);
++	    prt->et_ctrs.mcasts_in = db_getU64(c_val);
+ 	  if(my_strequal(c_name->str, HSP_SONIC_FIELD_IFIN_BCASTS))
+-	    prt->et_ctrs.bcasts_in = db_getU32(c_val);
++	    prt->et_ctrs.bcasts_in = db_getU64(c_val);
+ 	  if(my_strequal(c_name->str, HSP_SONIC_FIELD_IFIN_UNKNOWNS))
+ 	    prt->et_ctrs.unknown_in = db_getU32(c_val);
+ 
+ 	  if(my_strequal(c_name->str, HSP_SONIC_FIELD_IFOUT_MCASTS))
+-	    prt->et_ctrs.mcasts_out = db_getU32(c_val);
++	    prt->et_ctrs.mcasts_out = db_getU64(c_val);
+ 	  if(my_strequal(c_name->str, HSP_SONIC_FIELD_IFOUT_BCASTS))
+-	    prt->et_ctrs.bcasts_out = db_getU32(c_val);
++	    prt->et_ctrs.bcasts_out = db_getU64(c_val);
+ 
+ 	  prt->et_ctrs.operStatus = prt->operUp;
+ 	  prt->et_ctrs.adminStatus = prt->adminUp;
