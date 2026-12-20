@@ -920,3 +920,54 @@ def test_unified_startup_renders_zebra_source_policy_and_numeric_prefix_ranges()
         statement = lines.index('route-map {} permit 10'.format(name))
         assert lines[statement + 1] == 'set src ' + source
         assert lines.index('{} protocol bgp route-map {}'.format(af, name)) > statement
+
+
+@patch.dict('sys.modules', **mockmapping)
+def test_vrf_vni_live_commands_go_to_mgmtd():
+    """#360/#362: 'vrf <name> / vni <n>' is zebra config owned by mgmtd in
+    this FRR. The zebra VTY answers 'Unknown command', so a live L3VNI mapping
+    sent there never reached zebra. Every line must go to mgmtd."""
+    from frrcfgd.frrcfgd import BgpdClientMgr
+    assert BgpdClientMgr.TABLE_DAEMON['VRF'] == ['mgmtd']
+
+    client = BgpdClientMgr.__new__(BgpdClientMgr)
+    client.lock = MagicMock()
+    sent = []
+    client._BgpdClientMgr__proc_command = lambda cmd, daemons: (sent.append((cmd, daemons)) or (True, None))
+    assert client.run_vtysh_command(
+        'VRF', ['vtysh', '-c', 'configure terminal', '-c', 'vrf Vrf349', '-c', 'vni 19492'], None)
+    assert sent == [
+        ('configure terminal', ['mgmtd']),
+        ('vrf Vrf349', ['mgmtd']),
+        ('vni 19492', ['mgmtd']),
+        ('end', ['mgmtd']),
+    ]
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_vrf_vni_handler_add_change_clear_delete(run_cmd):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+    daemon = BGPConfigDaemon()
+    daemon.vrf_vni_map = {}
+
+    def last_cmd():
+        assert run_cmd.call_count == 1
+        table, command = run_cmd.call_args.args[:2]
+        run_cmd.reset_mock()
+        assert table == 'VRF'
+        return command[1:]
+
+    base = ['-c', 'configure terminal', '-c', 'vrf Vrf349']
+    daemon.vrf_handler('VRF', 'Vrf349', {'vni': '19492'})
+    assert last_cmd() == base + ['-c', 'vni 19492']
+    daemon.vrf_handler('VRF', 'Vrf349', {'vni': '19493'})
+    assert last_cmd() == base + ['-c', 'vni 19493']
+    # 'config vrf del_vrf_vni_map' writes vni 0.
+    daemon.vrf_handler('VRF', 'Vrf349', {'vni': '0'})
+    assert last_cmd() == base + ['-c', 'no vni 19493']
+    daemon.vrf_handler('VRF', 'Vrf349', {'vni': '19492'})
+    run_cmd.reset_mock()
+    daemon.vrf_handler('VRF', 'Vrf349', {})
+    assert last_cmd() == base + ['-c', 'no vni 19492']
+    assert daemon.vrf_vni_map == {}

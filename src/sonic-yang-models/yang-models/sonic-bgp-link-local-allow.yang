@@ -1,0 +1,44 @@
+module sonic-bgp-link-local-allow {
+    yang-version 1.1;
+
+    namespace "http://github.com/sonic-net/sonic-bgp-link-local-allow";
+    prefix bgp-link-local-allow;
+
+    description
+        "Control-plane ACL opt-in for IPv6 link-local BGP and BFD peers,
+         including peers defined only in FRR configuration.";
+
+    revision 2026-12-20 {
+        description "Initial revision.";
+    }
+
+    container sonic-bgp-link-local-allow {
+        container BGP_LINK_LOCAL_ALLOW {
+            list BGP_LINK_LOCAL_ALLOW_LIST {
+                key "interface";
+
+                leaf interface {
+                    type string {
+                        length "1..15";
+                        pattern 'global|(Ethernet|PortChannel|Vlan)[0-9]+|(Ethernet|Eth|PortChannel|Po)[0-9]+\.[0-9]+';
+                    }
+                    description
+                        "An Ethernet, PortChannel, VLAN SVI or subinterface name,
+                         or 'global' for all non-management ingress. When IPv6
+                         INPUT sees a VRF master, the permit covers members of
+                         the interface's configured VRF.";
+                }
+
+                leaf enabled {
+                    type boolean;
+                    mandatory true;
+                    description
+                        "Permit IPv6 link-local traffic (source and destination
+                         fe80::/10) to TCP port 179 and UDP ports 3784 and 4784.
+                         A false or absent entry adds no permit. An enabled global
+                         entry is independent of per-interface entries.";
+                }
+            }
+        }
+    }
+}

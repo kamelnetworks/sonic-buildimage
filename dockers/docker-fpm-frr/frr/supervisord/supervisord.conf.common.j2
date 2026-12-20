@@ -68,7 +68,12 @@ dependent_startup=true
 dependent_startup_wait_for=zsocket:exited
 {% endif %}
 
-{% if DEVICE_METADATA is defined and DEVICE_METADATA.localhost.frr_mgmt_framework_config is defined and DEVICE_METADATA.localhost.frr_mgmt_framework_config == "true" %}
+{# bfdd runs in every routing config mode. bgpd and staticd ask it for BFD
+   sessions ("neighbor X bfd", "ip route ... bfd"), and frr.conf may carry a
+   "bfd" block in split / split-unified mode. Without bfdd those sessions
+   stay down. When idle, bfdd sends no packets. Opening the BFD ports in the
+   control-plane ACL is separate: caclmgrd opens them for BGP_NEIGHBOR and
+   BGP_LINK_LOCAL_ALLOW interfaces. #}
 [program:bfdd]
 command=/usr/lib/frr/bfdd -P 0
 priority={{ _pbase }}
@@ -83,7 +88,6 @@ stderr_syslog=true
 {% if _dep %}
 dependent_startup=true
 dependent_startup_wait_for=zebra:running
-{% endif %}
 {% endif %}
 
 [program:bgpd]

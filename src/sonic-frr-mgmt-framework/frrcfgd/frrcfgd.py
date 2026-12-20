@@ -102,6 +102,7 @@ class BgpdClientMgr(threading.Thread):
             'ROUTE_REDISTRIBUTE': ['bgpd'],
             'BGP_GLOBALS_AF_AGGREGATE_ADDR': ['bgpd'],
             'BGP_GLOBALS_AF_NETWORK': ['bgpd'],
+            # 'vrf <name> / vni <n>' is zebra config served by mgmtd; the zebra VTY rejects it.
             'VRF': ['mgmtd'],
             'BGP_GLOBALS_EVPN_VNI': ['bgpd'],
             'BGP_GLOBALS_EVPN_RT': ['bgpd'],
