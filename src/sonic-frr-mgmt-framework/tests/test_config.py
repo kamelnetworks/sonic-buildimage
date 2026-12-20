@@ -806,6 +806,59 @@ def test_live_zebra_policy_uses_mgmtd_socket(family, cli_family, first, second):
     assert send.call_args_list == [call(cmd, ['mgmtd']) for batch in args for cmd in batch]
 
 
+@pytest.mark.parametrize(('family', 'cli_family', 'prefix', 'expected_daemons'), [
+    ('ipv4', 'ip', '192.0.2.0/24', ['mgmtd', 'bgpd', 'ospfd', 'pimd']),
+    ('ipv6', 'ipv6', '2001:db8::/64', ['bgpd', 'mgmtd']),
+])
+@patch.dict('sys.modules', **mockmapping)
+def test_live_prefix_list_uses_mgmtd_socket(family, cli_family, prefix, expected_daemons):
+    from threading import Lock
+    from unittest.mock import call
+    from frrcfgd import frrcfgd
+
+    client = frrcfgd.BgpdClientMgr.__new__(frrcfgd.BgpdClientMgr)
+    client.lock = Lock()
+    handle = frrcfgd.BGPConfigDaemon().bgp_table_handler_common
+    key = f'ZEBRA-MATCH|10|{prefix}|exact'
+    command = f'{cli_family} prefix-list ZEBRA-MATCH seq 10'
+
+    with patch.object(frrcfgd, 'bgpd_client', client), \
+            patch.object(client, '_BgpdClientMgr__proc_command', return_value=(True, '')) as send:
+        handle('PREFIX_SET', 'ZEBRA-MATCH', {'mode': family})
+        handle('PREFIX', key, {'action': 'permit'})
+        handle('PREFIX', key, {'action': 'deny'})
+        handle('PREFIX', key, None)
+
+    assert send.call_args_list == [
+        call(cmd, expected_daemons)
+        for change in (f'{command} permit {prefix}', f'no {command} permit {prefix}',
+                       f'{command} deny {prefix}', f'no {command} deny {prefix}')
+        for cmd in ('configure terminal', change, 'end')
+    ]
+
+
+@patch.dict('sys.modules', **mockmapping)
+def test_live_vrf_vni_uses_mgmtd_socket():
+    from threading import Lock
+    from unittest.mock import call
+    from frrcfgd import frrcfgd
+
+    client = frrcfgd.BgpdClientMgr.__new__(frrcfgd.BgpdClientMgr)
+    client.lock = Lock()
+    handle = frrcfgd.BGPConfigDaemon().vrf_handler
+
+    with patch.object(frrcfgd, 'bgpd_client', client), \
+            patch.object(client, '_BgpdClientMgr__proc_command', return_value=(True, '')) as send:
+        handle('VRF', 'VrfTest', {'vni': '10490'})
+        handle('VRF', 'VrfTest', None)
+
+    assert send.call_args_list == [
+        call(cmd, ['mgmtd'])
+        for change in ('vni 10490', 'no vni 10490')
+        for cmd in ('configure terminal', 'vrf VrfTest', change, 'end')
+    ]
+
+
 @patch.dict('sys.modules', **mockmapping)
 @patch('frrcfgd.frrcfgd.syslog.syslog')
 def test_failed_policy_command_logs_frr_reply(log):

@@ -89,7 +89,7 @@ class BgpdClientMgr(threading.Thread):
             # Zebra's northbound policy configuration is served by mgmtd.
             'ROUTE_MAP': ['mgmtd', 'bgpd', 'ospfd'],
             'ZEBRA_IP_PROTOCOL': ['mgmtd'],
-            'PREFIX': ['zebra', 'bgpd', 'ospfd', 'pimd'],
+            'PREFIX': ['mgmtd', 'bgpd', 'ospfd', 'pimd'],
             'BGP_PEER_GROUP': ['bgpd'],
             'BGP_NEIGHBOR': ['bgpd'],
             'BGP_PEER_GROUP_AF': ['bgpd'],
@@ -102,7 +102,7 @@ class BgpdClientMgr(threading.Thread):
             'ROUTE_REDISTRIBUTE': ['bgpd'],
             'BGP_GLOBALS_AF_AGGREGATE_ADDR': ['bgpd'],
             'BGP_GLOBALS_AF_NETWORK': ['bgpd'],
-            'VRF': ['zebra'],
+            'VRF': ['mgmtd'],
             'BGP_GLOBALS_EVPN_VNI': ['bgpd'],
             'BGP_GLOBALS_EVPN_RT': ['bgpd'],
             'BGP_GLOBALS_EVPN_VNI_RT': ['bgpd'],
@@ -3193,7 +3193,7 @@ class BGPConfigDaemon:
                         # use table daemons setting
                         daemons = None
                     else:
-                        daemons = ['bgpd', 'zebra']
+                        daemons = ['bgpd', 'mgmtd']
                     if pfx_action.op == CachedDataWithOp.OP_DELETE or pfx_action.op == CachedDataWithOp.OP_UPDATE:
                         del_pfx, pfx_idx = self.prefix_set_list[pfx_set_name].get_prefix(ip_pfx, len_range,
                                                                                          pfx_action.data, seq)
