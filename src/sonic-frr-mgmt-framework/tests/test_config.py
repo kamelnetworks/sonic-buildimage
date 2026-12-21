@@ -923,6 +923,62 @@ def test_unified_startup_renders_zebra_source_policy_and_numeric_prefix_ranges()
 
 
 @patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_prefix_set_and_prefix_in_same_handler_pass(run_cmd):
+    """#371: A config-load batch must install both the set and its entries."""
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    daemon = BGPConfigDaemon()
+    daemon.config_db.serialize_key.side_effect = (
+        lambda key: '|'.join(key) if isinstance(key, tuple) else key)
+
+    # The pipelined CONFIG_DB writer used by `config load` can publish
+    # PREFIX before PREFIX_SET; this order is not JSON member order.
+    daemon.bgp_table_handler_common(
+        'PREFIX', 'ZEBRA-MATCH|10|192.0.2.0/24|24..32',
+        {'action': 'permit'})
+    daemon.bgp_table_handler_common(
+        'PREFIX_SET', 'ZEBRA-MATCH', {'mode': 'ipv4'})
+
+    assert run_cmd.call_args_list == [
+        (('PREFIX', [
+            'vtysh', '-c', 'configure terminal', '-c',
+            'ip prefix-list ZEBRA-MATCH seq 10 permit 192.0.2.0/24 le 32',
+        ], True, None),),
+    ]
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_prefix_delete_then_add_is_programmed(run_cmd):
+    """#371: Both replacement orders leave only the new range in the cache."""
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    old_key = 'ZEBRA-MATCH|2001:db8::/64|80..120'
+    new_key = 'ZEBRA-MATCH|2001:db8::/64|70..100'
+    for add_first in (False, True):
+        daemon = BGPConfigDaemon()
+        daemon.config_db.serialize_key.side_effect = (
+            lambda key: '|'.join(key) if isinstance(key, tuple) else key)
+        handle = daemon.bgp_table_handler_common
+        handle('PREFIX_SET', 'ZEBRA-MATCH', {'mode': 'ipv6'})
+        handle('PREFIX', old_key, {'action': 'permit'})
+
+        run_cmd.reset_mock()
+        if add_first:
+            handle('PREFIX', new_key, {'action': 'permit'})
+            handle('PREFIX', old_key, None)
+        else:
+            handle('PREFIX', old_key, None)
+            handle('PREFIX', new_key, {'action': 'permit'})
+
+        assert [str(prefix)
+                for prefix in daemon.prefix_set_list['ZEBRA-MATCH']] == [
+                    'permit 2001:db8::/64 ge 70 le 100'
+                ]
+
+
+@patch.dict('sys.modules', **mockmapping)
 def test_vrf_vni_live_commands_go_to_mgmtd():
     """#360/#362: 'vrf <name> / vni <n>' is zebra config owned by mgmtd in
     this FRR. The zebra VTY answers 'Unknown command', so a live L3VNI mapping
