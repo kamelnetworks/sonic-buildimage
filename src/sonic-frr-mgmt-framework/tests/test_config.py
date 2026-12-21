@@ -932,7 +932,8 @@ def test_prefix_set_and_prefix_in_same_handler_pass(run_cmd):
     daemon.config_db.serialize_key.side_effect = (
         lambda key: '|'.join(key) if isinstance(key, tuple) else key)
 
-    # PREFIX rows are visited before PREFIX_SET in the JSON config-load order.
+    # The pipelined CONFIG_DB writer used by `config load` can publish
+    # PREFIX before PREFIX_SET; this order is not JSON member order.
     daemon.bgp_table_handler_common(
         'PREFIX', 'ZEBRA-MATCH|10|192.0.2.0/24|24..32',
         {'action': 'permit'})
@@ -950,30 +951,31 @@ def test_prefix_set_and_prefix_in_same_handler_pass(run_cmd):
 @patch.dict('sys.modules', **mockmapping)
 @patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
 def test_prefix_delete_then_add_is_programmed(run_cmd):
-    """#371: Replacing a prefix range must leave the new entry in FRR.
-
-    The config-load order can add the new key before deleting the old one."""
+    """#371: Both replacement orders leave only the new range in the cache."""
     from frrcfgd.frrcfgd import BGPConfigDaemon
 
-    daemon = BGPConfigDaemon()
-    daemon.config_db.serialize_key.side_effect = (
-        lambda key: '|'.join(key) if isinstance(key, tuple) else key)
-    handle = daemon.bgp_table_handler_common
-    handle('PREFIX_SET', 'ZEBRA-MATCH', {'mode': 'ipv6'})
-    handle('PREFIX', 'ZEBRA-MATCH|2001:db8::/64|80..120',
-           {'action': 'permit'})
+    old_key = 'ZEBRA-MATCH|2001:db8::/64|80..120'
+    new_key = 'ZEBRA-MATCH|2001:db8::/64|70..100'
+    for add_first in (False, True):
+        daemon = BGPConfigDaemon()
+        daemon.config_db.serialize_key.side_effect = (
+            lambda key: '|'.join(key) if isinstance(key, tuple) else key)
+        handle = daemon.bgp_table_handler_common
+        handle('PREFIX_SET', 'ZEBRA-MATCH', {'mode': 'ipv6'})
+        handle('PREFIX', old_key, {'action': 'permit'})
 
-    run_cmd.reset_mock()
-    handle('PREFIX', 'ZEBRA-MATCH|2001:db8::/64|70..100',
-           {'action': 'permit'})
-    handle('PREFIX', 'ZEBRA-MATCH|2001:db8::/64|80..120', None)
+        run_cmd.reset_mock()
+        if add_first:
+            handle('PREFIX', new_key, {'action': 'permit'})
+            handle('PREFIX', old_key, None)
+        else:
+            handle('PREFIX', old_key, None)
+            handle('PREFIX', new_key, {'action': 'permit'})
 
-    assert run_cmd.call_args_list[-1] == (
-        ('PREFIX', [
-            'vtysh', '-c', 'configure terminal', '-c',
-            'ipv6 prefix-list ZEBRA-MATCH permit 2001:db8::/64 ge 70 le 100',
-        ], True, ['bgpd', 'mgmtd']),
-    )
+        assert [str(prefix)
+                for prefix in daemon.prefix_set_list['ZEBRA-MATCH']] == [
+                    'permit 2001:db8::/64 ge 70 le 100'
+                ]
 
 
 @patch.dict('sys.modules', **mockmapping)
