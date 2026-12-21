@@ -1,23 +1,56 @@
-From e678bba84770da4c0044ab2d3313f0c6ff5b6711 Mon Sep 17 00:00:00 2001
+From cfc6068bb9d7b4ed46f8bb3733292ead743c3ced Mon Sep 17 00:00:00 2001
 From: Christian Svensson <blue@cmd.nu>
 Date: Mon, 14 Dec 2026 16:00:48 +0100
 Subject: [PATCH] Show the last polled queue and buffer pool occupancy
 
 Co-Authored-By: Codex <noreply@openai.com>
 ---
- show/main.py            | 36 ++++++++++++++++++
- tests/occupancy_test.py | 83 +++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 119 insertions(+)
+ counterpoll/main.py       |  6 +++
+ show/main.py              | 36 +++++++++++++++++
+ tests/counterpoll_test.py | 16 ++++++++
+ tests/occupancy_test.py   | 83 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 141 insertions(+)
  create mode 100644 tests/occupancy_test.py
 
+diff --git a/counterpoll/main.py b/counterpoll/main.py
+index a3c5e22..9fc1a76 100755
+--- a/counterpoll/main.py
++++ b/counterpoll/main.py
+@@ -11,6 +11,7 @@ from swsscommon.swsscommon import CFG_FLEX_COUNTER_TABLE_NAME as CFG_FLEX_COUNTE
+ log = logger.Logger("counterpoll")
+
+ BUFFER_POOL_WATERMARK = "BUFFER_POOL_WATERMARK"
++BUFFER_POOL_OCCUPANCY = "BUFFER_POOL_OCCUPANCY"
+ PORT_BUFFER_DROP = "PORT_BUFFER_DROP"
+ PORT_PHY_ATTR = "PORT_PHY_ATTR"
+ PG_DROP = "PG_DROP"
+@@ -870,6 +871,7 @@ def show(namespace):
+     pg_wm_info = configdb.get_entry('FLEX_COUNTER_TABLE', 'PG_WATERMARK')
+     pg_drop_info = configdb.get_entry('FLEX_COUNTER_TABLE', PG_DROP)
+     buffer_pool_wm_info = configdb.get_entry('FLEX_COUNTER_TABLE', BUFFER_POOL_WATERMARK)
++    buffer_pool_occupancy_info = configdb.get_entry('FLEX_COUNTER_TABLE', BUFFER_POOL_OCCUPANCY)
+     acl_info = configdb.get_entry('FLEX_COUNTER_TABLE', ACL)
+     tunnel_info = configdb.get_entry('FLEX_COUNTER_TABLE', 'TUNNEL')
+     trap_info = configdb.get_entry('FLEX_COUNTER_TABLE', 'FLOW_CNT_TRAP')
+@@ -904,6 +906,10 @@ def show(namespace):
+         data.append(['PG_DROP_STAT', pg_drop_info.get("POLL_INTERVAL", DEFLT_10_SEC), pg_drop_info.get("FLEX_COUNTER_STATUS", DISABLE)])
+     if buffer_pool_wm_info:
+         data.append(["BUFFER_POOL_WATERMARK_STAT", buffer_pool_wm_info.get("POLL_INTERVAL", DEFLT_60_SEC), buffer_pool_wm_info.get("FLEX_COUNTER_STATUS", DISABLE)])
++    if buffer_pool_occupancy_info:
++        data.append([BUFFER_POOL_OCCUPANCY,
++                     buffer_pool_occupancy_info.get("POLL_INTERVAL", DEFLT_10_SEC),
++                     buffer_pool_occupancy_info.get("FLEX_COUNTER_STATUS", DISABLE)])
+     if acl_info:
+         data.append([ACL, acl_info.get("POLL_INTERVAL", DEFLT_10_SEC), acl_info.get("FLEX_COUNTER_STATUS", DISABLE)])
+     if tunnel_info:
 diff --git a/show/main.py b/show/main.py
-index 99fe9c9..53dadbc 100755
+index a3f84b9..5f98d4e 100755
 --- a/show/main.py
 +++ b/show/main.py
 @@ -800,6 +800,34 @@ def queue():
      pass
- 
- 
+
+
 +def _show_occupancy(namespace, name_map, stat_name, name_header, interface=None):
 +    load_db_config()
 +    for ns in multi_asic_util.multi_asic_get_ns_list(namespace):
@@ -52,7 +85,7 @@ index 99fe9c9..53dadbc 100755
 @@ -1137,6 +1165,14 @@ def pwm_pg_shared(namespace, json_output):
  def buffer_pool():
      """Show details of the buffer pools"""
- 
+
 +@buffer_pool.command('occupancy')
 +@multi_asic_util.multi_asic_click_option_namespace
 +def buffer_pool_occupancy(namespace):
@@ -64,6 +97,33 @@ index 99fe9c9..53dadbc 100755
  @buffer_pool.command('watermark')
  @click.option('--namespace',
                '-n',
+diff --git a/tests/counterpoll_test.py b/tests/counterpoll_test.py
+index 4a3d1f5..c58ff1b 100644
+--- a/tests/counterpoll_test.py
++++ b/tests/counterpoll_test.py
+@@ -74,6 +74,22 @@ class TestCounterpoll(object):
+         print(result.output)
+         assert result.output == expected_counterpoll_show
+
++    @pytest.mark.parametrize("status", ["enable", "disable"])
++    def test_show_buffer_pool_occupancy(self, status):
++        configdb = mock.Mock()
++        configdb.get_entry.side_effect = lambda table, key: (
++            {"POLL_INTERVAL": "2300", "FLEX_COUNTER_STATUS": status}
++            if (table, key) == ("FLEX_COUNTER_TABLE", "BUFFER_POOL_OCCUPANCY") else {}
++        )
++        with mock.patch("counterpoll.main.connect_to_db", return_value=configdb), \
++                mock.patch("counterpoll.main.is_dpu", return_value=False):
++            result = CliRunner().invoke(counterpoll.cli.commands["show"])
++
++        assert result.exit_code == 0, result.output
++        rows = [line.split() for line in result.output.splitlines()
++                if line.startswith("BUFFER_POOL_OCCUPANCY")]
++        assert rows == [["BUFFER_POOL_OCCUPANCY", "2300", status]]
++
+     @mock.patch('counterpoll.main.device_info.get_platform_info')
+     def test_show_dpu(self, mock_get_platform_info):
+         mock_get_platform_info.return_value = {'switch_type': 'dpu'}
 diff --git a/tests/occupancy_test.py b/tests/occupancy_test.py
 new file mode 100644
 index 0000000..b77c046
@@ -153,6 +213,3 @@ index 0000000..b77c046
 +    assert [line.split() for line in result.output.splitlines()[3:]] == [["ingress_lossless_pool", "0"]]
 +    namespace_list.assert_called_once_with("asic1")
 +    connect.assert_called_once_with(namespace="asic1")
--- 
-2.52.0
-
