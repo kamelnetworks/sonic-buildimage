@@ -1,0 +1,37 @@
+diff --git a/unittest/syncd/TestVirtualOidTranslator.cpp b/unittest/syncd/TestVirtualOidTranslator.cpp
+index cd43feb..3d9eea2 100644
+--- a/unittest/syncd/TestVirtualOidTranslator.cpp
++++ b/unittest/syncd/TestVirtualOidTranslator.cpp
+@@ -286,3 +286,32 @@ TEST(VirtualOidTranslator, translateRidsToVidsDisabledRedisClient)
+ 
+     sai->apiUninitialize();
+ }
++
++TEST(VirtualOidTranslator, translatesTamIntReportExtension)
++{
++    const sai_attr_id_t extension = SAI_TAM_INT_ATTR_EXTENSIONS_REPORT_ID;
++    const auto *meta = sai_metadata_get_attr_metadata_by_attr_id_name(
++            "SAI_TAM_INT_ATTR_EXTENSIONS_REPORT_ID");
++    ASSERT_NE(meta, nullptr);
++    EXPECT_EQ(extension, 0x20000000);
++    EXPECT_EQ(meta, sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_TAM_INT, extension));
++    EXPECT_EQ(meta->attrvaluetype, SAI_ATTR_VALUE_TYPE_OBJECT_ID);
++    EXPECT_EQ(meta->flags, SAI_ATTR_FLAGS_CREATE_AND_SET);
++    ASSERT_EQ(meta->allowedobjecttypeslength, 1u);
++    EXPECT_EQ(meta->allowedobjecttypes[0], SAI_OBJECT_TYPE_TAM_REPORT);
++
++    const sai_object_id_t reportVid = 0x21000000000000aaULL;
++    const sai_object_id_t reportRid = 0x21000000aaULL;
++    VirtualOidTranslator translator(std::make_shared<DisabledRedisClient>(), nullptr, nullptr);
++    translator.insertRidAndVid(reportRid, reportVid);
++
++    sai_attribute_t attrs[2]{};
++    attrs[0].id = SAI_TAM_INT_ATTR_REPORT_ID;
++    attrs[0].value.oid = reportVid;
++    attrs[1].id = extension;
++    attrs[1].value.oid = reportVid;
++
++    translator.translateVidToRid(SAI_OBJECT_TYPE_TAM_INT, 2, attrs);
++    EXPECT_EQ(attrs[0].value.oid, reportRid);
++    EXPECT_EQ(attrs[1].value.oid, reportRid);
++}
