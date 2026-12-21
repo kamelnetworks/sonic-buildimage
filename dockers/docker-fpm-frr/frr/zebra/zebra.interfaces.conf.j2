@@ -8,6 +8,17 @@ exit
 !
 {%   endfor %}
 {%  endif %}
+{#  L3VNI of a VRF. zebra treats a VNI without this mapping as an L2VNI. #}
+{%  if VRF is defined %}
+{%   for vrf_name, vrf_metadata in VRF.items() %}
+{%    if vrf_metadata is mapping and vrf_metadata.get('vni', '0') | string not in ['', '0'] %}
+vrf {{ vrf_name }}
+vni {{ vrf_metadata['vni'] }}
+exit
+!
+{%    endif %}
+{%   endfor %}
+{%  endif %}
 {% endblock vrf %}
 !
 {% block interfaces %}
