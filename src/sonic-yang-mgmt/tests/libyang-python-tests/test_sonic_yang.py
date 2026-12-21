@@ -481,6 +481,34 @@ class Test_SonicYang(object):
 
         return
 
+    def test_raw_evpn_config(self, sonic_yang_data):
+        test_file = sonic_yang_data['test_file']
+        syc = sonic_yang_data['syc']
+
+        jIn = self.readIjsonInput(test_file, 'SAMPLE_CONFIG_DB_EVPN')
+        syc.loadData(json.loads(jIn))
+        syc.validate_data_tree()
+
+        vni = syc.xlateJson['sonic-bgp-global:sonic-bgp-global'][
+            'sonic-bgp-global:BGP_GLOBALS_EVPN_VNI']['BGP_GLOBALS_EVPN_VNI_LIST'][0]
+        assert vni['vrf_name'] == 'Vrf_test'
+        assert vni['afi_safi'] == 'l2vpn_evpn'
+        assert vni['vni'] == '100'
+        assert vni['route-distinguisher'] == '192.0.2.1:100'
+        assert vni['import-rts'] == ['65001:100']
+        assert vni['export-rts'] == ['65001:100']
+
+        af = syc.xlateJson['sonic-bgp-global:sonic-bgp-global'][
+            'sonic-bgp-global:BGP_GLOBALS_AF']['BGP_GLOBALS_AF_LIST'][0]
+        assert af['import-rts'] == ['auto']
+        assert af['export-rts'] == ['auto']
+
+        rt = syc.xlateJson['sonic-bgp-global:sonic-bgp-global'][
+            'sonic-bgp-global:BGP_GLOBALS_EVPN_RT']['BGP_GLOBALS_EVPN_RT_LIST'][0]
+        assert rt['rt'] == '65001:200'
+
+        return
+
     def test_table_with_no_yang(self, sonic_yang_data):
         # in this test, tables with no YANG models must be stored seperately
         # by this library.

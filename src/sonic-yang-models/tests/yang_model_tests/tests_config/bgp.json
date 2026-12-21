@@ -201,8 +201,7 @@
                 {
                     "vrf_name": "default",
                     "afi_safi": "l2vpn_evpn",
-                    "advertise-all-vni": true,
-                    "advertise-svi-ip": true
+                    "advertise-svi-ip": "true"
                 }
                 ]
             }
@@ -2965,12 +2964,36 @@
                         "afi_safi": "l2vpn_evpn",
                         "import-rts": [
                             "10.0.0.1:200",
-                            "65001:300"
+                            "65001:300",
+                            "auto"
                         ],
                         "export-rts": [
                             "10.0.0.1:200",
-                            "65001:300"
+                            "65001:300",
+                            "auto"
                         ]
+                    }
+                ]
+            }
+        }
+    },
+    "BGP_GLOBALS_EVPN_RT_VALID_AUTO": {
+        "sonic-bgp-global:sonic-bgp-global": {
+            "sonic-bgp-global:BGP_GLOBALS_EVPN_RT": {
+                "BGP_GLOBALS_EVPN_RT_LIST": [
+                    {
+                        "vrf_name": "default",
+                        "afi_safi": "l2vpn_evpn",
+                        "rt": "auto",
+                        "route-target-type": "both"
+                    }
+                ]
+            },
+            "sonic-bgp-global:BGP_GLOBALS": {
+                "BGP_GLOBALS_LIST": [
+                    {
+                        "vrf_name": "default",
+                        "local_asn": 65001
                     }
                 ]
             }
@@ -4587,27 +4610,6 @@
                 "VRF_LIST": [
                     {
                         "name": "Vrf1"
-                    }
-                ]
-            }
-        }
-    },
-    "BGP_GLOBALS_AF_NEG_ADVERTISE_SVI_IP_WITHOUT_ALL_VNI": {
-        "sonic-bgp-global:sonic-bgp-global": {
-            "sonic-bgp-global:BGP_GLOBALS": {
-                "BGP_GLOBALS_LIST": [
-                    {
-                        "vrf_name": "default",
-                        "local_asn": 65001
-                    }
-                ]
-            },
-            "sonic-bgp-global:BGP_GLOBALS_AF": {
-                "BGP_GLOBALS_AF_LIST": [
-                    {
-                        "vrf_name": "default",
-                        "afi_safi": "l2vpn_evpn",
-                        "advertise-svi-ip": true
                     }
                 ]
             }

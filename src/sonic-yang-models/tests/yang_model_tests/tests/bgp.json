@@ -429,6 +429,9 @@
     "BGP_GLOBALS_AF_IMPORT_EXPORT_RTS_VALID": {
         "desc": "import-rts and export-rts lists are permitted under l2vpn_evpn."
     },
+    "BGP_GLOBALS_EVPN_RT_VALID_AUTO": {
+        "desc": "BGP_GLOBALS_EVPN_RT rt accepts auto."
+    },
     "BGP_GLOBAL_AF_NEG_IMPORT_RTS_WRONG_AF": {
         "desc": "import-rts must only be set on l2vpn_evpn.",
         "eStr": [
@@ -679,12 +682,6 @@
     },
     "BGP_GLOBALS_AF_EVPN_OTHER_VRF_ALL_VNI_FALSE": {
         "desc": "advertise-all-vni false in another VRF does not conflict with the EVPN VRF."
-    },
-    "BGP_GLOBALS_AF_NEG_ADVERTISE_SVI_IP_WITHOUT_ALL_VNI": {
-        "desc": "advertise-svi-ip true requires advertise-all-vni.",
-        "eStr": [
-            "advertise-svi-ip requires advertise-all-vni"
-        ]
     },
     "BGP_GLOBALS_AF_FALSE_LEAVES_WITHOUT_ALL_VNI": {
         "desc": "EVPN boolean leaves set to false do not require advertise-all-vni."

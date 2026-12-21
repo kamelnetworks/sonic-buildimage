@@ -3374,6 +3374,59 @@
             }
         }
     },
+    "SAMPLE_CONFIG_DB_EVPN": {
+        "VRF": {
+            "Vrf_test": {
+                "vni": "100"
+            }
+        },
+        "BGP_GLOBALS": {
+            "default": {
+                "local_asn": "65001"
+            },
+            "Vrf_test": {
+                "local_asn": "65001"
+            }
+        },
+        "BGP_GLOBALS_AF": {
+            "Vrf_test|l2vpn_evpn": {
+                "advertise-all-vni": "true",
+                "advertise-svi-ip": "true",
+                "import-rts": "auto",
+                "export-rts": "auto"
+            }
+        },
+        "VXLAN_TUNNEL": {
+            "vtep_test": {
+                "src_ip": "192.0.2.1"
+            }
+        },
+        "VXLAN_TUNNEL_MAP": {
+            "vtep_test|map_100_Vlan100": {
+                "vni": "100",
+                "vlan": "Vlan100"
+            }
+        },
+        "BGP_GLOBALS_EVPN_VNI": {
+            "Vrf_test|l2vpn_evpn|100": {
+                "route-distinguisher": "192.0.2.1:100",
+                "import-rts": "65001:100",
+                "export-rts": "65001:100",
+                "advertise-default-gw": "true"
+            }
+        },
+        "BGP_GLOBALS_EVPN_RT": {
+            "Vrf_test|l2vpn_evpn|65001:200": {
+                "route-target-type": "both"
+            }
+        },
+        "BGP_GLOBALS_EVPN_VNI_RT": {
+            "Vrf_test|l2vpn_evpn|100|192.0.2.2:100": {
+                "route-target-type": "both"
+            }
+        }
+    },
+
     "SAMPLE_CONFIG_DB_UNKNOWN": {
         "UNKNOWN_TABLE": {
             "Error": "This Table is for testing, This Table does not have YANG models."

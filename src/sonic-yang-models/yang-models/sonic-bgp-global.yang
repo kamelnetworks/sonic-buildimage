@@ -81,6 +81,18 @@ module sonic-bgp-global {
             "RFC 4364 Section 4.2, RFC 4360, RFC 5668";
     }
 
+    typedef rt-format {
+        type union {
+            type enumeration {
+                enum auto;
+            }
+            type rd-rt-format;
+        }
+        description
+            "EVPN route target: numeric ASN:NN, IPv4:NN or 4-byte-ASN:NN,
+             or 'auto' to derive route targets as per RFC 8365.";
+    }
+
     container sonic-bgp-global {
         container BGP_GLOBALS {
             list BGP_GLOBALS_LIST {
@@ -514,10 +526,6 @@ module sonic-bgp-global {
                         error-message
                             "advertise-svi-ip is only valid under l2vpn_evpn";
                     }
-                    must "not(current() = 'true') or ../advertise-all-vni = 'true'" {
-                        error-message
-                            "advertise-svi-ip requires advertise-all-vni to be enabled on this VRF";
-                    }
                     type boolean;
                     description "L2VPN advertise the local SVI IP address so that it can be accessible from remote VTEPs";
                 }
@@ -709,7 +717,7 @@ module sonic-bgp-global {
                         error-message
                             "import-rts is only valid under l2vpn_evpn";
                     }
-                    type rd-rt-format;
+                    type rt-format;
                     description
                         "EVPN import route-targets in IP:N or ASN:N form.";
                 }
@@ -719,7 +727,7 @@ module sonic-bgp-global {
                         error-message
                             "export-rts is only valid under l2vpn_evpn";
                     }
-                    type rd-rt-format;
+                    type rt-format;
                     description
                         "EVPN export route-targets in IP:N or ASN:N form.";
                 }
@@ -794,10 +802,10 @@ module sonic-bgp-global {
                 }
 
                 leaf rt {
-                    type rd-rt-format;
+                    type rt-format;
                     description
-                        "Route-target value in IP:N or ASN:N form
-                         (RFC 4364).";
+                        "Route-target value in IP:N, ASN:N or 'auto' form
+                         (RFC 4364, RFC 8365).";
                 }
 
                 leaf route-target-type {
