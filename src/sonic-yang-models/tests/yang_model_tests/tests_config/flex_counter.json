@@ -2,6 +2,10 @@
     "FLEX_COUNTER_TABLE_WITH_CORRECT_USED_VALUE": {
         "sonic-flex_counter:sonic-flex_counter": {
             "sonic-flex_counter:FLEX_COUNTER_TABLE": {
+                "BUFFER_POOL_OCCUPANCY": {
+                    "FLEX_COUNTER_STATUS": "enable",
+                    "POLL_INTERVAL": 10000
+                },
                 "BUFFER_POOL_WATERMARK": {
                     "FLEX_COUNTER_STATUS": "enable",
                     "POLL_INTERVAL": 10000
