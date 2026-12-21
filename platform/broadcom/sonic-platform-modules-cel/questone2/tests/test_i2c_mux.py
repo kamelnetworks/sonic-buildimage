@@ -26,6 +26,7 @@ def library(tmp_path_factory):
 
     definitions = re.findall(r'^#define FPGA_I2C_(?:MUX_CHANNEL_UNKNOWN|STARTUP_CLEAR_ATTEMPTS) .*$',
                              source, re.MULTILINE)
+    definitions += re.findall(r'^#define I2C_MASTER_CH_7\s+7$', source, re.MULTILINE)
     harness = r'''
 #include <assert.h>
 #include <errno.h>
@@ -170,10 +171,10 @@ def test_mux_reset_precedes_optoe_client_registration():
     assert source.index('could not clear mux') < source.index('i2c_new_client_device(i2c_adap')
 
 
-def test_fan_startup_clear_recovers_on_last_attempt(mux):
+def test_sfp_mux_at_fan_address_recovers_on_last_attempt(mux):
     mux.fail_call(0, -errno.ETIMEDOUT)
     mux.fail_call(1, -errno.ETIMEDOUT)
-    assert mux.clear_mux(7, 0x77, 0) == 0
+    assert mux.clear_mux(10, 0x77, 1) == 0
     assert calls(mux) == [0x7700] * 3
     assert mux.delays_used() == 2
 
@@ -191,13 +192,17 @@ def test_exhausted_optics_startup_clear_blocks_only_its_master(mux):
     assert calls(mux)[-2:] == [0x7408, 0x5000]
 
 
-def test_exhausted_fan_startup_clear_leaves_lazy_select_available(mux):
-    for index in range(3):
-        mux.fail_call(index, -errno.ETIMEDOUT)
-    assert mux.clear_mux(7, 0x77, 0) == -errno.ETIMEDOUT
-    assert calls(mux) == [0x7700] * 3
-    assert mux.read_cage(7, 0x77, 0, 0) == 0
-    assert calls(mux)[-2:] == [0x7701, 0x5000]
+def test_fan_mux_skips_probe_and_selects_on_first_access(mux):
+    assert mux.clear_mux(7, 0x77, 0) == 0
+    assert calls(mux) == []
+    assert mux.delays_used() == 0
+
+    mux.fail_call(0, -errno.ETIMEDOUT)
+    assert mux.read_cage(7, 0x77, 3, 0) == -errno.ETIMEDOUT
+    assert calls(mux) == [0x7708]
+
+    assert mux.read_cage(7, 0x77, 3, 0) == 0
+    assert calls(mux) == [0x7708, 0x7708, 0x5000]
 
 
 def test_non_timeout_startup_error_is_not_retried(mux):
