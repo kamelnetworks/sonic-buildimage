@@ -878,6 +878,68 @@ def test_failed_policy_command_logs_frr_reply(log):
     log.assert_any_call(syslog.LOG_ERR, 'FRR rejected ROUTE_MAP policy command: ' + reply)
 
 
+def test_evpn_raw_config_startup_template():
+    import json
+    from pathlib import Path
+    from jinja2 import Environment, FileSystemLoader
+
+    repo = Path(__file__).resolve().parents[3]
+    with (repo / 'src/sonic-yang-models/tests/files/sample_config_db.json').open() as stream:
+        config = json.load(stream)['SAMPLE_CONFIG_DB_EVPN']
+
+    def deserialize(value):
+        if isinstance(value, dict):
+            result = {}
+            for key, item in value.items():
+                if isinstance(key, str) and '|' in key:
+                    key = tuple(key.split('|'))
+                if isinstance(item, dict) and 'NULL' in item:
+                    item = {field: val for field, val in item.items() if field != 'NULL'}
+                result[key] = deserialize(item)
+            return result
+        if isinstance(value, list):
+            return [deserialize(item) for item in value]
+        return value
+
+    config = deserialize(config)
+    template_root = repo / 'src/sonic-frr-mgmt-framework/templates'
+    directories = [str(template_root / name) for name in
+                   ('frr', 'bgpd', 'ospfd', 'staticd', 'bfdd')]
+    directories += [str(template_root), str(repo / 'dockers/docker-fpm-frr/frr')]
+    env = Environment(loader=FileSystemLoader(directories), trim_blocks=True)
+    env.filters['pfx_filter'] = lambda interfaces: []
+    env.filters['ipv4'] = lambda value: False
+    env.filters['ipv6'] = lambda value: False
+    metadata = {'localhost': {
+        'hostname': 'test', 'sub_role': 'FrontEnd',
+        'switch_type': 'chassis-packet', 'type': 'Others', 'bgp_asn': '65001',
+    }}
+    rendered = env.get_template('frr.conf.j2').render(config, DEVICE_METADATA=metadata)
+    lines = [line.strip() for line in rendered.splitlines() if line.strip()]
+
+    vrf_start = lines.index('vrf Vrf_test')
+    assert lines[vrf_start:vrf_start + 3] == ['vrf Vrf_test', 'vni 100', 'exit']
+    evpn_start = max(index for index, line in enumerate(lines)
+                     if line == 'address-family l2vpn evpn')
+    evpn_end = lines.index('exit-address-family', evpn_start)
+    assert lines[evpn_start:evpn_end + 1] == [
+        'address-family l2vpn evpn',
+        'advertise-all-vni',
+        'advertise-svi-ip',
+        'route-target import auto',
+        'route-target export auto',
+        'route-target both 65001:200',
+        'vni 200',
+        'rd 192.0.2.1:200',
+        'route-target import 65001:100',
+        'route-target export 65001:100',
+        'route-target both 192.0.2.2:100',
+        'advertise-default-gw',
+        'exit-vni',
+        'exit-address-family',
+    ]
+
+
 def test_unified_startup_renders_zebra_source_policy_and_numeric_prefix_ranges():
     from pathlib import Path
     from jinja2 import Environment, FileSystemLoader
