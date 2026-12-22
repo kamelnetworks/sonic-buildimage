@@ -943,7 +943,6 @@ def test_prefix_set_and_prefix_in_same_handler_pass(run_cmd, sequence):
     handle('PREFIX', removed, None)
     run_cmd.assert_not_called()
     handle('PREFIX_SET', 'ZEBRA-MATCH', {'mode': 'ipv4'})
-    handle('PREFIX', key, action.copy())
 
     cli_sequence = 'seq 10 ' if sequence else ''
     rule = f'{cli_sequence}deny 192.0.2.0/24 le 32'
@@ -951,6 +950,81 @@ def test_prefix_set_and_prefix_in_same_handler_pass(run_cmd, sequence):
         'vtysh', '-c', 'configure terminal', '-c', f'ip prefix-list ZEBRA-MATCH {rule}',
     ], True, None)
     assert [str(entry) for entry in daemon.prefix_set_list['ZEBRA-MATCH']] == [rule]
+    handle('PREFIX', key, action.copy())
+    assert run_cmd.call_count == 1
+
+
+@pytest.mark.parametrize(('family', 'cli_family', 'prefix', 'daemons'), [
+    ('ipv4', 'ip', '192.0.2.0/24', None),
+    ('ipv6', 'ipv6', '2001:db8::/64', ['bgpd', 'mgmtd']),
+])
+@pytest.mark.parametrize('action', [None, 'permit'])
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_numbered_prefix_change_uses_requested_sequence(run_cmd, action, family, cli_family, prefix, daemons):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+    from unittest.mock import call
+
+    daemon = BGPConfigDaemon()
+    first = ('ZEBRA-MATCH', '5', prefix, 'exact')
+    second = ('ZEBRA-MATCH', '10', prefix, 'exact')
+    daemon.config_db.get_table.return_value = {first: {'action': 'permit'}}
+    handle = daemon.bgp_table_handler_common
+    handle('PREFIX', '|'.join(first), {'action': 'permit'})
+    handle('PREFIX_SET', 'ZEBRA-MATCH', {'mode': family})
+    handle('PREFIX', '|'.join(second), {'action': 'deny'})
+    run_cmd.reset_mock()
+
+    handle('PREFIX', '|'.join(second), None if action is None else {'action': action})
+
+    commands = [f'no {cli_family} prefix-list ZEBRA-MATCH seq 10 deny {prefix}']
+    cache = [f'seq 5 permit {prefix}']
+    if action is not None:
+        commands.append(f'{cli_family} prefix-list ZEBRA-MATCH seq 10 permit {prefix}')
+        cache.append(f'seq 10 permit {prefix}')
+    assert run_cmd.call_args_list == [
+        call('PREFIX', ['vtysh', '-c', 'configure terminal', '-c', command], True, daemons)
+        for command in commands
+    ]
+    assert [str(entry) for entry in daemon.prefix_set_list['ZEBRA-MATCH']] == cache
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+@patch('frrcfgd.frrcfgd.syslog.syslog')
+def test_pending_prefix_releases_deleted_keys_and_logs_once(log, run_cmd):
+    import syslog
+    from unittest.mock import call
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    daemon = BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+    action = {'action': 'permit'}
+    stale = 'V6|5|2001:db8::/64|exact'
+    deleted = 'V6|10|2001:db8:0:1::/64|exact'
+    fresh = 'V6|15|2001:db8:0:2::/64|exact'
+    for key in (stale, stale, deleted):
+        handle('PREFIX', key, action.copy())
+    diagnostics = [event for event in log.call_args_list
+                   if event.args[0] == syslog.LOG_ERR and 'deferring PREFIX' in event.args[1]]
+    assert diagnostics == [
+        call(syslog.LOG_ERR, f'prefix-set V6 missing; deferring PREFIX {key}')
+        for key in (stale, deleted)
+    ]
+
+    handle('PREFIX', deleted, None)
+    assert list(daemon.pending_prefix_keys['V6']) == [stale.split('|', 1)[1]]
+    handle('PREFIX_SET', 'V6', None)
+    assert not daemon.pending_prefix_keys
+    run_cmd.assert_not_called()
+
+    handle('PREFIX', fresh, action.copy())
+    daemon.config_db.get_table.return_value = {tuple(key.split('|')): action for key in (stale, fresh)}
+    handle('PREFIX_SET', 'V6', {'mode': 'ipv6'})
+    run_cmd.assert_called_once_with('PREFIX', [
+        'vtysh', '-c', 'configure terminal', '-c', 'ipv6 prefix-list V6 seq 15 permit 2001:db8:0:2::/64',
+    ], True, ['bgpd', 'mgmtd'])
+    assert not daemon.pending_prefix_keys
 
 
 @patch.dict('sys.modules', **mockmapping)

@@ -1709,11 +1709,10 @@ class MatchPrefixList(list):
         if self.af is None:
             return (None, None)
         prefix = MatchPrefix(self.af, ip_pfx, len_range, action)
-        try:
-            idx = self.index(prefix)
-        except ValueError:
-            return (None, None)
-        return (self[idx], idx)
+        for idx, entry in enumerate(self):
+            if entry == prefix and (sequence_number is None or entry.sequence_number == sequence_number):
+                return (entry, idx)
+        return (None, None)
 
 class AggregateAddr:
     def __init__(self):
@@ -2486,6 +2485,8 @@ class BGPConfigDaemon:
             for k, v in entry.items():
                 self.extcomm_set_list[key].db_data_to_attr(k, v)
         self.prefix_set_list = {}
+        # A missing parent's children are held until the parent appears or a
+        # delete notification clears the parent or child. Duplicates share a key.
         self.pending_prefix_keys = {}
         pfx_set_table = self.config_db.get_table('PREFIX_SET')
         for key, entry in pfx_set_table.items():
@@ -3167,6 +3168,7 @@ class BGPConfigDaemon:
                     self.prefix_set_list[pfx_set_name] = MatchPrefixList(set_mode)
                     self.__replay_pending_prefixes(pfx_set_name)
                 else:
+                    self.pending_prefix_keys.pop(pfx_set_name, None)
                     if pfx_set_name in self.prefix_set_list:
                         del(self.prefix_set_list[pfx_set_name])
                 for _, dval in data.items():
@@ -3182,7 +3184,11 @@ class BGPConfigDaemon:
                                 if not pending:
                                     del self.pending_prefix_keys[pfx_set_name]
                         elif key is not None:
-                            self.pending_prefix_keys.setdefault(pfx_set_name, {})[key] = None
+                            pending = self.pending_prefix_keys.setdefault(pfx_set_name, {})
+                            if key not in pending:
+                                syslog.syslog(syslog.LOG_ERR, 'prefix-set %s missing; deferring PREFIX %s|%s' %
+                                              (pfx_set_name, pfx_set_name, key))
+                                pending[key] = None
                         continue
                     keys = key.split('|')
                     if len(keys) == 3:
