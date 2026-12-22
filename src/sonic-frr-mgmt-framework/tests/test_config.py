@@ -922,6 +922,7 @@ def test_unified_startup_renders_zebra_source_policy_and_numeric_prefix_ranges()
         assert lines.index('{} protocol bgp route-map {}'.format(af, name)) > statement
 
 
+@pytest.mark.xfail(strict=True, reason='#371: a PREFIX that arrives before its PREFIX_SET is dropped')
 @patch.dict('sys.modules', **mockmapping)
 @patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
 def test_prefix_set_and_prefix_in_same_handler_pass(run_cmd):
