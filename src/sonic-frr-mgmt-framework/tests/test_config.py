@@ -831,8 +831,8 @@ def test_live_prefix_list_uses_mgmtd_socket(family, cli_family, prefix, expected
 
     assert send.call_args_list == [
         call(cmd, expected_daemons)
-        for change in (f'{command} permit {prefix}', f'no {command} permit {prefix}',
-                       f'{command} deny {prefix}', f'no {command} deny {prefix}')
+        for change in (f'{command} permit {prefix}', f'{command} deny {prefix}',
+                       f'no {command} deny {prefix}')
         for cmd in ('configure terminal', change, 'end')
     ]
 
@@ -925,57 +925,147 @@ def test_unified_startup_renders_zebra_source_policy_and_numeric_prefix_ranges()
 @patch.dict('sys.modules', **mockmapping)
 @patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
 def test_prefix_set_and_prefix_in_same_handler_pass(run_cmd):
-    """#371: A config-load batch must install both the set and its entries."""
     from frrcfgd.frrcfgd import BGPConfigDaemon
 
     daemon = BGPConfigDaemon()
-    daemon.config_db.serialize_key.side_effect = (
-        lambda key: '|'.join(key) if isinstance(key, tuple) else key)
+    daemon.config_db.serialize_key.side_effect = '|'.join
+    key = ('ZEBRA-MATCH', '10', '192.0.2.0/24', '24..32')
+    removed = ('ZEBRA-MATCH', '20', '198.51.100.0/24', 'exact')
+    row = {'action': 'permit'}
+    daemon.config_db.get_table.return_value = {key: row}
+    handle = daemon.bgp_table_handler_common
 
-    # The pipelined CONFIG_DB writer used by `config load` can publish
-    # PREFIX before PREFIX_SET; this order is not JSON member order.
-    daemon.bgp_table_handler_common(
-        'PREFIX', 'ZEBRA-MATCH|10|192.0.2.0/24|24..32',
-        {'action': 'permit'})
-    daemon.bgp_table_handler_common(
-        'PREFIX_SET', 'ZEBRA-MATCH', {'mode': 'ipv4'})
+    # A pipelined CONFIG_DB load can notify for children before the parent.
+    handle('PREFIX', '|'.join(key), row.copy())
+    handle('PREFIX', '|'.join(removed), {'action': 'deny'})
+    handle('PREFIX', '|'.join(removed), None)
+    run_cmd.assert_not_called()
+    handle('PREFIX_SET', 'ZEBRA-MATCH', {'mode': 'IPv4'})
+    run_cmd.assert_called_once_with('PREFIX', [
+        'vtysh', '-c', 'configure terminal', '-c',
+        'ip prefix-list ZEBRA-MATCH seq 10 permit 192.0.2.0/24 le 32',
+    ], True, None)
+    handle('PREFIX', '|'.join(key), row.copy())
+    assert run_cmd.call_count == 1
 
-    assert run_cmd.call_args_list == [
-        (('PREFIX', [
-            'vtysh', '-c', 'configure terminal', '-c',
-            'ip prefix-list ZEBRA-MATCH seq 10 permit 192.0.2.0/24 le 32',
-        ], True, None),),
+
+@pytest.mark.parametrize('add_first', [False, True])
+@pytest.mark.parametrize('sequence', ['', '10|'])
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+def test_prefix_delete_then_add_is_programmed(run_cmd, sequence, add_first):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    # FRR 10.7.1 indexes numbered entries by sequence for both add and
+    # delete. For unnumbered entries it finds the match by content.
+    installed = {}
+
+    def apply_command(table, command, use_bgpd_client, daemons):
+        assert (table, use_bgpd_client, daemons) == ('PREFIX', True, ['bgpd', 'mgmtd'])
+        words = command[-1].split()
+        delete = words[0] == 'no'
+        entry = words[4:] if delete else words[3:]
+        index = entry[1] if entry[0] == 'seq' else tuple(entry)
+        if delete:
+            del installed[index]
+        else:
+            installed[index] = ' '.join(entry)
+        return True
+
+    run_cmd.side_effect = apply_command
+    daemon = BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+    old_key = f'ZEBRA-MATCH|{sequence}2001:db8::/64|80..120'
+    new_key = f'ZEBRA-MATCH|{sequence}2001:db8::/64|70..100'
+    handle('PREFIX_SET', 'ZEBRA-MATCH', {'mode': 'ipv6'})
+    handle('PREFIX', old_key, {'action': 'permit'})
+
+    if add_first:
+        handle('PREFIX', new_key, {'action': 'permit'})
+        handle('PREFIX', old_key, None)
+    else:
+        handle('PREFIX', old_key, None)
+        handle('PREFIX', new_key, {'action': 'permit'})
+
+    expected = ('seq 10 ' if sequence else '') + 'permit 2001:db8::/64 ge 70 le 100'
+    assert list(installed.values()) == [expected]
+    assert [str(prefix) for prefix in daemon.prefix_set_list['ZEBRA-MATCH']] == [expected]
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', side_effect=[True, False, True])
+def test_rejected_prefix_replacement_keeps_applied_entry(run_cmd):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    daemon = BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+    key = 'V6|10|2001:db8::/64|70..100'
+    handle('PREFIX_SET', 'V6', {'mode': 'ipv6'})
+    handle('PREFIX', key, {'action': 'permit'})
+    handle('PREFIX', key, {'action': 'deny'})
+    assert [str(prefix) for prefix in daemon.prefix_set_list['V6']] == [
+        'seq 10 permit 2001:db8::/64 ge 70 le 100'
     ]
+
+    handle('PREFIX', key, None)
+    assert run_cmd.call_args.args[1][-1] == 'no ipv6 prefix-list V6 seq 10 permit 2001:db8::/64 ge 70 le 100'
+    assert not daemon.prefix_set_list['V6']
 
 
 @patch.dict('sys.modules', **mockmapping)
 @patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
-def test_prefix_delete_then_add_is_programmed(run_cmd):
-    """#371: Both replacement orders leave only the new range in the cache."""
+def test_prefix_set_delete_removes_installed_children(run_cmd):
     from frrcfgd.frrcfgd import BGPConfigDaemon
 
-    old_key = 'ZEBRA-MATCH|2001:db8::/64|80..120'
-    new_key = 'ZEBRA-MATCH|2001:db8::/64|70..100'
-    for add_first in (False, True):
-        daemon = BGPConfigDaemon()
-        daemon.config_db.serialize_key.side_effect = (
-            lambda key: '|'.join(key) if isinstance(key, tuple) else key)
-        handle = daemon.bgp_table_handler_common
-        handle('PREFIX_SET', 'ZEBRA-MATCH', {'mode': 'ipv6'})
-        handle('PREFIX', old_key, {'action': 'permit'})
+    daemon = BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+    key = 'V6|10|2001:db8::/64|exact'
+    handle('PREFIX_SET', 'V6', {'mode': 'ipv6'})
+    handle('PREFIX', key, {'action': 'permit'})
+    run_cmd.reset_mock()
 
-        run_cmd.reset_mock()
-        if add_first:
-            handle('PREFIX', new_key, {'action': 'permit'})
-            handle('PREFIX', old_key, None)
-        else:
-            handle('PREFIX', old_key, None)
-            handle('PREFIX', new_key, {'action': 'permit'})
+    handle('PREFIX_SET', 'V6', None)
+    handle('PREFIX', key, None)
 
-        assert [str(prefix)
-                for prefix in daemon.prefix_set_list['ZEBRA-MATCH']] == [
-                    'permit 2001:db8::/64 ge 70 le 100'
-                ]
+    assert 'V6' not in daemon.prefix_set_list
+    run_cmd.assert_called_once_with('PREFIX', [
+        'vtysh', '-c', 'configure terminal', '-c', 'no ipv6 prefix-list V6',
+    ], True, ['bgpd', 'mgmtd'])
+
+
+@pytest.mark.parametrize('template_restore', [True, False])
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_prefix_restart_then_update_and_delete(run_cmd, template_restore):
+    from unittest.mock import call
+    from frrcfgd import frrcfgd
+
+    prefix = ('V6', '10', '2001:db8::/64', '70..100')
+    tables = {'PREFIX_SET': {'V6': {'mode': 'IPv6'}}, 'PREFIX': {prefix: {}}}
+    db = MagicMock()
+    db.get_entry.return_value = {
+        'docker_routing_config_mode': 'unified',
+        'use_template_render_for_restore': str(template_restore).lower(),
+    }
+    db.get_table.side_effect = lambda table: tables.get(table, {})
+    db.serialize_key.side_effect = lambda key: '|'.join(key) if isinstance(key, tuple) else key
+    with patch.object(frrcfgd, 'ExtConfigDBConnector', return_value=db):
+        daemon = frrcfgd.BGPConfigDaemon()
+
+    handle = daemon.bgp_table_handler_common
+    handle('PREFIX', '|'.join(prefix), {'action': 'deny'})
+    handle('PREFIX', '|'.join(prefix), None)
+
+    commands = [] if template_restore else ['ipv6 prefix-list V6 seq 10 permit 2001:db8::/64 ge 70 le 100']
+    commands.extend([
+        'ipv6 prefix-list V6 seq 10 deny 2001:db8::/64 ge 70 le 100',
+        'no ipv6 prefix-list V6 seq 10 deny 2001:db8::/64 ge 70 le 100',
+    ])
+    assert run_cmd.call_args_list == [
+        call('PREFIX', ['vtysh', '-c', 'configure terminal', '-c', command], True, ['bgpd', 'mgmtd'])
+        for command in commands
+    ]
+    assert not daemon.prefix_set_list['V6']
 
 
 @patch.dict('sys.modules', **mockmapping)
