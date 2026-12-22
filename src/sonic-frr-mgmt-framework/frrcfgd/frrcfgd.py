@@ -1709,11 +1709,10 @@ class MatchPrefixList(list):
         if self.af is None:
             return (None, None)
         prefix = MatchPrefix(self.af, ip_pfx, len_range, action)
-        try:
-            idx = self.index(prefix)
-        except ValueError:
-            return (None, None)
-        return (self[idx], idx)
+        for idx, entry in enumerate(self):
+            if entry == prefix and (sequence_number is None or entry.sequence_number == sequence_number):
+                return (entry, idx)
+        return (None, None)
 
 class AggregateAddr:
     def __init__(self):
@@ -2486,6 +2485,9 @@ class BGPConfigDaemon:
             for k, v in entry.items():
                 self.extcomm_set_list[key].db_data_to_attr(k, v)
         self.prefix_set_list = {}
+        # A missing parent's children are held until the parent appears or a
+        # delete notification clears the parent or child. Duplicates share a key.
+        self.pending_prefix_keys = {}
         pfx_set_table = self.config_db.get_table('PREFIX_SET')
         for key, entry in pfx_set_table.items():
             if 'mode' in entry:
@@ -3164,7 +3166,9 @@ class BGPConfigDaemon:
                         continue
                     set_mode = data['mode'].data.lower()
                     self.prefix_set_list[pfx_set_name] = MatchPrefixList(set_mode)
+                    self.__replay_pending_prefixes(pfx_set_name)
                 else:
+                    self.pending_prefix_keys.pop(pfx_set_name, None)
                     if pfx_set_name in self.prefix_set_list:
                         del(self.prefix_set_list[pfx_set_name])
                 for _, dval in data.items():
@@ -3173,7 +3177,18 @@ class BGPConfigDaemon:
                 pfx_set_name = self.get_prefix_set_name(prefix, table)
                 if table == 'PREFIX':
                     if pfx_set_name not in self.prefix_set_list:
-                        syslog.syslog(syslog.LOG_ERR, 'could not find prefix-set %s from cache' % pfx_set_name)
+                        if del_table:
+                            pending = self.pending_prefix_keys.get(pfx_set_name)
+                            if pending is not None:
+                                pending.pop(key, None)
+                                if not pending:
+                                    del self.pending_prefix_keys[pfx_set_name]
+                        elif key is not None:
+                            pending = self.pending_prefix_keys.setdefault(pfx_set_name, {})
+                            if key not in pending:
+                                syslog.syslog(syslog.LOG_ERR, 'prefix-set %s missing; deferring PREFIX %s|%s' %
+                                              (pfx_set_name, pfx_set_name, key))
+                                pending[key] = None
                         continue
                     keys = key.split('|')
                     if len(keys) == 3:
@@ -4196,6 +4211,26 @@ class BGPConfigDaemon:
             syslog.syslog(syslog.LOG_INFO, 'delete table row {} from cache'.format(table_key))
             del(self.table_data_cache[table_key])
 
+
+    def __replay_pending_prefixes(self, name):
+        pending = self.pending_prefix_keys.pop(name, {})
+        if not pending:
+            return
+
+        # A config load may notify for children first. Replay only those
+        # notifications, using the rows that still exist in CONFIG_DB.
+        rows = {key: data for key, data in self.config_db.get_table('PREFIX').items()
+                if isinstance(key, tuple) and len(key) in (3, 4) and key[0] == name}
+        if len({len(key) for key in rows}) > 1:
+            # Changing insertion order in a mixed list can change FRR precedence.
+            return
+        for key in pending:
+            full_key = name + '|' + key
+            row = rows.get(tuple(full_key.split('|')))
+            if row is not None:
+                data = row.copy()
+                self.__add_op_to_data(ExtConfigDBConnector.get_table_key('PREFIX', full_key), data, [])
+                self.bgp_message.put((full_key, False, 'PREFIX', data))
 
     def bgp_table_handler_common(self, table, key, data, comb_attr_list = []):
         syslog.syslog(syslog.LOG_DEBUG, '----------------------------------')
