@@ -146,6 +146,14 @@ def test_zebra_interfaces_public_cloudtype():
              "zebra/interfaces_public.json",
              "zebra/interfaces_public.conf")
 
+def test_zebra_interfaces_vrf_vni():
+    """A VRF's L3VNI is rendered for zebra at startup (#360, #362).
+    VRFs without a VNI or with vni 0 get no stanza."""
+    run_test("zebra.interfaces.conf.j2 (VRF vni)",
+             "zebra/zebra.interfaces.conf.j2",
+             "zebra/interfaces_vrf_vni.json",
+             "zebra/interfaces_vrf_vni.conf")
+
 def test_zebra_set_src():
     run_test("zebra.set_src.conf.j2",
              "zebra/zebra.set_src.conf.j2",

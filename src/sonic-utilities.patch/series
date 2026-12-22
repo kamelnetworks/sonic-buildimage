@@ -17,3 +17,5 @@
 0017-sfputil-display-errors-for-inserted-modules.patch
 0018-db_migrator-fix-questone2-transceiver-indexes.patch
 0019-config-keep-live-ports-across-equivalent-breakout-modes.patch
+0020-report-route-programming-defects.patch
+0021-show-queue-and-buffer-pool-occupancy.patch
