@@ -3392,8 +3392,8 @@
             "Vrf_test|l2vpn_evpn": {
                 "advertise-all-vni": "true",
                 "advertise-svi-ip": "true",
-                "import-rts": "auto",
-                "export-rts": "auto"
+                "import-rts": ["auto"],
+                "export-rts": ["auto"]
             }
         },
         "VXLAN_TUNNEL": {
@@ -3405,13 +3405,17 @@
             "vtep_test|map_100_Vlan100": {
                 "vni": "100",
                 "vlan": "Vlan100"
+            },
+            "vtep_test|map_200_Vlan200": {
+                "vni": "200",
+                "vlan": "Vlan200"
             }
         },
         "BGP_GLOBALS_EVPN_VNI": {
-            "Vrf_test|l2vpn_evpn|100": {
-                "route-distinguisher": "192.0.2.1:100",
-                "import-rts": "65001:100",
-                "export-rts": "65001:100",
+            "Vrf_test|l2vpn_evpn|200": {
+                "route-distinguisher": "192.0.2.1:200",
+                "import-rts": ["65001:100"],
+                "export-rts": ["65001:100"],
                 "advertise-default-gw": "true"
             }
         },
@@ -3421,7 +3425,7 @@
             }
         },
         "BGP_GLOBALS_EVPN_VNI_RT": {
-            "Vrf_test|l2vpn_evpn|100|192.0.2.2:100": {
+            "Vrf_test|l2vpn_evpn|200|192.0.2.2:100": {
                 "route-target-type": "both"
             }
         }

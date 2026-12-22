@@ -493,8 +493,8 @@ class Test_SonicYang(object):
             'sonic-bgp-global:BGP_GLOBALS_EVPN_VNI']['BGP_GLOBALS_EVPN_VNI_LIST'][0]
         assert vni['vrf_name'] == 'Vrf_test'
         assert vni['afi_safi'] == 'l2vpn_evpn'
-        assert vni['vni'] == '100'
-        assert vni['route-distinguisher'] == '192.0.2.1:100'
+        assert vni['vni'] == '200'
+        assert vni['route-distinguisher'] == '192.0.2.1:200'
         assert vni['import-rts'] == ['65001:100']
         assert vni['export-rts'] == ['65001:100']
 
@@ -506,6 +506,20 @@ class Test_SonicYang(object):
         rt = syc.xlateJson['sonic-bgp-global:sonic-bgp-global'][
             'sonic-bgp-global:BGP_GLOBALS_EVPN_RT']['BGP_GLOBALS_EVPN_RT_LIST'][0]
         assert rt['rt'] == '65001:200'
+
+        vni_rt = syc.xlateJson['sonic-bgp-global:sonic-bgp-global'][
+            'sonic-bgp-global:BGP_GLOBALS_EVPN_VNI_RT']['BGP_GLOBALS_EVPN_VNI_RT_LIST'][0]
+        assert vni_rt['vni'] == '200'
+        assert vni_rt['rt'] == '192.0.2.2:100'
+
+        reverse_config = syc.getData()
+        assert reverse_config['VRF']['Vrf_test']['vni'] == '100'
+        vxlan_map = reverse_config['VXLAN_TUNNEL_MAP']
+        assert vxlan_map['vtep_test|map_100_Vlan100']['vni'] == '100'
+        assert vxlan_map['vtep_test|map_200_Vlan200']['vni'] == '200'
+        reverse_vni = reverse_config['BGP_GLOBALS_EVPN_VNI']['Vrf_test|l2vpn_evpn|200']
+        assert reverse_vni['import-rts'] == ['65001:100']
+        assert reverse_vni['export-rts'] == ['65001:100']
 
         return
 
