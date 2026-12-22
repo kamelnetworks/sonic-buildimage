@@ -1653,8 +1653,6 @@ class MatchPrefix:
             self.min_len = self.max_len = None
         self.action = action
         self.sequence_number = sequence_number
-        self.frr_sequence = sequence_number
-        self.config_key = None
     def __hash__(self):
         return hash((self.ip_prefix, self.min_len, self.max_len))
     def __str__(self):
@@ -1707,6 +1705,15 @@ class MatchPrefixList(list):
                 raise ValueError
         self.append(MatchPrefix(self.af, ip_pfx, len_range, action, sequence_number))
         return self[-1]
+    def get_prefix(self, ip_pfx, len_range = None, action = 'permit', sequence_number = None):
+        if self.af is None:
+            return (None, None)
+        prefix = MatchPrefix(self.af, ip_pfx, len_range, action)
+        try:
+            idx = self.index(prefix)
+        except ValueError:
+            return (None, None)
+        return (self[idx], idx)
 
 class AggregateAddr:
     def __init__(self):
@@ -2277,11 +2284,6 @@ class BGPConfigDaemon:
         def is_policy_name(name):
             return isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_.-]+', name) is not None
 
-        if table in ('PREFIX_SET', 'PREFIX'):
-            if not isinstance(key, str):
-                return False
-            name = key.split('|', 1)[0] if table == 'PREFIX' else key
-            return BGPConfigDaemon.__bgp_identifier_is_valid(name) and '|' not in name
         if table == 'MAC_ACCESS_LIST':
             if not is_policy_name(key):
                 return False
@@ -2389,10 +2391,6 @@ class BGPConfigDaemon:
         if key is None:
             return
 
-        if table in ('PREFIX_SET', 'PREFIX'):
-            self.bgp_table_handler_common(table, key, data)
-            return
-
         upd_data = {}
         for upd_key, upd_val in data.items():
             upd_data[upd_key] = CachedDataWithOp(upd_val, CachedDataWithOp.OP_ADD)
@@ -2488,16 +2486,27 @@ class BGPConfigDaemon:
             for k, v in entry.items():
                 self.extcomm_set_list[key].db_data_to_attr(k, v)
         self.prefix_set_list = {}
-        replay = self.config_mode == 'unified' and self.use_template_render_for_restore == 'false'
-        if not replay:
-            # FRR loads the rendered config before the daemon starts. Seed
-            # applied entries only when the daemon will not program them itself.
-            for name, entry in self.config_db.get_table('PREFIX_SET').items():
-                mode = entry.get('mode', '').lower()
-                if mode in ('ipv4', 'ipv6'):
-                    self.prefix_set_list[name] = MatchPrefixList(mode)
-            for key, entry in self.config_db.get_table('PREFIX').items():
-                self.__apply_prefix(self.config_db.serialize_key(key), entry, program=False)
+        self.pending_prefix_keys = {}
+        pfx_set_table = self.config_db.get_table('PREFIX_SET')
+        for key, entry in pfx_set_table.items():
+            if 'mode' in entry:
+                syslog.syslog(syslog.LOG_DEBUG, 'Init Config DB Data: Prefix_Set %s mode %s' % (key, entry['mode']))
+                self.prefix_set_list[key] = MatchPrefixList(entry['mode'].lower())
+        pfx_table = self.config_db.get_table('PREFIX')
+        for key, entry in pfx_table.items():
+            if len(key) == 4:
+                pfx_set_name, seq, ip_pfx, len_range = key
+            else:
+                pfx_set_name, ip_pfx, len_range = key
+                seq = None
+            syslog.syslog(syslog.LOG_DEBUG, 'Init Config DB Data: Prefix %s range %s of set %s' % (ip_pfx, len_range, pfx_set_name))
+            if len_range == 'exact':
+                len_range = None
+            if pfx_set_name in self.prefix_set_list:
+                try:
+                    self.prefix_set_list[pfx_set_name].add_prefix(ip_pfx, len_range, entry.get('action', 'permit'), seq)
+                except ValueError:
+                    pass
         self.as_path_set_list = {}
         aspath_table = self.config_db.get_table('AS_PATH_SET')
         for key, entry in aspath_table.items():
@@ -2592,13 +2601,11 @@ class BGPConfigDaemon:
             ('SRV6_MY_SIDS', self.bgp_table_handler_common),
         ]
         self.bgp_message = queue.Queue(0)
-        self.table_data_cache = self.config_db.get_table_data([
-            tbl for tbl, _ in self.table_handler_list if tbl not in ('PREFIX_SET', 'PREFIX')
-        ])
+        self.table_data_cache = self.config_db.get_table_data([tbl for tbl, _ in self.table_handler_list])
         syslog.syslog(syslog.LOG_DEBUG, 'Init Cached DB data')
         for key, entry in self.table_data_cache.items():
             syslog.syslog(syslog.LOG_DEBUG, '  %-20s : %s' % (key, entry))
-        if replay:
+        if self.config_mode == "unified" and self.use_template_render_for_restore == 'false':
             for table, _ in self.table_handler_list:
                 table_list = self.config_db.get_table(table)
                 for key, data in table_list.items():
@@ -3146,33 +3153,116 @@ class BGPConfigDaemon:
                         else:
                             upd_val = dval.data
                         comm_set.db_data_to_attr(dkey, upd_val)
-            elif table in ('NEIGHBOR_SET', 'NEXTHOP_SET'):
-                pfx_set_name = self.get_prefix_set_name(prefix, table)
-                if 'address' not in data or data['address'].op == CachedDataWithOp.OP_NONE:
-                    continue
-                ip_addr_list = data['address'].data
-                if pfx_set_name in self.prefix_set_list:
-                    af = self.prefix_set_list[pfx_set_name].af
-                    command = ['vtysh', '-c', 'configure terminal',
-                               '-c', 'no {} prefix-list {}'.format(('ip' if af == socket.AF_INET else 'ipv6'), pfx_set_name)]
-                    if not self.__run_command(table, command):
-                        syslog.syslog(syslog.LOG_ERR, 'failed to delete existing prefix-set {}'.format(pfx_set_name))
-                        continue
-                    del(self.prefix_set_list[pfx_set_name])
+            elif table == 'PREFIX_SET':
+                pfx_set_name = prefix
                 if not del_table:
-                    prefix_set = MatchPrefixList()
-                    for ip_addr in ip_addr_list:
-                        try:
-                            prefix_set.add_prefix(ip_addr)
-                        except ValueError:
+                    if pfx_set_name in self.prefix_set_list:
+                        syslog.syslog(syslog.LOG_DEBUG, 'prefix-set %s exists with af %d' %
+                                (pfx_set_name, self.prefix_set_list[pfx_set_name].af))
+                        continue
+                    if 'mode' not in data:
+                        syslog.syslog(syslog.LOG_ERR, 'no mode given for prefix-set %s' % pfx_set_name)
+                        continue
+                    set_mode = data['mode'].data.lower()
+                    self.prefix_set_list[pfx_set_name] = MatchPrefixList(set_mode)
+                    self.__replay_pending_prefixes(pfx_set_name)
+                else:
+                    if pfx_set_name in self.prefix_set_list:
+                        del(self.prefix_set_list[pfx_set_name])
+                for _, dval in data.items():
+                    dval.status = CachedDataWithOp.STAT_SUCC
+            elif table == 'PREFIX' or table == 'NEIGHBOR_SET' or table == 'NEXTHOP_SET':
+                pfx_set_name = self.get_prefix_set_name(prefix, table)
+                if table == 'PREFIX':
+                    if pfx_set_name not in self.prefix_set_list:
+                        if del_table:
+                            pending = self.pending_prefix_keys.get(pfx_set_name)
+                            if pending is not None:
+                                pending.pop(key, None)
+                                if not pending:
+                                    del self.pending_prefix_keys[pfx_set_name]
+                        elif key is not None:
+                            self.pending_prefix_keys.setdefault(pfx_set_name, {})[key] = None
+                        continue
+                    keys = key.split('|')
+                    if len(keys) == 3:
+                        seq = keys[0]
+                        ip_pfx = keys[1]
+                        len_range = keys[2]
+                    else:
+                        ip_pfx = keys[0]
+                        len_range = keys[1]
+                        seq = None
+                    if len_range == 'exact':
+                        len_range = None
+                    pfx_action = data.get('action', None)
+                    if pfx_action is None or pfx_action.op == CachedDataWithOp.OP_NONE:
+                        continue
+                    af = self.prefix_set_list[pfx_set_name].af
+                    if af == socket.AF_INET:
+                        # use table daemons setting
+                        daemons = None
+                    else:
+                        daemons = ['bgpd', 'mgmtd']
+                    if pfx_action.op == CachedDataWithOp.OP_DELETE or pfx_action.op == CachedDataWithOp.OP_UPDATE:
+                        del_pfx, pfx_idx = self.prefix_set_list[pfx_set_name].get_prefix(ip_pfx, len_range,
+                                                                                         pfx_action.data, seq)
+                        if del_pfx is None:
+                            syslog.syslog(syslog.LOG_ERR, 'prefix of {} with range {} not found from prefix-set {}'.\
+                                            format(ip_pfx, len_range, pfx_set_name))
                             continue
-                    for prefix in prefix_set:
                         command = ['vtysh', '-c', 'configure terminal',
-                                   '-c', '{} prefix-list {} {}'.format(('ip' if prefix_set.af == socket.AF_INET else 'ipv6'), pfx_set_name, str(prefix))]
+                                   '-c', 'no {} prefix-list {} {}'.format(('ip' if af == socket.AF_INET else 'ipv6'), pfx_set_name, str(del_pfx))]
+                        if not self.__run_command(table, command, daemons):
+                            syslog.syslog(syslog.LOG_ERR, 'failed to delete prefix %s with range %s from set %s' %
+                                          (ip_pfx, len_range, pfx_set_name))
+                            continue
+                        del(self.prefix_set_list[pfx_set_name][pfx_idx])
+                    if pfx_action.op == CachedDataWithOp.OP_ADD or pfx_action.op == CachedDataWithOp.OP_UPDATE:
+                        try:
+                            add_pfx = self.prefix_set_list[pfx_set_name].add_prefix(ip_pfx, len_range, pfx_action.data,
+                                                                                    seq)
+                        except ValueError:
+                            syslog.syslog(syslog.LOG_ERR, 'failed to update prefix-set %s in cache with prefix %s range %s' %
+                                    (pfx_set_name, ip_pfx, len_range))
+                            continue
+                        command = ['vtysh', '-c', 'configure terminal',
+                                   '-c', '{} prefix-list {} {}'.format(('ip' if af == socket.AF_INET else 'ipv6'), pfx_set_name, str(add_pfx))]
+                        if not self.__run_command(table, command, daemons):
+                            syslog.syslog(syslog.LOG_ERR, 'failed to add prefix %s with range %s to set %s' %
+                                          (ip_pfx, len_range, pfx_set_name))
+                            # revert cached update on failure
+                            del_pfx, pfx_idx = self.prefix_set_list[pfx_set_name].get_prefix(ip_pfx, len_range,
+                                                                                             pfx_action.data, seq)
+                            if del_pfx is not None:
+                                del(self.prefix_set_list[pfx_set_name][pfx_idx])
+                            continue
+                else:
+                    if 'address' not in data or data['address'].op == CachedDataWithOp.OP_NONE:
+                        continue
+                    ip_addr_list = data['address'].data
+                    if pfx_set_name in self.prefix_set_list:
+                        af = self.prefix_set_list[pfx_set_name].af
+                        command = ['vtysh', '-c', 'configure terminal',
+                                   '-c', 'no {} prefix-list {}'.format(('ip' if af == socket.AF_INET else 'ipv6'), pfx_set_name)]
                         if not self.__run_command(table, command):
                             syslog.syslog(syslog.LOG_ERR, 'failed to delete existing prefix-set {}'.format(pfx_set_name))
                             continue
-                    self.prefix_set_list[pfx_set_name] = prefix_set
+                        del(self.prefix_set_list[pfx_set_name])
+                    if not del_table:
+                        prefix_set = MatchPrefixList()
+                        for ip_addr in ip_addr_list:
+                            try:
+                                prefix_set.add_prefix(ip_addr)
+                            except ValueError:
+                                continue
+                        for prefix in prefix_set:
+                            command = ['vtysh', '-c', 'configure terminal',
+                                       '-c', '{} prefix-list {} {}'.format(('ip' if prefix_set.af == socket.AF_INET else 'ipv6'), pfx_set_name, str(prefix))]
+                            if not self.__run_command(table, command):
+                                syslog.syslog(syslog.LOG_ERR, 'failed to delete existing prefix-set {}'.format(pfx_set_name))
+                                continue
+                        self.prefix_set_list[pfx_set_name] = prefix_set
                 for _, dval in data.items():
                     dval.status = CachedDataWithOp.STAT_SUCC
             elif table == 'AS_PATH_SET':
@@ -4116,128 +4206,27 @@ class BGPConfigDaemon:
             del(self.table_data_cache[table_key])
 
 
-    def __run_prefix_command(self, name, af, entry=None, delete=False):
-        family = 'ip' if af == socket.AF_INET else 'ipv6'
-        command = '{}{} prefix-list {}'.format('no ' if delete else '', family, name)
-        if entry is not None:
-            command += ' ' + str(entry)
-        daemons = None if af == socket.AF_INET else ['bgpd', 'mgmtd']
-        return self.__run_command('PREFIX', ['vtysh', '-c', 'configure terminal', '-c', command], daemons)
-
-    def __apply_prefix_set(self, name, data):
-        current = self.prefix_set_list.get(name)
-        if data is None:
-            if current and not self.__run_prefix_command(name, current.af, delete=True):
-                return
-            self.prefix_set_list.pop(name, None)
+    def __replay_pending_prefixes(self, name):
+        pending = self.pending_prefix_keys.pop(name, {})
+        if not pending:
             return
 
-        mode = data.get('mode', '').lower()
-        if mode not in ('ipv4', 'ipv6'):
-            syslog.syslog(syslog.LOG_ERR, 'invalid mode for prefix-set {}'.format(name))
+        # A config load may notify for children first. Replay only those
+        # notifications, using the rows that still exist in CONFIG_DB.
+        rows = {key: data for key, data in self.config_db.get_table('PREFIX').items()
+                if isinstance(key, tuple) and len(key) in (3, 4) and key[0] == name}
+        if len({len(key) for key in rows}) > 1:
+            # Changing insertion order in a mixed list can change FRR precedence.
             return
-
-        updated = MatchPrefixList(mode)
-        if current is not None and current.af == updated.af:
-            return
-        if current and not self.__run_prefix_command(name, current.af, delete=True):
-            return
-        self.prefix_set_list[name] = updated
-
-        # CONFIG_DB can notify for a child first. Re-read the current rows
-        # when its parent arrives, so only children that still exist are applied.
-        self.__replay_prefix_members(name)
-
-    def __replay_prefix_members(self, name, unnumbered_only=False):
-        for key, entry in self.config_db.get_table('PREFIX').items():
-            if (isinstance(key, tuple) and len(key) in (3, 4) and key[0] == name
-                    and (not unnumbered_only or len(key) == 3)):
-                self.__apply_prefix(self.config_db.serialize_key(key), entry, refresh=unnumbered_only)
-
-    def __apply_prefix(self, key, data, program=True, refresh=False):
-        name, _, entry_key = key.partition('|')
-        current = self.prefix_set_list.get(name)
-        if current is None:
-            return
-
-        index = next((i for i, entry in enumerate(current) if entry.config_key == entry_key), None)
-        if data is None:
-            # A different CONFIG_DB key can already own this FRR sequence.
-            if index is not None and self.__run_prefix_command(name, current.af, current[index], delete=True):
-                removed = current.pop(index)
-                if removed.sequence_number is not None:
-                    # The numbered entry may have displaced an implicit one.
-                    # Reapply current unnumbered rows by content, even if the
-                    # startup cache could not recover their previous sequences.
-                    self.__replay_prefix_members(name, unnumbered_only=True)
-            return
-
-        try:
-            parts = entry_key.split('|')
-            seq = None
-            if len(parts) == 3:
-                seq_text, ip_prefix, length_range = parts
-                seq = int(seq_text)
-                if not 1 <= seq <= 4294967295:
-                    raise ValueError
-            else:
-                ip_prefix, length_range = parts
-            action = data.get('action', 'permit')
-            if action not in ('permit', 'deny'):
-                raise ValueError
-            candidate = MatchPrefix(current.af, ip_prefix, None if length_range == 'exact' else length_range,
-                                    action, seq)
-        except (ValueError, netaddr.AddrFormatError):
-            syslog.syslog(syslog.LOG_ERR, 'invalid PREFIX entry {}'.format(key))
-            return
-        candidate.config_key = entry_key
-
-        if index is not None and str(current[index]) == str(candidate):
-            if refresh and current[index].frr_sequence is None:
-                # FRR deduplicates this add if the entry is still installed.
-                self.__run_prefix_command(name, current.af, candidate)
-            return
-        if seq is not None:
-            # FRR replaces a numbered entry by sequence. Its delete command
-            # also uses only the sequence, even if old match fields are given.
-            index = next((i for i, entry in enumerate(current) if entry.frr_sequence == seq), None)
-        else:
-            if index is not None:
-                # Unnumbered action updates still delete by content before adding.
-                if program and not self.__run_prefix_command(name, current.af, current[index], delete=True):
-                    return
-                del current[index]
-
-            index = next((i for i, entry in enumerate(current)
-                          if entry == candidate and entry.action == candidate.action), None)
-            if index is not None:
-                owner = current[index]
-                if owner.sequence_number is not None:
-                    # FRR reuses the explicit entry for an identical unnumbered
-                    # add. Its CONFIG_DB key remains responsible for deletion.
-                    return
-                candidate.frr_sequence = owner.frr_sequence
-            elif program and all(entry.frr_sequence is not None for entry in current):
-                # The CLI picks max+5. After a template restore or daemon-only
-                # restart, the installed implicit sequences may be unknown.
-                candidate.frr_sequence = max((entry.frr_sequence for entry in current), default=0) + 5
-
-        if program and not self.__run_prefix_command(name, current.af, candidate):
-            return
-        if index is None:
-            current.append(candidate)
-        else:
-            current[index] = candidate
+        for key in pending:
+            full_key = name + '|' + key
+            row = rows.get(tuple(full_key.split('|')))
+            if row is not None:
+                data = row.copy()
+                self.__add_op_to_data(ExtConfigDBConnector.get_table_key('PREFIX', full_key), data, [])
+                self.bgp_message.put((full_key, False, 'PREFIX', data))
 
     def bgp_table_handler_common(self, table, key, data, comb_attr_list = []):
-        if table in ('PREFIX_SET', 'PREFIX'):
-            if self.__validate_bgp_table_input(table, key, data or {}) is None:
-                return
-            if table == 'PREFIX_SET':
-                self.__apply_prefix_set(key, data)
-            else:
-                self.__apply_prefix(key, data)
-            return
         syslog.syslog(syslog.LOG_DEBUG, '----------------------------------')
         syslog.syslog(syslog.LOG_DEBUG, ' BGP table handling')
         syslog.syslog(syslog.LOG_DEBUG, '----------------------------------')
