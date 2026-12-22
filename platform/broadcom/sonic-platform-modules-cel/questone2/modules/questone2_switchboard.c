@@ -1639,18 +1639,12 @@ unlock:
 }
 
 #ifndef TEST_MODE
-static int fpga_i2c_startup_clear_mux(struct i2c_adapter *adapter, bool optics)
+static void fpga_i2c_startup_clear_mux(struct device *dev, struct i2c_adapter *adapter, bool optics)
 {
     struct i2c_dev_data *dev_data = i2c_get_adapdata(adapter);
     unsigned int master = dev_data->pca9548.master_bus - 1;
     unsigned char addr = dev_data->pca9548.switch_addr;
     int attempt, ret;
-
-    /* Master 7 has a single fan mux. Its first transfer selects one
-     * channel and deselects the rest in the same control-byte write.
-     */
-    if (!optics && dev_data->pca9548.master_bus == I2C_MASTER_CH_7 && addr == 0x77)
-        return 0;
 
     mutex_lock(&fpga_i2c_master_locks[master]);
     for (attempt = 0; attempt < FPGA_I2C_STARTUP_CLEAR_ATTEMPTS; attempt++) {
@@ -1670,7 +1664,13 @@ static int fpga_i2c_startup_clear_mux(struct i2c_adapter *adapter, bool optics)
         fpga_i2c_mux_selection[master] = 0;
     }
     mutex_unlock(&fpga_i2c_master_locks[master]);
-    return ret;
+
+    if (ret == -ETIMEDOUT && !optics && master + 1 == I2C_MASTER_CH_7 && addr == 0x77)
+        dev_info(dev, "I2C master %u: fan mux %#x probe clear timed out: %d; transfers remain enabled\n",
+                 master + 1, addr, ret);
+    else if (ret)
+        dev_warn(dev, "I2C master %u: could not clear mux %#x: %d%s\n",
+                 master + 1, addr, ret, optics ? "; transfers on this master blocked" : "");
 }
 #endif
 
@@ -1945,10 +1945,7 @@ static int seastone2_drv_probe(struct platform_device *pdev)
             continue;
 
         optics = fpga_i2c_bus_dev[portid_count].port_type != NONE;
-        ret = fpga_i2c_startup_clear_mux(adapter, optics);
-        if (ret)
-            dev_warn(&pdev->dev, "I2C master %u: could not clear mux %#x: %d%s\n",
-                     master_bus, switch_addr, ret, optics ? "; transfers on this master blocked" : "");
+        fpga_i2c_startup_clear_mux(&pdev->dev, adapter, optics);
         prev_i2c_switch = mux;
     }
 #endif
