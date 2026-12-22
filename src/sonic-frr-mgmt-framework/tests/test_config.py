@@ -949,6 +949,37 @@ def test_prefix_set_and_prefix_in_same_handler_pass(run_cmd):
     assert run_cmd.call_count == 1
 
 
+class FrrPrefixListModel:
+    """Model the FRR CLI's explicit and implicit sequence ownership."""
+
+    def __init__(self):
+        self.entries = {}
+
+    def __call__(self, table, command, use_bgpd_client, daemons):
+        assert (table, use_bgpd_client, daemons) == ('PREFIX', True, ['bgpd', 'mgmtd'])
+        words = command[-1].split()
+        delete = words[0] == 'no'
+        entry = words[4:] if delete else words[3:]
+        if entry[0] == 'seq':
+            sequence = int(entry[1])
+            match = ' '.join(entry[2:])
+        else:
+            match = ' '.join(entry)
+            # FRR reuses a matching entry; otherwise it allocates max+5.
+            sequence = next((seq for seq, value in sorted(self.entries.items()) if value == match), None)
+            if sequence is None:
+                if delete:
+                    return False
+                sequence = max(self.entries, default=0) + 5
+                if sequence > 4294967295:
+                    return False
+        if delete:
+            self.entries.pop(sequence, None)
+        else:
+            self.entries[sequence] = match
+        return True
+
+
 @pytest.mark.parametrize('add_first', [False, True])
 @pytest.mark.parametrize('sequence', ['', '10|'])
 @patch.dict('sys.modules', **mockmapping)
@@ -956,23 +987,8 @@ def test_prefix_set_and_prefix_in_same_handler_pass(run_cmd):
 def test_prefix_delete_then_add_is_programmed(run_cmd, sequence, add_first):
     from frrcfgd.frrcfgd import BGPConfigDaemon
 
-    # FRR 10.7.1 indexes numbered entries by sequence for both add and
-    # delete. For unnumbered entries it finds the match by content.
-    installed = {}
-
-    def apply_command(table, command, use_bgpd_client, daemons):
-        assert (table, use_bgpd_client, daemons) == ('PREFIX', True, ['bgpd', 'mgmtd'])
-        words = command[-1].split()
-        delete = words[0] == 'no'
-        entry = words[4:] if delete else words[3:]
-        index = entry[1] if entry[0] == 'seq' else tuple(entry)
-        if delete:
-            del installed[index]
-        else:
-            installed[index] = ' '.join(entry)
-        return True
-
-    run_cmd.side_effect = apply_command
+    installed = FrrPrefixListModel()
+    run_cmd.side_effect = installed
     daemon = BGPConfigDaemon()
     handle = daemon.bgp_table_handler_common
     old_key = f'ZEBRA-MATCH|{sequence}2001:db8::/64|80..120'
@@ -988,8 +1004,73 @@ def test_prefix_delete_then_add_is_programmed(run_cmd, sequence, add_first):
         handle('PREFIX', new_key, {'action': 'permit'})
 
     expected = ('seq 10 ' if sequence else '') + 'permit 2001:db8::/64 ge 70 le 100'
-    assert list(installed.values()) == [expected]
+    assert list(installed.entries.values()) == ['permit 2001:db8::/64 ge 70 le 100']
     assert [str(prefix) for prefix in daemon.prefix_set_list['ZEBRA-MATCH']] == [expected]
+
+
+@pytest.mark.parametrize('explicit_first', [False, True])
+@pytest.mark.parametrize('same_match', [False, True])
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+def test_mixed_prefix_survives_explicit_delete(run_cmd, same_match, explicit_first):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    installed = FrrPrefixListModel()
+    run_cmd.side_effect = installed
+    daemon = BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+    daemon.config_db.serialize_key.side_effect = '|'.join
+    db_rows = {}
+    daemon.config_db.get_table.side_effect = lambda table: db_rows.copy() if table == 'PREFIX' else {}
+    handle('PREFIX_SET', 'V6', {'mode': 'ipv6'})
+
+    legacy = ('V6', '2001:db8::/64', 'exact')
+    explicit = ('V6', '5', '2001:db8::/64' if same_match else '2001:db8:0:1::/64', 'exact')
+    for key in ((explicit, legacy) if explicit_first else (legacy, explicit)):
+        db_rows[key] = {'action': 'permit'}
+        handle('PREFIX', '|'.join(key), db_rows[key].copy())
+
+    # If FRR assigned a different slot, a replay must preserve that slot.
+    legacy_sequence = 10 if explicit_first and not same_match else 5
+    del db_rows[explicit]
+    handle('PREFIX', '|'.join(explicit), None)
+    assert installed.entries == {legacy_sequence: 'permit 2001:db8::/64'}
+    handle('PREFIX', '|'.join(legacy), db_rows[legacy].copy())
+
+    assert installed.entries == {legacy_sequence: 'permit 2001:db8::/64'}
+    entries = daemon.prefix_set_list['V6']
+    assert [(entry.config_key, str(entry)) for entry in entries] == [
+        ('|'.join(legacy[1:]), 'permit 2001:db8::/64')
+    ]
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+def test_mixed_prefix_survives_explicit_delete_after_daemon_restart(run_cmd):
+    from frrcfgd import frrcfgd
+
+    installed = FrrPrefixListModel()
+    installed.entries = {5: 'permit 2001:db8:0:1::/64'}
+    run_cmd.side_effect = installed
+    legacy = ('V6', '2001:db8::/64', 'exact')
+    explicit = ('V6', '5', '2001:db8:0:1::/64', 'exact')
+    rows = {legacy: {'action': 'permit'}, explicit: {'action': 'permit'}}
+    tables = {'PREFIX_SET': {'V6': {'mode': 'IPv6'}}, 'PREFIX': rows}
+    db = MagicMock()
+    db.get_entry.return_value = {'docker_routing_config_mode': 'unified'}
+    db.get_table.side_effect = lambda table: tables.get(table, {})
+    db.serialize_key.side_effect = lambda key: '|'.join(key) if isinstance(key, tuple) else key
+    with patch.object(frrcfgd, 'ExtConfigDBConnector', return_value=db):
+        daemon = frrcfgd.BGPConfigDaemon()
+
+    run_cmd.assert_not_called()
+    del rows[explicit]
+    daemon.bgp_table_handler_common('PREFIX', '|'.join(explicit), None)
+
+    assert installed.entries == {5: 'permit 2001:db8::/64'}
+    assert [(entry.config_key, str(entry)) for entry in daemon.prefix_set_list['V6']] == [
+        ('|'.join(legacy[1:]), 'permit 2001:db8::/64')
+    ]
 
 
 @patch.dict('sys.modules', **mockmapping)

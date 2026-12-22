@@ -1653,6 +1653,7 @@ class MatchPrefix:
             self.min_len = self.max_len = None
         self.action = action
         self.sequence_number = sequence_number
+        self.frr_sequence = sequence_number
         self.config_key = None
     def __hash__(self):
         return hash((self.ip_prefix, self.min_len, self.max_len))
@@ -4145,11 +4146,15 @@ class BGPConfigDaemon:
 
         # CONFIG_DB can notify for a child first. Re-read the current rows
         # when its parent arrives, so only children that still exist are applied.
-        for key, entry in self.config_db.get_table('PREFIX').items():
-            if isinstance(key, tuple) and key[0] == name:
-                self.__apply_prefix(self.config_db.serialize_key(key), entry)
+        self.__replay_prefix_members(name)
 
-    def __apply_prefix(self, key, data, program=True):
+    def __replay_prefix_members(self, name, unnumbered_only=False):
+        for key, entry in self.config_db.get_table('PREFIX').items():
+            if (isinstance(key, tuple) and len(key) in (3, 4) and key[0] == name
+                    and (not unnumbered_only or len(key) == 3)):
+                self.__apply_prefix(self.config_db.serialize_key(key), entry, refresh=unnumbered_only)
+
+    def __apply_prefix(self, key, data, program=True, refresh=False):
         name, _, entry_key = key.partition('|')
         current = self.prefix_set_list.get(name)
         if current is None:
@@ -4159,7 +4164,12 @@ class BGPConfigDaemon:
         if data is None:
             # A different CONFIG_DB key can already own this FRR sequence.
             if index is not None and self.__run_prefix_command(name, current.af, current[index], delete=True):
-                del current[index]
+                removed = current.pop(index)
+                if removed.sequence_number is not None:
+                    # The numbered entry may have displaced an implicit one.
+                    # Reapply current unnumbered rows by content, even if the
+                    # startup cache could not recover their previous sequences.
+                    self.__replay_prefix_members(name, unnumbered_only=True)
             return
 
         try:
@@ -4183,21 +4193,34 @@ class BGPConfigDaemon:
         candidate.config_key = entry_key
 
         if index is not None and str(current[index]) == str(candidate):
+            if refresh and current[index].frr_sequence is None:
+                # FRR deduplicates this add if the entry is still installed.
+                self.__run_prefix_command(name, current.af, candidate)
             return
         if seq is not None:
             # FRR replaces a numbered entry by sequence. Its delete command
             # also uses only the sequence, even if old match fields are given.
-            index = next((i for i, entry in enumerate(current) if entry.sequence_number == seq), None)
-        elif index is not None:
-            # A legacy unnumbered row has no stable FRR sequence for an update.
-            if program and not self.__run_prefix_command(name, current.af, current[index], delete=True):
-                return
-            del current[index]
-            index = None
+            index = next((i for i, entry in enumerate(current) if entry.frr_sequence == seq), None)
         else:
-            # FRR deduplicates entries with identical match fields and action
-            # when no sequence is given. Keep only the latest owning DB key.
-            index = next((i for i, entry in enumerate(current) if str(entry) == str(candidate)), None)
+            if index is not None:
+                # Unnumbered action updates still delete by content before adding.
+                if program and not self.__run_prefix_command(name, current.af, current[index], delete=True):
+                    return
+                del current[index]
+
+            index = next((i for i, entry in enumerate(current)
+                          if entry == candidate and entry.action == candidate.action), None)
+            if index is not None:
+                owner = current[index]
+                if owner.sequence_number is not None:
+                    # FRR reuses the explicit entry for an identical unnumbered
+                    # add. Its CONFIG_DB key remains responsible for deletion.
+                    return
+                candidate.frr_sequence = owner.frr_sequence
+            elif program and all(entry.frr_sequence is not None for entry in current):
+                # The CLI picks max+5. After a template restore or daemon-only
+                # restart, the installed implicit sequences may be unknown.
+                candidate.frr_sequence = max((entry.frr_sequence for entry in current), default=0) + 5
 
         if program and not self.__run_prefix_command(name, current.af, candidate):
             return
