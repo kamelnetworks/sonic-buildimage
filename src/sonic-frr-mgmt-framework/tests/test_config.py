@@ -1001,6 +1001,7 @@ def test_prefix_set_and_prefix_in_same_handler_pass(run_cmd, sequence):
     # The pipelined CONFIG_DB writer used by `config load` can publish
     # PREFIX before PREFIX_SET; this order is not JSON member order.
     handle('PREFIX', key, {'action': 'permit'})
+    assert 'PREFIX&&' + key not in daemon.table_data_cache
     handle('PREFIX', removed, {'action': 'permit'})
     handle('PREFIX', removed, None)
     run_cmd.assert_not_called()
@@ -1068,9 +1069,9 @@ def test_pending_prefix_releases_deleted_keys_and_logs_once(log, run_cmd):
     for key in (stale, stale, deleted):
         handle('PREFIX', key, action.copy())
     diagnostics = [event for event in log.call_args_list
-                   if event.args[0] == syslog.LOG_ERR and 'deferring PREFIX' in event.args[1]]
+                   if 'deferring PREFIX' in event.args[1]]
     assert diagnostics == [
-        call(syslog.LOG_ERR, f'prefix-set V6 missing; deferring PREFIX {key}')
+        call(syslog.LOG_INFO, f'prefix-set V6 missing; deferring PREFIX {key}')
         for key in (stale, deleted)
     ]
 
@@ -1141,6 +1142,42 @@ def test_prefix_delete_then_add_is_programmed(run_cmd):
                 for prefix in daemon.prefix_set_list['ZEBRA-MATCH']] == [
                     'permit 2001:db8::/64 ge 70 le 100'
                 ]
+
+
+@pytest.mark.parametrize('sequence', ['10|', ''])
+@pytest.mark.parametrize(('family', 'cli_family', 'prefix', 'lower', 'upper', 'daemons'), [
+    ('ipv4', 'ip', '192.0.2.0/24', 28, 32, None),
+    ('ipv6', 'ipv6', '2001:db8::/64', 120, 128, ['bgpd', 'mgmtd']),
+])
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=True)
+def test_prefix_replacement_after_set_deleted_first(run_cmd, family, cli_family, prefix, lower, upper,
+                                                     daemons, sequence):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    daemon = BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+    old_key = f'S|{sequence}{prefix}|{lower}..{upper}'
+    new_key = f'S|{sequence}{prefix}|{upper}..{upper}'
+
+    handle('PREFIX_SET', 'S', {'mode': family})
+    handle('PREFIX', old_key, {'action': 'permit'})
+    handle('PREFIX_SET', 'S', None)
+    handle('PREFIX', old_key, None)
+    after_delete = dict(daemon.table_data_cache)
+    handle('PREFIX_SET', 'S', {'mode': family})
+    handle('PREFIX', new_key, {'action': 'permit'})
+    handle('PREFIX', new_key, None)
+    run_cmd.reset_mock()
+    handle('PREFIX', old_key, {'action': 'permit'})
+
+    cli_sequence = 'seq 10 ' if sequence else ''
+    rule = f'{cli_sequence}permit {prefix} ge {lower}'
+    run_cmd.assert_called_once_with('PREFIX', [
+        'vtysh', '-c', 'configure terminal', '-c', f'{cli_family} prefix-list S {rule}',
+    ], True, daemons)
+    assert 'PREFIX&&' + old_key not in after_delete
+    assert [str(entry) for entry in daemon.prefix_set_list['S']] == [rule]
 
 
 @patch.dict('sys.modules', **mockmapping)
