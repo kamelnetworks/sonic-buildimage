@@ -1011,14 +1011,14 @@ def test_prefix_set_and_prefix_in_same_handler_pass(run_cmd, sequence):
     rule = f'{cli_sequence}deny 192.0.2.0/24 le 32'
     run_cmd.assert_called_once_with('PREFIX', [
         'vtysh', '-c', 'configure terminal', '-c', f'ip prefix-list ZEBRA-MATCH {rule}',
-    ], True, None)
+    ], True, ['mgmtd', 'bgpd', 'ospfd', 'pimd'])
     assert [str(entry) for entry in daemon.prefix_set_list['ZEBRA-MATCH']] == [rule]
     handle('PREFIX', key, action.copy())
     assert run_cmd.call_count == 1
 
 
 @pytest.mark.parametrize(('family', 'cli_family', 'prefix', 'daemons'), [
-    ('ipv4', 'ip', '192.0.2.0/24', None),
+    ('ipv4', 'ip', '192.0.2.0/24', ['mgmtd', 'bgpd', 'ospfd', 'pimd']),
     ('ipv6', 'ipv6', '2001:db8::/64', ['mgmtd', 'bgpd', 'ospfd', 'pimd']),
 ])
 @pytest.mark.parametrize('action', [None, 'permit'])
@@ -1146,7 +1146,7 @@ def test_prefix_delete_then_add_is_programmed(run_cmd):
 
 @pytest.mark.parametrize('sequence', ['10|', ''])
 @pytest.mark.parametrize(('family', 'cli_family', 'prefix', 'lower', 'upper', 'daemons'), [
-    ('ipv4', 'ip', '192.0.2.0/24', 28, 32, None),
+    ('ipv4', 'ip', '192.0.2.0/24', 28, 32, ['mgmtd', 'bgpd', 'ospfd', 'pimd']),
     ('ipv6', 'ipv6', '2001:db8::/64', 120, 128, ['mgmtd', 'bgpd', 'ospfd', 'pimd']),
 ])
 @patch.dict('sys.modules', **mockmapping)
@@ -1209,15 +1209,126 @@ def test_prefix_set_delete_removes_list_in_either_order(run_cmd, family, cli_fam
         handle('PREFIX', key, None)
         handle('PREFIX', other, None)
 
-    daemons = None if family == 'ipv4' else ['mgmtd', 'bgpd', 'ospfd', 'pimd']
-    whole_list_delete = call('PREFIX_SET', ['vtysh', '-c', 'configure terminal', '-c',
-                                             f'no {cli_family} prefix-list S'], True, daemons)
+    daemons = ['mgmtd', 'bgpd', 'ospfd', 'pimd']
+    whole_list_delete = call('PREFIX', ['vtysh', '-c', 'configure terminal', '-c',
+                                        f'no {cli_family} prefix-list S'], True, daemons)
     assert whole_list_delete in run_cmd.call_args_list
     assert run_cmd.call_args_list[-1] == whole_list_delete
     if not rows_first:
         assert run_cmd.call_count == 1
     assert 'S' not in daemon.prefix_set_list
     assert not any(key.startswith('PREFIX&&S|') for key in daemon.table_data_cache)
+
+
+@pytest.mark.parametrize(('family', 'cli_family', 'prefix'), [
+    ('ipv4', 'ip', '192.0.2.0/24'),
+    ('ipv6', 'ipv6', '2001:db8::/64'),
+])
+@patch.dict('sys.modules', **mockmapping)
+def test_loaded_prefix_list_update_delete_use_all_daemon_sockets(family, cli_family, prefix):
+    """#381 item 4: updates/deletes apply to lists loaded at construction."""
+    # 19c9a2e4c already covers this path; the round-2 daemon fix is in the
+    # per-row expectations above and in the new set-delete socket test.
+    from threading import Lock
+    from unittest.mock import call
+    from frrcfgd import frrcfgd
+
+    client = frrcfgd.BgpdClientMgr.__new__(frrcfgd.BgpdClientMgr)
+    client.lock = Lock()
+    loaded = ('V6LOADED', '10', prefix, 'exact')
+    with patch.object(frrcfgd, 'ExtConfigDBConnector') as connector:
+        connector.return_value.get_entry.return_value = {}
+        connector.return_value.get_table.side_effect = lambda table: {
+            'PREFIX_SET': {'V6LOADED': {'mode': family}},
+            'PREFIX': {loaded: {'action': 'permit'}},
+        }.get(table, {})
+        connector.return_value.get_table_data.return_value = {}
+        # The constructor loads the list from CONFIG_DB after a bgp restart.
+        daemon = frrcfgd.BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+
+    with patch.object(frrcfgd, 'bgpd_client', client), \
+            patch.object(client, '_BgpdClientMgr__proc_command', return_value=(True, '')) as send:
+        update = f'V6LOADED|10|{prefix}|exact'
+        handle('PREFIX', update, {'action': 'deny'})
+        handle('PREFIX', update, None)
+
+    daemons = ['mgmtd', 'bgpd', 'ospfd', 'pimd']
+    command = f'{cli_family} prefix-list V6LOADED seq 10'
+    changes = [f'{command} deny {prefix}', f'no {command} permit {prefix}']
+    assert send.call_args_list == [
+        call(cmd, daemons)
+        for change in changes
+        for cmd in ('configure terminal', change, 'end')
+    ]
+
+
+@pytest.mark.parametrize(('family', 'cli_family'), [
+    ('ipv4', 'ip'),
+    ('ipv6', 'ipv6'),
+])
+@patch.dict('sys.modules', **mockmapping)
+def test_live_prefix_set_delete_uses_all_prefix_daemons(family, cli_family):
+    """#381 r2: set deletion must reach every daemon, not just bgpd."""
+    from threading import Lock
+    from unittest.mock import call
+    from frrcfgd import frrcfgd
+
+    client = frrcfgd.BgpdClientMgr.__new__(frrcfgd.BgpdClientMgr)
+    client.lock = Lock()
+    prefix = '192.0.2.0/24' if family == 'ipv4' else '2001:db8::/64'
+    daemon = frrcfgd.BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+    key = f'R2|{prefix}|exact'
+
+    with patch.object(frrcfgd, 'bgpd_client', client), \
+            patch.object(client, '_BgpdClientMgr__proc_command', return_value=(True, '')) as send:
+        handle('PREFIX_SET', 'R2', {'mode': family})
+        handle('PREFIX', key, {'action': 'permit'})
+        handle('PREFIX_SET', 'R2', None)
+
+    daemons = ['mgmtd', 'bgpd', 'ospfd', 'pimd']
+    assert send.call_args_list == [
+        call(cmd, daemons)
+        for change in (f'{cli_family} prefix-list R2 permit {prefix}',
+                       f'no {cli_family} prefix-list R2')
+        for cmd in ('configure terminal', change, 'end')
+    ]
+
+
+@pytest.mark.parametrize(('family', 'cli_family'), [
+    ('ipv4', 'ip'),
+    ('ipv6', 'ipv6'),
+])
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', return_value=False)
+@patch('frrcfgd.frrcfgd.syslog.syslog')
+def test_prefix_set_delete_empty_skips_frr_and_cleans_cache(log, run_cmd, family, cli_family):
+    """#381 r2: no FRR list remains after all rows are deleted."""
+    import syslog
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    daemon = BGPConfigDaemon()
+    handle = daemon.bgp_table_handler_common
+    prefix = '192.0.2.0/24' if family == 'ipv4' else '2001:db8::/64'
+    first = f'S|10|{prefix}|exact'
+    second = f'S|20|{prefix}|exact'
+    handle('PREFIX_SET', 'S', {'mode': family})
+    handle('PREFIX', first, {'action': 'permit'})
+    handle('PREFIX', second, {'action': 'deny'})
+    handle('PREFIX', first, None)
+    handle('PREFIX', second, None)
+    assert list(daemon.prefix_set_list['S']) == []
+    run_cmd.reset_mock()
+    log.reset_mock()
+
+    handle('PREFIX_SET', 'S', None)
+
+    run_cmd.assert_not_called()
+    assert 'S' not in daemon.prefix_set_list
+    assert not any(key.startswith('PREFIX&&S|') for key in daemon.table_data_cache)
+    assert not [event for event in log.call_args_list
+                if event.args[0] == syslog.LOG_ERR]
 
 
 @pytest.mark.parametrize(('family', 'cli_family', 'prefix'), [
