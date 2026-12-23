@@ -3168,8 +3168,19 @@ class BGPConfigDaemon:
                     self.prefix_set_list[pfx_set_name] = MatchPrefixList(set_mode)
                     self.__replay_pending_prefixes(pfx_set_name)
                 else:
+                    prefix_set = self.prefix_set_list.get(pfx_set_name)
+                    if prefix_set is not None and len(prefix_set) > 0:
+                        command = ['vtysh', '-c', 'configure terminal',
+                                   '-c', 'no {} prefix-list {}'.format(
+                                       'ip' if prefix_set.af == socket.AF_INET else 'ipv6', pfx_set_name)]
+                        if not self.__run_command('PREFIX', command,
+                                                  BgpdClientMgr.TABLE_DAEMON['PREFIX']):
+                            syslog.syslog(syslog.LOG_ERR, 'failed to delete prefix-set %s from FRR' % pfx_set_name)
+                            continue
                     self.pending_prefix_keys.pop(pfx_set_name, None)
-                    if pfx_set_name in self.prefix_set_list:
+                    if prefix_set is not None:
+                        self.__remember_prefix_rows_for_replay(pfx_set_name)
+                        self.__remove_prefix_set_from_cache(pfx_set_name)
                         del(self.prefix_set_list[pfx_set_name])
                 for _, dval in data.items():
                     dval.status = CachedDataWithOp.STAT_SUCC
@@ -3207,11 +3218,8 @@ class BGPConfigDaemon:
                     if pfx_action is None or pfx_action.op == CachedDataWithOp.OP_NONE:
                         continue
                     af = self.prefix_set_list[pfx_set_name].af
-                    if af == socket.AF_INET:
-                        # use table daemons setting
-                        daemons = None
-                    else:
-                        daemons = ['bgpd', 'mgmtd']
+                    # bgpd, ospfd, pimd and mgmtd all load prefix lists at start-up, so changes must reach all four.
+                    daemons = BgpdClientMgr.TABLE_DAEMON['PREFIX']
                     if pfx_action.op == CachedDataWithOp.OP_DELETE or pfx_action.op == CachedDataWithOp.OP_UPDATE:
                         del_pfx, pfx_idx = self.prefix_set_list[pfx_set_name].get_prefix(ip_pfx, len_range,
                                                                                          pfx_action.data, seq)
@@ -4213,6 +4221,19 @@ class BGPConfigDaemon:
             syslog.syslog(syslog.LOG_INFO, 'delete table row {} from cache'.format(table_key))
             del(self.table_data_cache[table_key])
 
+
+    def __remember_prefix_rows_for_replay(self, name):
+        """Make surviving CONFIG_DB rows eligible for a set recreation."""
+        pending = self.pending_prefix_keys.setdefault(name, {})
+        for key in self.config_db.get_table('PREFIX'):
+            if (isinstance(key, tuple) and len(key) in (3, 4) and key[0] == name):
+                pending['|'.join(key[1:])] = None
+
+    def __remove_prefix_set_from_cache(self, name):
+        """Forget rows whose FRR list was deleted, not their CONFIG_DB rows."""
+        for full_key in list(self.table_data_cache):
+            if full_key.startswith('PREFIX&&' + name + '|'):
+                del(self.table_data_cache[full_key])
 
     def __replay_pending_prefixes(self, name):
         pending = self.pending_prefix_keys.pop(name, {})
