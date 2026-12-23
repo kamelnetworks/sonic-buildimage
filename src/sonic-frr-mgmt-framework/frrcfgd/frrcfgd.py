@@ -3178,6 +3178,8 @@ class BGPConfigDaemon:
                 if table == 'PREFIX':
                     if pfx_set_name not in self.prefix_set_list:
                         if del_table:
+                            # The row is gone from CONFIG_DB even when its set was deleted first.
+                            self.__apply_config_delete_success(data)
                             pending = self.pending_prefix_keys.get(pfx_set_name)
                             if pending is not None:
                                 pending.pop(key, None)
@@ -3186,7 +3188,7 @@ class BGPConfigDaemon:
                         elif key is not None:
                             pending = self.pending_prefix_keys.setdefault(pfx_set_name, {})
                             if key not in pending:
-                                syslog.syslog(syslog.LOG_ERR, 'prefix-set %s missing; deferring PREFIX %s|%s' %
+                                syslog.syslog(syslog.LOG_INFO, 'prefix-set %s missing; deferring PREFIX %s|%s' %
                                               (pfx_set_name, pfx_set_name, key))
                                 pending[key] = None
                         continue
