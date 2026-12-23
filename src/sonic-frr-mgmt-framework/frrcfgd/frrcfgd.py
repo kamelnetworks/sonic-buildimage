@@ -3168,7 +3168,6 @@ class BGPConfigDaemon:
                     self.prefix_set_list[pfx_set_name] = MatchPrefixList(set_mode)
                     self.__replay_pending_prefixes(pfx_set_name)
                 else:
-                    self.pending_prefix_keys.pop(pfx_set_name, None)
                     prefix_set = self.prefix_set_list.get(pfx_set_name)
                     if prefix_set is not None and len(prefix_set) > 0:
                         command = ['vtysh', '-c', 'configure terminal',
@@ -3178,9 +3177,9 @@ class BGPConfigDaemon:
                                                   BgpdClientMgr.TABLE_DAEMON['PREFIX']):
                             syslog.syslog(syslog.LOG_ERR, 'failed to delete prefix-set %s from FRR' % pfx_set_name)
                             continue
-                        self.__remember_prefix_rows_for_replay(pfx_set_name)
-                        self.__remove_prefix_set_from_cache(pfx_set_name)
+                    self.pending_prefix_keys.pop(pfx_set_name, None)
                     if prefix_set is not None:
+                        self.__remember_prefix_rows_for_replay(pfx_set_name)
                         self.__remove_prefix_set_from_cache(pfx_set_name)
                         del(self.prefix_set_list[pfx_set_name])
                 for _, dval in data.items():
@@ -3219,8 +3218,7 @@ class BGPConfigDaemon:
                     if pfx_action is None or pfx_action.op == CachedDataWithOp.OP_NONE:
                         continue
                     af = self.prefix_set_list[pfx_set_name].af
-                    # All daemons load this policy after a restart. Passing
-                    # None would select TABLE_DAEMON['PREFIX_SET'] instead.
+                    # bgpd, ospfd, pimd and mgmtd all load prefix lists at start-up, so changes must reach all four.
                     daemons = BgpdClientMgr.TABLE_DAEMON['PREFIX']
                     if pfx_action.op == CachedDataWithOp.OP_DELETE or pfx_action.op == CachedDataWithOp.OP_UPDATE:
                         del_pfx, pfx_idx = self.prefix_set_list[pfx_set_name].get_prefix(ip_pfx, len_range,

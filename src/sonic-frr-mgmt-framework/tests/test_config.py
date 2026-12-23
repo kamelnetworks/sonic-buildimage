@@ -1370,6 +1370,38 @@ def test_prefix_set_recreate_replays_only_surviving_rows(run_cmd, family, cli_fa
     ]
 
 
+@pytest.mark.parametrize(('family', 'cli_family', 'prefix'), [
+    ('ipv4', 'ip', '192.0.2.0/24'),
+    ('ipv6', 'ipv6', '2001:db8::/64'),
+])
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command', side_effect=[False, True])
+def test_prefix_set_recreate_replays_failed_row(run_cmd, family, cli_family, prefix):
+    """#381 r3: rows which failed to reach FRR still replay on recreation."""
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+
+    daemon = BGPConfigDaemon()
+    daemon.config_db.serialize_key.side_effect = (
+        lambda key: '|'.join(key) if isinstance(key, tuple) else key)
+    rows = {}
+    daemon.config_db.get_table.side_effect = (
+        lambda table: rows.copy() if table == 'PREFIX' else {})
+    handle = daemon.bgp_table_handler_common
+    key = ('S', '10', prefix, 'exact')
+    full_key = '|'.join(key)
+    rows[key] = {'action': 'permit'}
+    handle('PREFIX_SET', 'S', {'mode': family})
+    handle('PREFIX', full_key, rows[key].copy())
+    handle('PREFIX_SET', 'S', None)
+    handle('PREFIX_SET', 'S', {'mode': family})
+
+    command = f'{cli_family} prefix-list S seq 10 permit {prefix}'
+    assert run_cmd.call_count == 2
+    assert [call.args[1][-1] for call in run_cmd.call_args_list] == [command, command]
+    assert 'S' in daemon.prefix_set_list
+    assert len(daemon.prefix_set_list['S']) == 1
+
+
 @patch.dict('sys.modules', **mockmapping)
 @patch('frrcfgd.frrcfgd.g_run_command', side_effect=[True, False])
 @patch('frrcfgd.frrcfgd.syslog.syslog')
