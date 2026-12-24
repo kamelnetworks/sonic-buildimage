@@ -48,7 +48,7 @@ start)
     # retains the historical Questone_2A default.
     platform_path="${QUESTONE2_PLATFORM_PATH:-/usr/share/sonic/device/x86_64-cel_questone_2-r0}"
     hwsku_file="${platform_path}/default_sku"
-    if [ ! -f "$hwsku_file" ]; then
+    if [ ! -s "$hwsku_file" ]; then
         label_command=(questone2_hwsku_label)
         if [ -n "${QUESTONE2_EEPROM_PATH:-}" ]; then
             label_command+=("$QUESTONE2_EEPROM_PATH")

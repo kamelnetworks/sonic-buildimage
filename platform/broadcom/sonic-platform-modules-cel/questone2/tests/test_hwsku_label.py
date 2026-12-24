@@ -197,6 +197,7 @@ def test_init_uses_label_revision_not_product_name(
     (b'R1N26A', 'Questone_2'),
     (b'', 'Questone_2A'),
     (b'unknown', 'Questone_2A'),
+    (b'\xff\xff', 'Questone_2A'),
 ])
 def test_init_selects_expected_hwsku(monkeypatch, tmp_path, label, expected):
     image = write_image(tmp_path / 'eeprom', tlv_image(label))
@@ -235,6 +236,15 @@ def test_existing_default_sku_is_never_changed(monkeypatch, tmp_path):
     assert (platform / 'default_sku').read_text() == 'Questone_2A t1\n'
     (platform / 'default_sku').write_text('Questone_2 t1\n')
     result, platform = run_init(monkeypatch, tmp_path, image)
+    assert (platform / 'default_sku').read_text() == 'Questone_2 t1\n'
+
+
+def test_empty_default_sku_is_selected_again(monkeypatch, tmp_path):
+    image = write_image(tmp_path / 'eeprom', tlv_image(b'R1N25A'))
+    (tmp_path / 'platform').mkdir()
+    (tmp_path / 'platform' / 'default_sku').write_text('')
+    result, platform = run_init(monkeypatch, tmp_path, image)
+    assert result.returncode == 0, result.stderr
     assert (platform / 'default_sku').read_text() == 'Questone_2 t1\n'
 
 

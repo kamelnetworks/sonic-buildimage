@@ -69,10 +69,9 @@ def read_label(path):
         if value_end > image_end:
             raise EepromReadError("Truncated TLV value")
         if code == TLV_LABEL_REVISION:
-            try:
-                return image[offset + 2:value_end].decode("ascii").rstrip("\x00")
-            except UnicodeDecodeError as error:
-                raise EepromReadError("Non-ASCII label revision") from error
+            # The CRC is valid, so odd bytes are an unknown label, not a
+            # failed read.
+            return image[offset + 2:value_end].decode("ascii", "replace").rstrip("\x00")
         offset = value_end
     return None
 
@@ -137,7 +136,7 @@ def main(argv=None):
     if label is None:
         print("")
     else:
-        print(label)
+        print(label.encode("ascii", "replace").decode("ascii"))
     return 0
 
 
