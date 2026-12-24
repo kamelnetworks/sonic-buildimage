@@ -64,17 +64,25 @@ class Thermal(ThermalBase):
             IPMI_SENSOR_NETFN, IPMI_SS_READ_CMD.format(self.sensor_reading_addr))
         if status and len(raw_ss_read.split()) > 0:
             ss_read = raw_ss_read.split()[0]
-            temperature = float(int(ss_read, 16))
+            try:
+                temperature = float(int(ss_read, 16))
+            except ValueError:
+                # A failed/early IPMI transaction can return an error string
+                # with a successful status.  Keep the sensor unavailable rather
+                # than aborting construction of the rest of the platform.
+                pass
 
         if temperature != 0.0:
             if not skip_record:
-                # Record maximum
-                if temperature > self.maximum_thermal:
-                    self.maximum_thermal = temperature
-
-                # Record minimum
-                if temperature < self.minimum_thermal:
+                # A failed constructor reading is represented by DEFAULT_VAL.
+                # Replace that sentinel with the first valid reading instead of
+                # comparing a float with a string on the next sensor poll.
+                if not isinstance(self.minimum_thermal, (int, float)) or temperature < self.minimum_thermal:
                     self.minimum_thermal = temperature
+
+                # Record maximum
+                if not isinstance(self.maximum_thermal, (int, float)) or temperature > self.maximum_thermal:
+                    self.maximum_thermal = temperature
 
             return temperature
         else:

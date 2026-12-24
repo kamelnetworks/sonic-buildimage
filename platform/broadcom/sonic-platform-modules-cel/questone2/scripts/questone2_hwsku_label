@@ -1,0 +1,156 @@
+#!/usr/bin/python3
+"""Read the system EEPROM label without constructing the platform Chassis."""
+
+import argparse
+import binascii
+import logging
+import sys
+import time
+
+
+EEPROM_HEADER_SIZE = 11
+EEPROM_MAX_SIZE = 2048
+EEPROM_DEFAULT_RETRY_SECONDS = 30.0
+EEPROM_RETRY_INTERVAL_SECONDS = 1.0
+TLV_PRODUCT_NAME = 0x21
+TLV_CRC32 = 0xFE
+
+
+class EepromReadError(Exception):
+    """The EEPROM is not ready or does not contain a valid TlvInfo image."""
+
+
+def _read_eeprom(path):
+    try:
+        with open(path, "rb", buffering=0) as eeprom:
+            header = eeprom.read(EEPROM_HEADER_SIZE)
+            if len(header) != EEPROM_HEADER_SIZE:
+                raise EepromReadError("Short TlvInfo header")
+            if header[:8] != b"TlvInfo\x00" or header[8] != 1:
+                raise EepromReadError("Invalid TlvInfo header")
+
+            total_length = (header[9] << 8) | header[10]
+            if not 6 <= total_length <= EEPROM_MAX_SIZE - EEPROM_HEADER_SIZE:
+                raise EepromReadError("Invalid TlvInfo length")
+            image = header + eeprom.read(total_length)
+    except (OSError, EepromReadError) as error:
+        raise EepromReadError(str(error)) from error
+
+    if len(image) != EEPROM_HEADER_SIZE + total_length:
+        raise EepromReadError("Short TlvInfo data")
+    crc_offset = EEPROM_HEADER_SIZE + total_length - 6
+    if image[crc_offset] != TLV_CRC32 or image[crc_offset + 1] != 4:
+        raise EepromReadError("Missing TlvInfo CRC")
+
+    expected_crc = int.from_bytes(image[-4:], "big")
+    # The CRC value is the final four bytes; its TLV header is included in
+    # the checksum, as in TlvInfoDecoder.is_checksum_valid().
+    if binascii.crc32(image[:-4]) & 0xFFFFFFFF != expected_crc:
+        raise EepromReadError("EEPROM CRC mismatch")
+    return image
+
+
+def read_label(path):
+    """Return the Product Name label, or None when the valid EEPROM has none.
+
+    Read and format errors are failures, not a missing-label result.  This lets
+    the caller retry instead of interpreting a transient read as an unknown SKU.
+    """
+    image = _read_eeprom(path)
+    total_length = (image[9] << 8) | image[10]
+    image_end = EEPROM_HEADER_SIZE + total_length - 6
+    offset = EEPROM_HEADER_SIZE
+    while offset < image_end:
+        if offset + 2 > image_end:
+            raise EepromReadError("Truncated TLV header")
+        code = image[offset]
+        length = image[offset + 1]
+        value_end = offset + 2 + length
+        if value_end > image_end:
+            raise EepromReadError("Truncated TLV value")
+        if code == TLV_PRODUCT_NAME:
+            try:
+                return image[offset + 2:value_end].decode("ascii").rstrip("\x00")
+            except UnicodeDecodeError as error:
+                raise EepromReadError("Non-ASCII product label") from error
+        offset = value_end
+    return None
+
+
+def _find_eeprom():
+    """Find the SMBus EEPROM node without constructing platform objects."""
+    for bus in range(2):
+        prefix = "/sys/bus/i2c/devices/i2c-{}/".format(bus)
+        try:
+            with open(prefix + "name") as name_file:
+                if "SMBus iSMT adapter at " not in name_file.readline():
+                    continue
+        except OSError:
+            continue
+        return prefix + "{}-0056/eeprom".format(bus)
+    return None
+
+
+def read_label_with_retry(path, retry_seconds=EEPROM_DEFAULT_RETRY_SECONDS,
+                          retry_interval=EEPROM_RETRY_INTERVAL_SECONDS):
+    """Return (label, error), retrying read failures for a bounded interval."""
+    deadline = time.monotonic() + max(0.0, retry_seconds)
+    state = "error"
+    error = "EEPROM label was not read"
+    while True:
+        try:
+            if path is None:
+                eeprom = _find_eeprom()
+                if eeprom is None:
+                    raise EepromReadError("EEPROM device not found")
+            else:
+                eeprom = path
+            label = read_label(eeprom)
+            if label:
+                return label, None
+            # A valid EEPROM without a Product Name is not a read failure, but
+            # the brief requires an empty read to be retried.  Preserve the
+            # historical fallback to the A HwSKU when the deadline expires.
+            state = "missing"
+            error = None
+        except EepromReadError as read_error:
+            # A failed read after a missing label must not turn into a fallback:
+            # the most recent result was an I/O or validation failure.
+            state = "error"
+            error = str(read_error)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if state == "missing":
+                return "", None
+            logging.error("EEPROM label read failed: %s", error)
+            return None, error
+        delay = min(retry_interval, remaining)
+        if state == "missing":
+            logging.warning("EEPROM label is missing or empty; retrying")
+        else:
+            logging.warning("EEPROM label read failed; retrying: %s", error)
+        time.sleep(delay)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("eeprom", nargs="?", help="system EEPROM sysfs node")
+    parser.add_argument("--retry-seconds", type=float, default=EEPROM_DEFAULT_RETRY_SECONDS)
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+    label, error = read_label_with_retry(args.eeprom, args.retry_seconds)
+    if error:
+        return 1
+    # An empty label represents a valid EEPROM without a product label.  Keep
+    # the distinction from an I/O or CRC failure in the process exit status.
+    if label is None:
+        print("")
+    else:
+        print(label)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
