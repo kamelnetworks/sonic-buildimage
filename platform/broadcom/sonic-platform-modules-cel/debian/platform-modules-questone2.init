@@ -35,7 +35,7 @@ start)
 
     # Add driver to support TLV - EEPROM
     for devnum in 0 1; do
-        devname=`cat /sys/bus/i2c/devices/i2c-${devnum}/name`
+        devname=$(cat /sys/bus/i2c/devices/i2c-${devnum}/name)
         if [[ $devname == 'SMBus iSMT adapter at '* ]]; then
             echo 24lc64t 0x56 > /sys/bus/i2c/devices/i2c-${devnum}/new_device
             echo -n "/sys/bus/i2c/devices/i2c-${devnum}" > /tmp/eeprom_path.txt
@@ -43,28 +43,50 @@ start)
         fi
     done
 
-    # One platform support two hwskus, auto select the correct hwsku
-    # If label is not either Questone-II or Questone-IIA, then Questone-IIA is used by default
-    # Also, the Arctica NX4808xxv and R1N25A is a branded Questone-II.
-    hwsku_file="/usr/share/sonic/device/x86_64-cel_questone_2-r0/default_sku"
-    if [ ! -f $hwsku_file ]; then
-        platform_path="/usr/share/sonic/device/x86_64-cel_questone_2-r0"
+    # Select the HwSKU from the validated EEPROM label.  A read failure must
+    # not be persisted as the default A variant; a valid unknown/missing label
+    # retains the historical Questone_2A default.
+    platform_path="${QUESTONE2_PLATFORM_PATH:-/usr/share/sonic/device/x86_64-cel_questone_2-r0}"
+    hwsku_file="${platform_path}/default_sku"
+    if [ ! -s "$hwsku_file" ]; then
+        label_command=(questone2_hwsku_label)
+        if [ -n "${QUESTONE2_EEPROM_PATH:-}" ]; then
+            label_command+=("$QUESTONE2_EEPROM_PATH")
+        fi
+        label_command+=("--retry-seconds" "${QUESTONE2_RETRY_SECONDS:-30}")
+        if hwsku=$("${label_command[@]}"); then
+            # Keep accepting both the historical compact Arctica label and
+            # the spaced form used by some board labels.
+            normalized_hwsku=$(printf '%s' "$hwsku" | tr -d ' ')
+            case "$normalized_hwsku" in
+                Questone-II|ArcticaNX4808xxv|R1N25A|R1N26A)
+                    selected_hwsku="Questone_2"
+                    ;;
+                *)
+                    selected_hwsku="Questone_2A"
+                    ;;
+            esac
 
-        sleep 1 # Wait for EEPROM driver initialization
-        hwsku=$(decode-syseeprom | grep "Label" | awk '{print $5 $6}')
-
-        cd ${platform_path}
-        if [ x$hwsku = x"Questone-II" ] || [ x$hwsku = x"ArcticaNX4808xxv" ] || \
-           [ x$hwsku = x"R1N25A" ] || [ x$hwsku = x"R1N26A" ]; then
-            echo "Questone_2 t1" > $hwsku_file
-            ln -sf ./Questone_2/platform.json platform.json
-            ln -sf ./Questone_2/platform_components.json platform_components.json
-            ln -sf ./Questone_2/custom_led.bin custom_led.bin
+            # Publish links before default_sku.  The last write is an atomic
+            # rename, so an interrupted run is retried rather than half-written.
+            if [ "$selected_hwsku" = "Questone_2" ]; then
+                link_target="./Questone_2"
+            else
+                link_target="./Questone_2A"
+            fi
+            sku_tmp="${hwsku_file}.tmp.$$"
+            if ln -sfn "$link_target/platform.json" "$platform_path/platform.json" &&
+               ln -sfn "$link_target/platform_components.json" "$platform_path/platform_components.json" &&
+               ln -sfn "$link_target/custom_led.bin" "$platform_path/custom_led.bin" &&
+               printf '%s t1\n' "$selected_hwsku" > "$sku_tmp" &&
+               mv -f "$sku_tmp" "$hwsku_file"; then
+                :
+            else
+                rm -f "$sku_tmp"
+                echo "ERROR: Could not publish HwSKU; leaving default_sku unchanged" >&2
+            fi
         else
-            echo "Questone_2A t1" > $hwsku_file
-            ln -sf ./Questone_2A/platform.json platform.json
-            ln -sf ./Questone_2A/platform_components.json platform_components.json
-            ln -sf ./Questone_2A/custom_led.bin custom_led.bin
+            echo "ERROR: EEPROM label unavailable; HwSKU not selected. The next boot tries again. After that, remove an empty /etc/sonic/config_db.json, run 'config-setup factory' and reboot." >&2
         fi
     fi
 
@@ -81,7 +103,7 @@ start)
 
 stop)
     if [ -f /tmp/eeprom_path.txt ]; then
-        echo 0x56 > `cat /tmp/eeprom_path.txt`/delete_device
+        echo 0x56 > "$(cat /tmp/eeprom_path.txt)"/delete_device
     fi
     echo "done."
     ;;
