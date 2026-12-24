@@ -24,12 +24,16 @@ def load_label_module():
     return module
 
 
-def tlv_image(label=b'R1N25A', include_label=True, extra_label=False):
-    fields = []
+def tlv_image(label=b'R1N25A', include_label=True, product_name=b'Questone-II'):
+    # Keep the four public TLVs distinct so a test cannot accidentally pass by
+    # reading Product Name instead of Label Revision.
+    fields = [
+        (0x21, product_name),
+        (0x22, b'PN-TEST-001'),
+    ]
     if include_label:
-        fields.append((0x21, label))
-    if extra_label:
-        fields.append((0x22, b'part number'))
+        fields.append((0x27, label))
+    fields.append((0x28, b'x86_64-cel_questone_2-r0'))
     payload = b''.join(bytes((code, len(value))) + value for code, value in fields)
     # total_length counts the bytes after the header, including the CRC TLV.
     body = b'TlvInfo\x00\x01' + struct.pack('>H', len(payload) + 6) + payload
@@ -149,16 +153,41 @@ def test_direct_read_retry_is_bounded(label_module, tmp_path, monkeypatch):
     assert len(sleeps) == 2
 
 
+@pytest.mark.parametrize('label', [None, b''], ids=['missing', 'empty'])
 @pytest.mark.skipif(not SCRIPT.exists(), reason='standalone reader is absent on the baseline')
-def test_valid_eeprom_without_label_uses_default_a(label_module, monkeypatch, tmp_path):
-    image = write_image(tmp_path / 'eeprom', tlv_image(include_label=False))
-    assert label_module.read_label(image) is None
-    label, error = label_module.read_label_with_retry(image, retry_seconds=0)
+def test_valid_eeprom_without_label_uses_default_a_without_retry(
+        label_module, monkeypatch, tmp_path, label):
+    image = write_image(
+        tmp_path / 'eeprom', tlv_image(label=label or b'', include_label=label is not None))
+    expected_label = label.decode() if label is not None else None
+    assert label_module.read_label(image) == expected_label
+    monkeypatch.setattr(
+        label_module.time, 'monotonic', iter([0, 1]).__next__)
+
+    def unexpected_sleep(_seconds):
+        raise AssertionError('a valid EEPROM without a Label Revision must not retry')
+
+    monkeypatch.setattr(label_module.time, 'sleep', unexpected_sleep)
+    label, error = label_module.read_label_with_retry(image, retry_seconds=30)
     assert (label, error) == ('', None)
     result, platform = run_init(monkeypatch, tmp_path, image)
     assert result.returncode == 0, result.stderr
     assert (platform / 'default_sku').read_text() == 'Questone_2A t1\n'
     assert os.readlink(platform / 'platform.json') == './Questone_2A/platform.json'
+
+
+@pytest.mark.parametrize('product_name, label, expected', [
+    (b'R1N25A', b'unknown', 'Questone_2A'),
+    (b'unknown-product', b'R1N25A', 'Questone_2'),
+], ids=['product-name-is-not-label-revision', 'label-revision-overrides-product-name'])
+def test_init_uses_label_revision_not_product_name(
+        monkeypatch, tmp_path, product_name, label, expected):
+    image = write_image(
+        tmp_path / 'eeprom', tlv_image(label=label, product_name=product_name))
+    result, platform = run_init(monkeypatch, tmp_path, image)
+    assert result.returncode == 0, result.stderr
+    assert (platform / 'default_sku').read_text() == expected + ' t1\n'
+    assert os.readlink(platform / 'platform.json') == './' + expected + '/platform.json'
 
 
 @pytest.mark.parametrize('label, expected', [
@@ -183,7 +212,7 @@ def test_read_failure_does_not_publish_or_change_existing_sku(monkeypatch, tmp_p
     assert result.returncode == 0
     assert not (platform / 'default_sku').exists()
     assert not (platform / 'platform.json').exists()
-    assert 'leaving HwSKU unchanged' in result.stderr
+    assert 'HwSKU not selected' in result.stderr
 
     (platform / 'default_sku').write_text('Questone_2 t1\n')
     (platform / 'platform.json').write_text('existing link placeholder')
@@ -191,6 +220,13 @@ def test_read_failure_does_not_publish_or_change_existing_sku(monkeypatch, tmp_p
     assert result.returncode == 0
     assert (platform / 'default_sku').read_text() == 'Questone_2 t1\n'
     assert (platform / 'platform.json').read_text() == 'existing link placeholder'
+
+
+def test_read_failure_recommends_manual_factory_recovery(monkeypatch, tmp_path):
+    result, platform = run_init(monkeypatch, tmp_path, tmp_path / 'missing')
+    assert result.returncode == 0
+    assert not (platform / 'default_sku').exists()
+    assert "config-setup factory" in result.stderr
 
 
 def test_existing_default_sku_is_never_changed(monkeypatch, tmp_path):

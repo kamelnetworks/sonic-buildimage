@@ -86,7 +86,7 @@ start)
                 echo "ERROR: Could not publish HwSKU; leaving default_sku unchanged" >&2
             fi
         else
-            echo "ERROR: EEPROM label unavailable; leaving HwSKU unchanged for the next boot" >&2
+            echo "ERROR: EEPROM label unavailable; HwSKU not selected. The next boot tries again. After that, remove an empty /etc/sonic/config_db.json, run 'config-setup factory' and reboot." >&2
         fi
     fi
 

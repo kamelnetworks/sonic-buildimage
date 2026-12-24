@@ -12,7 +12,7 @@ EEPROM_HEADER_SIZE = 11
 EEPROM_MAX_SIZE = 2048
 EEPROM_DEFAULT_RETRY_SECONDS = 30.0
 EEPROM_RETRY_INTERVAL_SECONDS = 1.0
-TLV_PRODUCT_NAME = 0x21
+TLV_LABEL_REVISION = 0x27
 TLV_CRC32 = 0xFE
 
 
@@ -51,7 +51,7 @@ def _read_eeprom(path):
 
 
 def read_label(path):
-    """Return the Product Name label, or None when the valid EEPROM has none.
+    """Return the Label Revision, or None when the valid EEPROM has none.
 
     Read and format errors are failures, not a missing-label result.  This lets
     the caller retry instead of interpreting a transient read as an unknown SKU.
@@ -68,11 +68,11 @@ def read_label(path):
         value_end = offset + 2 + length
         if value_end > image_end:
             raise EepromReadError("Truncated TLV value")
-        if code == TLV_PRODUCT_NAME:
+        if code == TLV_LABEL_REVISION:
             try:
                 return image[offset + 2:value_end].decode("ascii").rstrip("\x00")
             except UnicodeDecodeError as error:
-                raise EepromReadError("Non-ASCII product label") from error
+                raise EepromReadError("Non-ASCII label revision") from error
         offset = value_end
     return None
 
@@ -95,7 +95,6 @@ def read_label_with_retry(path, retry_seconds=EEPROM_DEFAULT_RETRY_SECONDS,
                           retry_interval=EEPROM_RETRY_INTERVAL_SECONDS):
     """Return (label, error), retrying read failures for a bounded interval."""
     deadline = time.monotonic() + max(0.0, retry_seconds)
-    state = "error"
     error = "EEPROM label was not read"
     while True:
         try:
@@ -106,30 +105,20 @@ def read_label_with_retry(path, retry_seconds=EEPROM_DEFAULT_RETRY_SECONDS,
             else:
                 eeprom = path
             label = read_label(eeprom)
-            if label:
-                return label, None
-            # A valid EEPROM without a Product Name is not a read failure, but
-            # the brief requires an empty read to be retried.  Preserve the
-            # historical fallback to the A HwSKU when the deadline expires.
-            state = "missing"
-            error = None
+            # A valid EEPROM without a Label Revision, or with an empty one,
+            # is a definite Questone_2A fallback and must not be retried.
+            if not label:
+                return "", None
+            return label, None
         except EepromReadError as read_error:
-            # A failed read after a missing label must not turn into a fallback:
-            # the most recent result was an I/O or validation failure.
-            state = "error"
             error = str(read_error)
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            if state == "missing":
-                return "", None
             logging.error("EEPROM label read failed: %s", error)
             return None, error
         delay = min(retry_interval, remaining)
-        if state == "missing":
-            logging.warning("EEPROM label is missing or empty; retrying")
-        else:
-            logging.warning("EEPROM label read failed; retrying: %s", error)
+        logging.warning("EEPROM label read failed; retrying: %s", error)
         time.sleep(delay)
 
 
@@ -143,7 +132,7 @@ def main(argv=None):
     label, error = read_label_with_retry(args.eeprom, args.retry_seconds)
     if error:
         return 1
-    # An empty label represents a valid EEPROM without a product label.  Keep
+    # An empty label represents a valid EEPROM without a label revision.  Keep
     # the distinction from an I/O or CRC failure in the process exit status.
     if label is None:
         print("")
