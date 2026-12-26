@@ -351,7 +351,7 @@ dport_map_port_5=55
 dport_map_port_41=56
 
 reglist_enable=1
-scache_filename=/tmp/scache
+#scache_filename=/tmp/scache
 schan_intr_enable=0
 stable_size=0x5500000
 
