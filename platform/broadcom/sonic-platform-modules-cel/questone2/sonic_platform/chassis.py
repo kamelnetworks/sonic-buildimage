@@ -42,6 +42,15 @@ IPMI_SET_SYS_STATUS_LED="ipmitool raw 0x3A 0x0C 0x00 0x03 0x62 {}"
 ORG_HW_REBOOT_CAUSE_FILE="/host/reboot-cause/hw-reboot-cause.txt"
 TMP_HW_REBOOT_CAUSE_FILE="/tmp/hw-reboot-cause.txt"
 
+# Keep these tokens in sync with sonic-host-services' determine-reboot-cause.
+KEXEC_BOOT_TOKENS = {
+    'SONIC_BOOT_TYPE=warm',
+    'SONIC_BOOT_TYPE=fastfast',
+    'SONIC_BOOT_TYPE=fast',
+    'SONIC_BOOT_TYPE=fast-reboot',
+    'SONIC_BOOT_TYPE=express',
+}
+
 class Chassis(ChassisBase):
     """Platform-specific Chassis class"""
     sfp_status_dict={}
@@ -224,6 +233,9 @@ class Chassis(ChassisBase):
             reboot_cause = self.REBOOT_CAUSE_POWER_LOSS
             description = 'Power On Reset'
         elif hw_reboot_cause == "0x00":
+            cmdline = self._api_helper.read_one_line_file('/proc/cmdline') or ''
+            if KEXEC_BOOT_TOKENS.intersection(cmdline.split()):
+                return (self.REBOOT_CAUSE_NON_HARDWARE, 'Kexec reboot')
             reboot_cause = self.REBOOT_CAUSE_POWER_LOSS
             description = 'Power Cycle Reset'
         else:
