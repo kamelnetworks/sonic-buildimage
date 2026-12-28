@@ -1,4 +1,4 @@
-From d7546c487b42d2f55d37f67207783599530a689e Mon Sep 17 00:00:00 2001
+From ab797834b5110bbaab8166cd4367008c89cc209f Mon Sep 17 00:00:00 2001
 From: Codex <noreply@openai.com>
 Date: Mon, 28 Dec 2026 12:24:12 +0000
 Subject: [PATCH] Preserve negotiated LACP retry counts during reboot
@@ -13,11 +13,11 @@ abort. Verify selected members independently and accept both lldpctl JSON
 interface shapes.
 ---
  scripts/fast-reboot                   | 108 ++++---
- scripts/lag_keepalive.py              | 269 +++++++++++++-----
+ scripts/lag_keepalive.py              | 266 +++++++++++++-----
  scripts/teamd_increase_retry_count.py | 387 ++++++++++++++++----------
- tests/lacp_reboot_backport_test.py    | 347 +++++++++++++++++++++++
+ tests/lacp_reboot_backport_test.py    | 374 +++++++++++++++++++++++++
  utilities_common/lacp.py              | 163 +++++++++++
- 5 files changed, 1013 insertions(+), 261 deletions(-)
+ 5 files changed, 1037 insertions(+), 261 deletions(-)
  create mode 100644 tests/lacp_reboot_backport_test.py
  create mode 100644 utilities_common/lacp.py
 
@@ -204,7 +204,7 @@ index f0d4c99..f5c7d76 100755
  # Should never reach here
  error "${REBOOT_TYPE} failed!"
 diff --git a/scripts/lag_keepalive.py b/scripts/lag_keepalive.py
-index 22230ab..5319b79 100644
+index 22230ab..2f68cbf 100644
 --- a/scripts/lag_keepalive.py
 +++ b/scripts/lag_keepalive.py
 @@ -3,6 +3,7 @@
@@ -285,7 +285,7 @@ index 22230ab..5319b79 100644
      l4.actor_system_priority = actorConfig["system_priority"]
      l4.actor_system = actorConfig["system"]
      l4.actor_key = actorConfig["key"]
-@@ -73,57 +95,168 @@ def craft_lacp_packet(portChannelConfig, portName):
+@@ -73,57 +95,165 @@ def craft_lacp_packet(portChannelConfig, portName):
 
 
  def get_lacpdu_per_lag_member(namespace):
@@ -318,7 +318,7 @@ index 22230ab..5319b79 100644
 +        try:
 +            if app_db.get(app_db.APPL_DB, f"LAG_TABLE:{lag}", "oper_status") != "up":
 +                continue
-+            admin_status = config_db.get_entry("PORT", member).get("admin_status")
++            admin_status = config_db.get_entry("PORT", member).get("admin_status", "down")
 +            if admin_status == "down":
                  continue
 -            active_lag_members.append(lag_member)
@@ -384,8 +384,6 @@ index 22230ab..5319b79 100644
 +    covered = True
 +    used_extension = False
 +    for lag, members in standard.items():
-+        # One failed extended send hands the rest of this LAG's turn
-+        # back to standard replay. Other LAGs have independent packets.
 +        upgraded = extended.get(lag, {})
 +        for member, (socket, packet, _) in members.items():
 +            if member in upgraded:
@@ -395,8 +393,7 @@ index 22230ab..5319b79 100644
 +                    continue
 +                except Exception as error:
 +                    log_warning(f"{lag}/{member}: extended LACP send failed: {error}")
-+                    extended.pop(lag, None)
-+                    upgraded = {}
++                    # Send the standard frame this turn and retry the extension next turn.
              try:
                  sendp(packet, socket=socket, verbose=False)
 -            except Exception:
@@ -491,7 +488,7 @@ index 22230ab..5319b79 100644
 
      if multi_asic.is_multi_asic():
          SonicDBConfig.initializeGlobalConfig()
-@@ -133,33 +266,23 @@ def main():
+@@ -133,33 +263,23 @@ def main():
          global SYSLOG_ID
          SYSLOG_ID = f"{SYSLOG_ID}_{args.namespace}"
 
@@ -1044,10 +1041,10 @@ index d057704..0a1d529 100755
 +    sys.exit(main(args.probe_only, args.namespace, args.reboot_state, args.restore))
 diff --git a/tests/lacp_reboot_backport_test.py b/tests/lacp_reboot_backport_test.py
 new file mode 100644
-index 0000000..c6298dc
+index 0000000..bc6692c
 --- /dev/null
 +++ b/tests/lacp_reboot_backport_test.py
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,374 @@
 +"""Pocket tests for the pinned warm-reboot retry-count backport (no sockets)."""
 +import copy
 +import importlib.util
@@ -1183,6 +1180,30 @@ index 0000000..c6298dc
 +    keepalive.log_info.assert_called_once_with("first extended LACP keepalive packet sent")
 +
 +
++def test_failed_extended_send_falls_back_only_for_one_member_and_retries(scripts, snapshot):
++    keepalive, _ = scripts
++    lag = "PortChannel1"
++    snapshot["ports"]["Ethernet4"] = copy.deepcopy(snapshot["ports"]["Ethernet0"])
++    standard = standard_packets(keepalive, snapshot, [lag])
++    packet = keepalive.craft_lacp_packet(snapshot, "Ethernet4")
++    standard[lag]["Ethernet4"] = ("healthy", packet,
++                                  keepalive.member_identity(snapshot["ports"]["Ethernet4"]))
++    snapshot["runner"]["retry_count"] = 5
++    extended = {lag: keepalive.extended_packets(lag, standard[lag], snapshot)}
++    attempts = []
++
++    def send(packet, socket, verbose):
++        attempts.append((socket, bytes(packet)[15]))
++        if len(attempts) == 1:
++            raise OSError("transient extended send failure")
++
++    keepalive.sendp = send
++    assert keepalive.send_packets(standard, extended) == (True, True)
++    assert keepalive.send_packets(standard, extended) == (True, True)
++    assert attempts == [(lag, 0xf1), (lag, 1), ("healthy", 0xf1),
++                        (lag, 0xf1), ("healthy", 0xf1)]
++
++
 +def test_standard_replay_continues_during_retry_helper_transaction(scripts, snapshot, tmp_path):
 +    keepalive, retry = scripts
 +    path = tmp_path / "host.json"
@@ -1295,25 +1316,28 @@ index 0000000..c6298dc
 +    assert bytes(retry.sendp.call_args.args[0])[74] == 4
 +
 +
-+def test_worker_reports_missing_active_member_after_sending_covered_bundle(scripts, snapshot, monkeypatch):
++@pytest.mark.parametrize("admin_fields, expected_status",
++                         [({"admin_status": "up"}, 1), ({"mtu": "9100"}, 0)])
++def test_worker_requires_coverage_only_for_admin_up_members(
++        scripts, snapshot, monkeypatch, admin_fields, expected_status):
 +    keepalive, _ = scripts
 +    app = Mock()
 +    app.get_keys.return_value = [("PortChannel1", "Ethernet0"), ("PortChannel2", "Ethernet4")]
 +    app.get.return_value = "up"
 +    config = Mock()
-+    config.get_entry.return_value = {"admin_status": "up"}
++    config.get_entry.side_effect = [{"admin_status": "up"}, admin_fields]
 +    keepalive.ConfigDBConnector.side_effect = [app, config]
 +    keepalive.get_port_channel_config = Mock(return_value=snapshot)
 +    monkeypatch.setattr(keepalive.conf, "L2socket", Mock(return_value="socket0"))
 +    monkeypatch.setattr(sys, "argv", ["lag_keepalive.py", "--fork-into-background"])
 +    keepalive.sendp = Mock()
-+    fork = Mock()
++    fork = Mock(return_value=1)
 +    monkeypatch.setattr(keepalive.os, "fork", fork)
 +
-+    assert keepalive.main() == 1
++    assert keepalive.main() == expected_status
 +    assert bytes(keepalive.sendp.call_args.args[0])[15] == 1
 +    keepalive.sendp.assert_called_once()
-+    fork.assert_not_called()
++    assert fork.call_count == (0 if expected_status else 1)
 +
 +
 +@pytest.mark.parametrize(("keepalive_rc", "probe_rc", "arm_rc", "shutdown_rc"), [
