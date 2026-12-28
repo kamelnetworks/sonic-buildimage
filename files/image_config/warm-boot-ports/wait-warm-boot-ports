@@ -1,0 +1,28 @@
+#!/bin/bash
+
+# Enable the pilot on the platform where the startup overlap was measured.
+platform=$(sonic-db-cli CONFIG_DB HGET 'DEVICE_METADATA|localhost' platform) || exit 0
+[[ "$platform" == x86_64-cel_questone_2-r0 ]] || exit 0
+
+port_keys=$(sonic-db-cli CONFIG_DB KEYS 'PORT|*') || exit 0
+[[ -n "$port_keys" ]] || exit 0
+mapfile -t port_keys <<< "$port_keys"
+
+ports_exist() {
+    local key
+    for key in "${port_keys[@]}"; do
+        [[ "$key" == PORT\|?* && -e "/sys/class/net/${key#PORT|}" ]] || return 1
+    done
+}
+
+# The warm RDB can already contain PortInitDone. Require the configured
+# kernel devices from this boot as well, even if the table still has that row.
+while (( SECONDS < 55 )); do
+    if ports_exist && [[ "$(sonic-db-cli APPL_DB HGET PORT_TABLE:PortInitDone lanes)" == 0 ]]; then
+        echo "Warm boot ports available"
+        exit 0
+    fi
+    sleep 0.5
+done
+
+echo "Timed out waiting for warm boot ports; continuing management startup" >&2

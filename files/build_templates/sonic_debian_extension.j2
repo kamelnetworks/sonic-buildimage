@@ -530,6 +530,14 @@ sudo mkdir -p $FILESYSTEM_ROOT/etc/systemd/system/logrotate.timer.d
 sudo cp $IMAGE_CONFIGS/logrotate/timerOverride.conf $FILESYSTEM_ROOT/etc/systemd/system/logrotate.timer.d/
 echo "logrotate-config.service" | sudo tee -a $GENERATED_SERVICE_FILE
 
+{% if sonic_asic_platform == 'broadcom' %}
+# Pull in the warm boot port wait from logrotate configuration.
+sudo install -m 755 "$IMAGE_CONFIGS/warm-boot-ports/wait-warm-boot-ports" "$FILESYSTEM_ROOT/usr/bin/"
+sudo install -m 644 "$IMAGE_CONFIGS/warm-boot-ports/warm-boot-ports.service" "$FILESYSTEM_ROOT_USR_LIB_SYSTEMD_SYSTEM/"
+sudo install -D -m 644 "$IMAGE_CONFIGS/warm-boot-ports/after-warm-boot-ports.conf" \
+    "$FILESYSTEM_ROOT_USR_LIB_SYSTEMD_SYSTEM/logrotate-config.service.d/after-warm-boot-ports.conf"
+{% endif %}
+
 # Copy systemd-journald configuration files
 sudo cp -f $IMAGE_CONFIGS/systemd/journald.conf $FILESYSTEM_ROOT/etc/systemd/
 

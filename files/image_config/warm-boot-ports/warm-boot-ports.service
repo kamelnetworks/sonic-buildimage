@@ -1,0 +1,11 @@
+[Unit]
+Description=Wait for warm boot port initialization before optional management services
+ConditionKernelCommandLine=SONIC_BOOT_TYPE=warm
+After=database.service config-setup.service
+JobTimeoutSec=65s
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/wait-warm-boot-ports
+TimeoutStartSec=60s
+RemainAfterExit=yes
