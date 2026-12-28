@@ -19,3 +19,5 @@
 0019-config-keep-live-ports-across-equivalent-breakout-modes.patch
 0020-report-route-programming-defects.patch
 0021-show-queue-and-buffer-pool-occupancy.patch
+0022-preserve-lacp-retry-count-during-warm-reboot.patch
+0023-lacp-probe-unified-bgp-neighbors.patch
