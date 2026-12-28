@@ -901,6 +901,17 @@ class SonicUtilitiesPatchTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_lacp_retry_count_reboot(self):
+        proc = subprocess.run(
+            [sys.executable, '-m', 'pytest', '--noconftest', '-q', '-p', 'no:cacheprovider',
+             str(self.tmp / 'tests' / 'lacp_reboot_backport_test.py')],
+            cwd=self.tmp,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
     def test_cuj14_show_commands_do_not_traceback(self):
         patches = {
             '0010-show-bmp-tables-handle-missing-bmp-config.patch':
