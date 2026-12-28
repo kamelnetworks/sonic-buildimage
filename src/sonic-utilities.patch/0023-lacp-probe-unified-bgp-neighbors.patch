@@ -1,0 +1,284 @@
+From acb72903e09159e77b3d2f881269c1dcc1692ee7 Mon Sep 17 00:00:00 2001
+From: Codex <noreply@openai.com>
+Date: Mon, 28 Dec 2026 12:26:44 +0000
+Subject: [PATCH] Find directly connected unified BGP neighbors for the LACP
+ probe
+
+---
+ tests/lacp_reboot_backport_test.py |  87 ++++++++++++++++
+ utilities_common/lacp.py           | 154 ++++++++++++++++-------------
+ 2 files changed, 174 insertions(+), 67 deletions(-)
+
+diff --git a/tests/lacp_reboot_backport_test.py b/tests/lacp_reboot_backport_test.py
+index c82deaf..a75a6c9 100644
+--- a/tests/lacp_reboot_backport_test.py
++++ b/tests/lacp_reboot_backport_test.py
+@@ -211,3 +211,90 @@ def test_abort_and_post_commit_return_have_distinct_cleanup():
+     after_commit = reboot.split("mark_reboot_hooks_committed\n", 1)[1]
+     assert "trap restore_lacp_retry_counts_all EXIT" in after_commit
+     assert "if ${REBOOT_METHOD}; then" in after_commit
++
++
++@pytest.fixture
++def bgp_tables(scripts, monkeypatch):
++    from utilities_common import lacp
++
++    tables = {
++        "LAG_TABLE": {
++            lag: {"admin_status": "up", "oper_status": "up"}
++            for lag in ("PortChannel1", "PortChannel2", "PortChannel3")
++        },
++        "PORTCHANNEL_INTERFACE": {
++            "PortChannel1|192.0.2.0/31": {},
++            "PortChannel2": {"vrf_name": "VrfBlue"},
++            "PortChannel2|192.0.2.0/31": {},
++            "PortChannel3|2001:db8::/127": {},
++        },
++        "DEVICE_METADATA": {"localhost": {"default_bgp_status": "up"}},
++        "BGP_NEIGHBOR": {},
++        "BGP_PEER_GROUP": {},
++    }
++
++    def table(connector, name):
++        rows = tables[name]
++        return Mock(getKeys=lambda: list(rows),
++                    get=lambda key: (key in rows, list(rows.get(key, {}).items())))
++
++    route = Mock()
++    monkeypatch.setattr(lacp, "Table", table)
++    monkeypatch.setattr(lacp, "subprocess", types.SimpleNamespace(
++        run=route, SubprocessError=subprocess.SubprocessError), raising=False)
++    return lacp.get_retry_count_port_channels, tables, route
++
++
++def test_unified_direct_numbered_peer_without_update_source(bgp_tables):
++    eligible, tables, route = bgp_tables
++    tables["BGP_NEIGHBOR"]["VrfBlue|192.0.2.1"] = {"admin_status": "up"}
++    route.return_value.stdout = '[{"dev":"PortChannel2","prefsrc":"192.0.2.0"}]'
++    assert eligible() == {"PortChannel2"}
++    assert route.call_args.args[0] == ["ip", "-j", "-4", "route", "get", "192.0.2.1", "vrf", "VrfBlue"]
++
++
++@pytest.mark.parametrize("route_json", [
++    '[{"dev":"PortChannel2","prefsrc":"192.0.2.0","gateway":"192.0.2.1"}]',
++    '[{"dev":"PortChannel1","prefsrc":"192.0.2.0"}]',
++    '[{"dev":"PortChannel2","prefsrc":"192.0.2.9"}]',
++])
++def test_unified_route_must_match_vrf_device_and_source(bgp_tables, route_json):
++    eligible, tables, route = bgp_tables
++    tables["BGP_NEIGHBOR"]["VrfBlue|192.0.2.1"] = {"admin_status": "up"}
++    route.return_value.stdout = route_json
++    assert eligible() == set()
++
++
++def test_no_probe_for_missing_down_unnumbered_or_multihop_neighbor(bgp_tables):
++    eligible, tables, route = bgp_tables
++    assert eligible() == set()
++    tables["BGP_NEIGHBOR"].update({
++        "VrfBlue|192.0.2.1": {"admin_status": "down"},
++        "default|PortChannel1": {"admin_status": "up"},
++        "default|2001:db8::1": {"ebgp_multihop": "true"},
++        "default|192.0.2.99": {"admin_status": "up"},
++        "192.0.2.1": {"admin_status": "up"},
++    })
++    assert eligible() == set()
++    route.assert_not_called()
++
++
++def test_explicit_and_inherited_source_and_admin_status(bgp_tables):
++    eligible, tables, route = bgp_tables
++    tables["BGP_PEER_GROUP"]["VrfBlue|group"] = {"local_addr": "192.0.2.0", "admin_status": "down"}
++    tables["BGP_NEIGHBOR"].update({
++        "2001:db8::1": {"local_addr": "2001:0DB8:0:0::"},
++        "VrfBlue|192.0.2.1": {"peer_group_name": "group"},
++    })
++    assert eligible() == {"PortChannel3"}
++    tables["BGP_NEIGHBOR"]["VrfBlue|192.0.2.1"]["admin_status"] = "up"
++    assert eligible() == {"PortChannel2", "PortChannel3"}
++    route.assert_not_called()
++
++
++def test_unified_route_lookup_times_out_without_eligibility(bgp_tables):
++    eligible, tables, route = bgp_tables
++    tables["BGP_NEIGHBOR"]["VrfBlue|192.0.2.1"] = {"admin_status": "up"}
++    route.side_effect = subprocess.TimeoutExpired("ip", 1)
++    assert eligible() == set()
++    assert route.call_args.kwargs["timeout"] == 1
+diff --git a/utilities_common/lacp.py b/utilities_common/lacp.py
+index 055b3b1..0fa72c2 100644
+--- a/utilities_common/lacp.py
++++ b/utilities_common/lacp.py
+@@ -2,8 +2,10 @@
+
+ from contextlib import contextmanager
+ import fcntl
++from ipaddress import ip_address, ip_interface
+ import json
+ from pathlib import Path
++import subprocess
+
+ from scapy.fields import ByteField, ShortField, MACField, XStrFixedLenField, ConditionalField, MultipleTypeField
+ from scapy.packet import Packet
+@@ -86,77 +88,95 @@ def member_identity(port):
+                  for field in ("system", "key", "port"))
+
+
++def table_fields(table, key):
++    found, values = table.get(key)
++    return dict(values) if found else {}
++
++
++def directly_connected_lag(peer, vrf, interfaces):
++    try:
++        peer = ip_address(peer)
++    except ValueError:
++        return None
++
++    candidates = {(lag, str(address.ip)) for lag, address in interfaces
++                  if peer in address.network and peer != address.ip}
++    if not candidates or peer.is_link_local:
++        return None
++
++    # Without update-source, FRR uses the route's source address. Require
++    # the live kernel route to agree with the numbered CONFIG_DB interface.
++    command = ["ip", "-j", f"-{peer.version}", "route", "get", str(peer)]
++    if vrf != "default":
++        command += ["vrf", vrf]
++    try:
++        result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=1)
++        routes = json.loads(result.stdout)
++    except (OSError, ValueError, subprocess.SubprocessError):
++        return None
++    if not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict):
++        return None
++    route = routes[0]
++    if any(field in route for field in ("gateway", "via", "multipath")):
++        return None
++    lag, source = route.get("dev"), route.get("prefsrc")
++    return lag if (lag, source) in candidates else None
++
++
+ def get_retry_count_port_channels(namespace=""):
+     """Return active port channels with an administratively enabled BGP peer."""
+     key = SonicDBKey(namespace)
+-    is_tcp_conn = False
+-    applDb = DBConnector("APPL_DB", 0, is_tcp_conn, key)
+-    configDb = DBConnector("CONFIG_DB", 0, is_tcp_conn, key)
+-    portChannelTable = Table(applDb, "LAG_TABLE")
+-    portChannels = portChannelTable.getKeys()
+-    activePortChannels = []
+-    for portChannel in portChannels:
+-        state = portChannelTable.get(portChannel)
+-        if not state or not state[0]:
+-            continue
+-        isAdminUp = False
+-        isOperUp = False
+-        for key, value in state[1]:
+-            if key == "admin_status":
+-                isAdminUp = value == "up"
+-            elif key == "oper_status":
+-                isOperUp = value == "up"
+-        if isAdminUp and isOperUp:
+-            activePortChannels.append(portChannel)
+-
+-    # Now find out which BGP sessions on these port channels are admin up. This needs to go
+-    # through a circuitous sequence of steps.
+-    #
+-    # 1. Get the local IPv4/IPv6 address assigned to each port channel.
+-    # 2. Find out which BGP session (in CONFIG_DB) has a local_addr attribute of the local
+-    # IPv4/IPv6 address.
+-    # 3. Check the admin_status field of that table in CONFIG_DB, falling back to
+-    # DEVICE_METADATA.default_bgp_status (defaulting to "up") if it is not set.
+-    portChannelData = {}
+-    portChannelInterfaceTable = Table(configDb, "PORTCHANNEL_INTERFACE")
+-    portChannelInterfaces = portChannelInterfaceTable.getKeys()
+-    for portChannelInterface in portChannelInterfaces:
+-        if "|" not in portChannelInterface:
+-            continue
+-        portChannel = portChannelInterface.split("|")[0]
+-        ipAddress = portChannelInterface.split("|")[1].split("/")[0].lower()
+-        if portChannel not in activePortChannels:
++    appl_db = DBConnector("APPL_DB", 0, False, key)
++    config_db = DBConnector("CONFIG_DB", 0, False, key)
++    lag_table = Table(appl_db, "LAG_TABLE")
++    interface_table = Table(config_db, "PORTCHANNEL_INTERFACE")
++    active = set()
++    for lag in lag_table.getKeys():
++        state = table_fields(lag_table, lag)
++        if state.get("admin_status") == state.get("oper_status") == "up":
++            active.add(lag)
++
++    interfaces = {}
++    lag_vrfs = {lag: table_fields(interface_table, lag).get("vrf_name", "default")
++                for lag in active}
++    for key in interface_table.getKeys():
++        lag, _, prefix = key.partition("|")
++        if lag not in active or not prefix:
+             continue
+-        portChannelData[ipAddress] = {
+-                "portChannel": portChannel,
+-                "adminUp": False
+-                }
+-
+-    deviceMetadataTable = Table(configDb, "DEVICE_METADATA")
+-    metadata = deviceMetadataTable.get("localhost")
+-    defaultBgpStatus = True
+-    for key, value in metadata[1]:
+-        if key == "default_bgp_status":
+-            defaultBgpStatus = value == "up"
+-            break
+-
+-    bgpTable = Table(configDb, "BGP_NEIGHBOR")
+-    bgpNeighbors = bgpTable.getKeys()
+-    for bgpNeighbor in bgpNeighbors:
+-        neighborData = bgpTable.get(bgpNeighbor)
+-        if not neighborData[0]:
++        try:
++            address = ip_interface(prefix)
++        except ValueError:
+             continue
+-        localAddr = None
+-        isAdminUp = defaultBgpStatus
+-        for key, value in neighborData[1]:
+-            if key == "local_addr":
+-                if value not in portChannelData:
+-                    break
+-                localAddr = value.lower()
+-            elif key == "admin_status":
+-                isAdminUp = value == "up"
+-        if not localAddr:
++        interfaces.setdefault(lag_vrfs[lag], []).append((lag, address))
++
++    metadata = Table(config_db, "DEVICE_METADATA")
++    default_status = table_fields(metadata, "localhost").get("default_bgp_status", "up")
++    neighbors = Table(config_db, "BGP_NEIGHBOR")
++    peer_groups = Table(config_db, "BGP_PEER_GROUP")
++    eligible = set()
++    for key in neighbors.getKeys():
++        peer_data = table_fields(neighbors, key)
++        vrf, separator, peer = key.partition("|")
++        if not separator:
++            vrf = "default"
++        elif peer_data.get("peer_group_name"):
++            group_key = vrf + "|" + peer_data["peer_group_name"]
++            peer_data = table_fields(peer_groups, group_key) | peer_data
++        if not peer_data or peer_data.get("admin_status", default_status) != "up":
+             continue
+-        portChannelData[localAddr]["adminUp"] = isAdminUp
+
+-    return set([portChannelData[x]["portChannel"] for x in portChannelData.keys() if portChannelData[x]["adminUp"]])
++        local_addr = peer_data.get("local_addr")
++        vrf_interfaces = interfaces.get(vrf, ())
++        if local_addr:
++            try:
++                local_addr = ip_address(local_addr)
++            except ValueError:
++                continue
++            eligible.update(lag for lag, address in vrf_interfaces if address.ip == local_addr)
++        elif separator and all(peer_data.get(field) != "true"
++                               for field in ("ebgp_multihop", "enforce_multihop")):
++            lag = directly_connected_lag(peer, vrf, vrf_interfaces)
++            if lag:
++                eligible.add(lag)
++
++    return eligible
