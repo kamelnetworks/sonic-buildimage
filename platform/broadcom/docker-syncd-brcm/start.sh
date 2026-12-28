@@ -9,6 +9,24 @@ rm -f ${SYNCD_SOCKET_FILE}
 
 mkdir -p /etc/sai.d/
 
+# These stock profile templates and swss_vars.j2 use only DEVICE_METADATA
+# and SYSTEM_DEFAULTS. Render both from one snapshot during a warm boot.
+warm_vars=/etc/sai.d/.warm-syncd-vars.json
+rm -f "$warm_vars"
+if [[ -f /var/warmboot/warm-starting && " $(< /proc/cmdline) " == *" SONIC_BOOT_TYPE=warm "* ]] &&
+   grep -Fxq '{# syncd: co-render warm startup variables #}' "$HWSKU_DIR/sai.profile.j2" 2>/dev/null; then
+    vars_tmp=$(mktemp /etc/sai.d/.warm-syncd-vars.XXXXXX)
+    if [[ -n "$vars_tmp" ]] &&
+       sonic-cfggen -d --db-table DEVICE_METADATA --db-table SYSTEM_DEFAULTS \
+           -y /etc/sonic/sonic_version.yml \
+           -t "$HWSKU_DIR/sai.profile.j2,/etc/sai.d/sai.profile" \
+           -t "/usr/share/sonic/templates/swss_vars.j2,$vars_tmp" &&
+       mv "$vars_tmp" "$warm_vars"; then
+        exit 0
+    fi
+    rm -f "$vars_tmp"
+fi
+
 # There are two ways to specify the contents of the SAI_INIT_CONFIG_FILE and they are mutually exclusive
 # via current method (sai.profile.j2) or new method (config.bcm.j2)
 # If delta is large, use sai.profile.j2 which basically require the user to select which config file to use

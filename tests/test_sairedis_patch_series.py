@@ -49,6 +49,7 @@ class SairedisPatchTest(unittest.TestCase):
                          'syncd/ComparisonLogic.cpp', 'syncd/ComparisonLogic.h',
                          'syncd/SaiAttr.cpp', 'syncd/SaiAttr.h', 'syncd/Syncd.cpp',
                          'syncd/RedisClient.cpp', 'syncd/SaiDiscovery.cpp',
+                         'syncd/scripts/syncd_init_common.sh',
                          'unittest/syncd/Makefile.am'):
             target = cls.root / filename
             target.parent.mkdir(parents=True, exist_ok=True)
