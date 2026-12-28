@@ -156,13 +156,6 @@ function preStartAction()
         echo "Stopping watchdog-control.service before starting PDE"
         systemctl stop watchdog-control.service
     fi
-{%- elif docker_container_name == "snmp" %}
-    if decode-syseeprom -s > /dev/null 2>&1; then
-        $SONIC_DB_CLI STATE_DB HSET 'DEVICE_METADATA|localhost' chassis_serial_number $(decode-syseeprom -s)
-    else
-        echo "Cannot fetch system eeprom information. Setting chassis serial number to N/A."
-        $SONIC_DB_CLI STATE_DB HSET 'DEVICE_METADATA|localhost' chassis_serial_number "N/A"
-    fi
 {%- elif docker_container_name in bridged_containers %}
     # Wait for caclmgrd to allow {{ docker_container_name }} syslog before startup.
     if [ "$($SONIC_DB_CLI CONFIG_DB HGET 'FEATURE|{{ docker_container_name }}' state 2>/dev/null)" = "enabled" ]; then
@@ -1012,10 +1005,57 @@ start() {
     postStartAction
 }
 
+{%- if docker_container_name == "snmp" %}
+function validChassisSerial()
+{
+    [[ "$1" =~ [[:alnum:]] && "$1" != "N/A" && "$1" != "None" &&
+       "$1" != "Failed to read system EEPROM info" &&
+       "$1" != *$'\n'* && "$1" != *$'\r'* ]]
+}
+
+function cachedEepromSerial()
+{
+    [[ "$($SONIC_DB_CLI STATE_DB HGET 'EEPROM_INFO|State' Initialized)" == "1" &&
+       "$($SONIC_DB_CLI STATE_DB HGET 'EEPROM_INFO|Checksum' Valid)" == "1" ]] || return 1
+    $SONIC_DB_CLI STATE_DB HGET 'EEPROM_INFO|0x23' Value
+}
+
+function publishChassisSerial()
+{
+    local key='DEVICE_METADATA|localhost' field=chassis_serial_number serial
+
+    serial=$($SONIC_DB_CLI STATE_DB HGET "$key" "$field")
+    if validChassisSerial "$serial"; then
+        return
+    fi
+
+    serial=$(cachedEepromSerial)
+    if ! validChassisSerial "$serial"; then
+        if ! serial=$(timeout --kill-after=2s 120s decode-syseeprom -s) ||
+           ! validChassisSerial "$serial"; then
+            # syseepromd may have published while the hardware read was running.
+            serial=$(cachedEepromSerial)
+        fi
+    fi
+
+    if validChassisSerial "$serial"; then
+        $SONIC_DB_CLI STATE_DB HSET "$key" "$field" "$serial"
+    else
+        # A telemetry start may already have published a valid serial.
+        $SONIC_DB_CLI STATE_DB HSETNX "$key" "$field" "N/A"
+    fi
+}
+{%- endif %}
+
 wait() {
     {%- if docker_container_name == "database" %}
     /usr/bin/docker-rs wait $DOCKERNAME
     {%- else %}
+    {%- if docker_container_name == "snmp" %}
+    # systemd cleans up background children from ExecStartPre. Launch this
+    # under the long-running ExecStart after the container has started.
+    publishChassisSerial >/dev/null 2>&1 &
+    {%- endif %}
     /usr/local/bin/container wait $DOCKERNAME
     {%- endif %}
 }
