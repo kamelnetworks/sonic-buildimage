@@ -1031,7 +1031,7 @@ function publishChassisSerial()
 
     serial=$(cachedEepromSerial)
     if ! validChassisSerial "$serial"; then
-        if ! serial=$(timeout --kill-after=2s 30s decode-syseeprom -s) ||
+        if ! serial=$(timeout --kill-after=2s 120s decode-syseeprom -s) ||
            ! validChassisSerial "$serial"; then
             # syseepromd may have published while the hardware read was running.
             serial=$(cachedEepromSerial)

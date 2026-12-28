@@ -83,7 +83,7 @@ def test_uses_validated_eeprom_cache_without_a_read(tmp_path):
 
 def test_reads_once_after_start_and_preserves_spaces(tmp_path):
     run_snmp(tmp_path, INITIALIZED='1', CHECKSUM='0', CACHED='invalid', DECODED='decoded serial')
-    assert (tmp_path / 'reads').read_text() == '--kill-after=2s 30s decode-syseeprom -s\n'
+    assert (tmp_path / 'reads').read_text() == '--kill-after=2s 120s decode-syseeprom -s\n'
     assert (tmp_path / 'published').read_text() == 'HSET\ndecoded serial\n'
 
 
