@@ -1,22 +1,25 @@
-From acb72903e09159e77b3d2f881269c1dcc1692ee7 Mon Sep 17 00:00:00 2001
+From 9f25144b10fb92b86eefe336b1b3d34e97b90393 Mon Sep 17 00:00:00 2001
 From: Codex <noreply@openai.com>
-Date: Mon, 28 Dec 2026 12:26:44 +0000
+Date: Mon, 28 Dec 2026 14:34:25 +0000
 Subject: [PATCH] Find directly connected unified BGP neighbors for the LACP
  probe
 
+Preserve explicit and inherited update-source matches. Infer an implicit
+source only for a numbered, non-link-local peer with a direct route
+through an active LAG in the same VRF.
 ---
  tests/lacp_reboot_backport_test.py |  87 ++++++++++++++++
  utilities_common/lacp.py           | 154 ++++++++++++++++-------------
  2 files changed, 174 insertions(+), 67 deletions(-)
 
 diff --git a/tests/lacp_reboot_backport_test.py b/tests/lacp_reboot_backport_test.py
-index c82deaf..a75a6c9 100644
+index c6298dc..639d073 100644
 --- a/tests/lacp_reboot_backport_test.py
 +++ b/tests/lacp_reboot_backport_test.py
-@@ -211,3 +211,90 @@ def test_abort_and_post_commit_return_have_distinct_cleanup():
-     after_commit = reboot.split("mark_reboot_hooks_committed\n", 1)[1]
-     assert "trap restore_lacp_retry_counts_all EXIT" in after_commit
-     assert "if ${REBOOT_METHOD}; then" in after_commit
+@@ -345,3 +345,90 @@ trap clear_boot EXIT
+         assert events[:7] == ["prepare", "standard", "grace", "probe", "pause", "increase", "commit"]
+         assert events[7:] == (["shutdown", "restore"] if shutdown_rc else ["shutdown"])
+         assert bool(list(tmp_path.glob("lacp-reboot.*"))) is not bool(shutdown_rc)
 +
 +
 +@pytest.fixture
@@ -105,7 +108,7 @@ index c82deaf..a75a6c9 100644
 +    assert eligible() == set()
 +    assert route.call_args.kwargs["timeout"] == 1
 diff --git a/utilities_common/lacp.py b/utilities_common/lacp.py
-index 055b3b1..0fa72c2 100644
+index 323a03b..bf71273 100644
 --- a/utilities_common/lacp.py
 +++ b/utilities_common/lacp.py
 @@ -2,8 +2,10 @@
@@ -119,7 +122,7 @@ index 055b3b1..0fa72c2 100644
 
  from scapy.fields import ByteField, ShortField, MACField, XStrFixedLenField, ConditionalField, MultipleTypeField
  from scapy.packet import Packet
-@@ -86,77 +88,95 @@ def member_identity(port):
+@@ -87,77 +89,95 @@ def member_identity(port):
                   for field in ("system", "key", "port"))
 
 

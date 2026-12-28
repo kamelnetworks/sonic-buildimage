@@ -168,3 +168,18 @@ port-recreation path, including the failure handling carried by 0008.
 0021 adds read-only queue and buffer pool occupancy commands. They display
 the last polled COUNTERS_DB values in bytes and use N/A for a mapped object
 whose sample is missing or invalid (#267).
+
+0022 backports sonic-utilities commit 2ee0088ca303ed00846dcf731cb0dab558022f95
+(#246, #393). The fork retains its reboot hooks and starts version-1 keepalive
+before pausing orchagent. Startup requires an initial send for every active,
+admin-up member. After verified selected members get a live teamd retry-count
+increase, the existing worker switches those members to extended LACPDUs using
+its original sockets. Failed updates retain standard replay. Abort stops
+extended replay, restores the local count, advertises the original count to
+the peer when the link is available, and removes the private runtime journal.
+
+0023 makes numbered unified-FRR BGP neighbours without an update source
+eligible for that probe if the live route has a matching source on a directly
+connected LAG in the same VRF. Explicit or inherited update-source settings
+still take precedence. Interface-name neighbours and link-local peers cannot
+qualify through implicit source discovery.

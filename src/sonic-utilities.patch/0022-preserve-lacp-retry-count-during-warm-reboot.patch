@@ -1,21 +1,28 @@
-From 549cbb4e991d8094d69f123b6620e53ac8e72922 Mon Sep 17 00:00:00 2001
+From d7546c487b42d2f55d37f67207783599530a689e Mon Sep 17 00:00:00 2001
 From: Codex <noreply@openai.com>
 Date: Mon, 28 Dec 2026 12:24:12 +0000
 Subject: [PATCH] Preserve negotiated LACP retry counts during reboot
 
 Upstream: 2ee0088ca303ed00846dcf731cb0dab558022f95
+
+Keep the original pre-pause standard keepalive and require a successful
+initial transmission. Hand verified LAGs live retry counts through a
+private journal so the same worker can switch wire formats. Preserve the
+fork reboot hooks and restore the original local and advertised counts on
+abort. Verify selected members independently and accept both lldpctl JSON
+interface shapes.
 ---
- scripts/fast-reboot                   | 113 ++++++---
- scripts/lag_keepalive.py              | 128 ++++++++--
- scripts/teamd_increase_retry_count.py | 341 ++++++++++++++++----------
- tests/lacp_reboot_backport_test.py    | 213 ++++++++++++++++
- utilities_common/lacp.py              | 162 ++++++++++++
- 5 files changed, 762 insertions(+), 195 deletions(-)
+ scripts/fast-reboot                   | 108 ++++---
+ scripts/lag_keepalive.py              | 269 +++++++++++++-----
+ scripts/teamd_increase_retry_count.py | 387 ++++++++++++++++----------
+ tests/lacp_reboot_backport_test.py    | 347 +++++++++++++++++++++++
+ utilities_common/lacp.py              | 163 +++++++++++
+ 5 files changed, 1013 insertions(+), 261 deletions(-)
  create mode 100644 tests/lacp_reboot_backport_test.py
  create mode 100644 utilities_common/lacp.py
 
 diff --git a/scripts/fast-reboot b/scripts/fast-reboot
-index f0d4c99..9154340 100755
+index f0d4c99..f5c7d76 100755
 --- a/scripts/fast-reboot
 +++ b/scripts/fast-reboot
 @@ -20,6 +20,8 @@ REBOOT_METHOD="/sbin/kexec -e"
@@ -27,10 +34,11 @@ index f0d4c99..9154340 100755
  WATCHDOG_UTIL="/usr/local/bin/watchdogutil"
  SKIP_ASIC_LIST=""
  DEVPATH="/usr/share/sonic/device"
-@@ -248,13 +250,39 @@ function stop_service()
+@@ -248,15 +250,36 @@ function stop_service()
      fi
  }
 
+-# Start the lag_keepalive script to send LACPDUs to keep the LAGs refreshed
 +function restore_lacp_retry_counts()
 +{
 +    local state="$LACP_REBOOT_DIR/${NETNS:-host}.json"
@@ -44,33 +52,31 @@ index f0d4c99..9154340 100755
 +{
 +    if [[ -n "$LACP_REBOOT_DIR" ]]; then
 +        execute_in_namespaces asic restore_lacp_retry_counts
++        # A missing state directory also tells any standard worker to exit.
++        rm -rf -- "$LACP_REBOOT_DIR" || debug "Could not remove LACP reboot state"
 +    fi
 +}
 +
- # Start the lag_keepalive script to send LACPDUs to keep the LAGs refreshed
++# Start standard replay and require coverage before pausing orchagent.
  function start_lag_keepalive()
  {
 -    # start sending LACPDUs to keep the LAGs refreshed
 -    # the process will die in 30s
 +    local args=(--fork-into-background --namespace "$NETNS")
-+    local state="${LACP_REBOOT_DIR}/${NETNS:-host}.json"
-+    if [[ -n "$LACP_REBOOT_DIR" && -f "$state" ]]; then
-+        args+=(--reboot-state "$state" --preserve-retry-count)
++    if [[ -n "$LACP_REBOOT_DIR" ]]; then
++        args+=(--reboot-state "$LACP_REBOOT_DIR/${NETNS:-host}.json"
++               --preserve-retry-count --reboot-owner "$$")
 +    fi
      debug "Starting lag_keepalive to send LACPDUs ..."
 -    timeout --foreground 30 python3 ${LAG_KEEPALIVE_SCRIPT} --fork-into-background --namespace "$NETNS"
-+    if ! timeout --foreground 30 python3 "$LAG_KEEPALIVE_SCRIPT" "${args[@]}"; then
-+        if [[ "$REBOOT_TYPE" == "fast-reboot" ]]; then
-+            return 1
-+        fi
-+        debug "Could not start LACP keepalive. Restoring any increased retry counts"
-+        restore_lacp_retry_counts
-+        return
-+    fi
++    timeout --foreground 30 python3 "$LAG_KEEPALIVE_SCRIPT" "${args[@]}" || return 1
 
-     # give the lag_keepalive script a chance to send some LACPDUs
+-    # give the lag_keepalive script a chance to send some LACPDUs
++    # Give the keepalive a chance to send LACPDUs while orchagent still runs.
      sleep 5
-@@ -429,6 +457,9 @@ function clear_boot()
+ }
+
+@@ -429,6 +452,9 @@ function clear_boot()
      # common_clear
      debug "${REBOOT_SCRIPT_NAME} failure ($?) cleanup ..."
 
@@ -80,18 +86,24 @@ index f0d4c99..9154340 100755
      run_reboot_hooks_undo
 
      /sbin/kexec -u -a || /bin/true
-@@ -1207,7 +1238,9 @@ execute_in_namespaces all init_warm_reboot_states
+@@ -1207,7 +1233,15 @@ execute_in_namespaces all init_warm_reboot_states
 
  run_reboot_hooks_prepare || exit $?
 
 -execute_in_namespaces asic start_lag_keepalive
-+if [[ "$REBOOT_TYPE" == "fast-reboot" ]]; then
-+    execute_in_namespaces asic start_lag_keepalive
-+fi
++case "$REBOOT_TYPE" in
++    warm-reboot|fastfast-reboot|express-reboot)
++        LACP_REBOOT_DIR=$(mktemp -d /run/lacp-reboot.XXXXXXXX) || exit "$EXIT_FAILURE"
++        trap 'exit "$EXIT_FAILURE"' HUP INT QUIT TERM ABRT ALRM
++        ;;
++esac
++
++# Missing keepalive coverage is fatal even if other checks can be forced.
++(FORCE=no; execute_in_namespaces asic start_lag_keepalive) || exit "$EXIT_FAILURE"
 
  if [[ $NUM_ASIC -eq 1 ]]; then
      setup_control_plane_assistant
-@@ -1217,46 +1250,36 @@ fi
+@@ -1217,47 +1251,31 @@ fi
 
  function probe_teamd_retry_count()
  {
@@ -132,47 +144,37 @@ index f0d4c99..9154340 100755
 +    local state="$LACP_REBOOT_DIR/${NETNS:-host}.json"
 +    if [[ -n "$LACP_REBOOT_DIR" && -f "$state" ]]; then
 +        "$TEAMD_RETRY_SCRIPT" --namespace "$NETNS" --reboot-state "$state" ||
-+            restore_lacp_retry_counts
++            debug "LACP retry-count switch-over was incomplete. Standard replay remains available"
      fi
  }
 
 -if [[ "${REBOOT_TYPE}" = "warm-reboot" || "${REBOOT_TYPE}" = "fastfast-reboot" || "$REBOOT_TYPE" = "express-reboot" ]]; then
--    execute_in_namespaces asic probe_teamd_retry_count
++if [[ -n "$LACP_REBOOT_DIR" ]]; then
+     execute_in_namespaces asic probe_teamd_retry_count
 -
 -    # Check if all ASICs passed retry count probe if required
 -    if [[ "${REQUIRE_TEAMD_RETRY_COUNT}" = "yes" ]]; then
 -        check_teamd_retry_count_probe_success || error "Could not confirm that all neighbor devices are running SONiC with the retry count feature"
 -        exit "${EXIT_TEAMD_RETRY_COUNT_FAILURE}"
-+if [[ "$REBOOT_TYPE" == "warm-reboot" || "$REBOOT_TYPE" == "fastfast-reboot" || "$REBOOT_TYPE" == "express-reboot" ]]; then
-+    if LACP_REBOOT_DIR=$(mktemp -d /run/lacp-reboot.XXXXXXXX); then
-+        # Exit on interruption so the normal EXIT handler performs rollback
-+        # once and the interrupted reboot does not continue.
-+        trap 'exit "$EXIT_FAILURE"' HUP INT QUIT TERM ABRT ALRM
-+        execute_in_namespaces asic probe_teamd_retry_count
-+        if [[ "$REQUIRE_TEAMD_RETRY_COUNT" == "yes" ]] &&
-+            compgen -G "$LACP_REBOOT_DIR/*.failed" >/dev/null; then
-+            exit "$EXIT_TEAMD_RETRY_COUNT_FAILURE"
-+        fi
-+    elif [[ "$REQUIRE_TEAMD_RETRY_COUNT" == "yes" ]]; then
++    if [[ "$REQUIRE_TEAMD_RETRY_COUNT" == "yes" ]] &&
++        compgen -G "$LACP_REBOOT_DIR/*.failed" >/dev/null; then
 +        exit "$EXIT_TEAMD_RETRY_COUNT_FAILURE"
-+    else
-+        debug "No private LACP reboot state directory. Using standard keepalive"
      fi
++    # Keep the original shutdown replay limit. Probing before pause does
++    # not consume it, and an abort removes the directory.
++    touch "$LACP_REBOOT_DIR/shutdown" || exit "$EXIT_FAILURE"
  fi
 
-@@ -1290,9 +1313,10 @@ fi
-
- if [[ "${REBOOT_TYPE}" = "warm-reboot" || "${REBOOT_TYPE}" = "fastfast-reboot" || "${REBOOT_TYPE}" = "express-reboot" ]]; then
+ function pause_orchagent()
+@@ -1292,7 +1310,6 @@ if [[ "${REBOOT_TYPE}" = "warm-reboot" || "${REBOOT_TYPE}" = "fastfast-reboot" |
      execute_in_namespaces asic increase_teamd_retry_count
-+    # Start promptly after the native update and before stopping teamd.
-+    execute_in_namespaces asic start_lag_keepalive
  fi
 
 -
  # We are fully committed to reboot from this point on because critical
  # service will go down and we cannot recover from it.
  mark_reboot_hooks_committed
-@@ -1318,6 +1342,11 @@ fi
+@@ -1318,6 +1335,11 @@ fi
 
  # disable trap-handlers which were set before
  trap '' EXIT HUP INT QUIT TERM KILL ABRT ALRM
@@ -184,7 +186,7 @@ index f0d4c99..9154340 100755
 
  if [ -x ${LOG_SSD_HEALTH} ]; then
      debug "Collecting logs to check ssd health before ${REBOOT_TYPE}..."
-@@ -1427,7 +1456,15 @@ if [[ LOGS_ON_TMPFS -eq 0 ]]; then
+@@ -1427,7 +1449,15 @@ if [[ LOGS_ON_TMPFS -eq 0 ]]; then
      find /var/log -maxdepth 2 -mmin -30 -type f | xargs -I {} cp {} /host/logs_before_reboot/ || /bin/true
  fi
 
@@ -202,10 +204,22 @@ index f0d4c99..9154340 100755
  # Should never reach here
  error "${REBOOT_TYPE} failed!"
 diff --git a/scripts/lag_keepalive.py b/scripts/lag_keepalive.py
-index 22230ab..3421b73 100644
+index 22230ab..5319b79 100644
 --- a/scripts/lag_keepalive.py
 +++ b/scripts/lag_keepalive.py
-@@ -18,6 +18,9 @@ import traceback  # noqa: E402
+@@ -3,6 +3,7 @@
+ import argparse
+ import json
+ import os
++from pathlib import Path
+ from scapy.config import conf
+ conf.ipv6_enabled = False
+ # Fixes delayed import when we have a lot of routes installed
+@@ -14,10 +15,12 @@ import scapy.contrib.lacp  # noqa: E402
+ import subprocess  # noqa: E402
+ import syslog  # noqa: E402
+ import time  # noqa: E402
+-import traceback  # noqa: E402
  from pyroute2 import netns  # noqa: E402
  from swsscommon.swsscommon import ConfigDBConnector, SonicDBConfig  # noqa: E402
  from sonic_py_common import multi_asic  # noqa: E402
@@ -215,21 +229,31 @@ index 22230ab..3421b73 100644
 
  SYSLOG_ID = 'lag_keepalive'
  SLOW_PROTOCOL_MAC_ADDRESS = "01:80:c2:00:00:02"
-@@ -35,6 +38,12 @@ def log_error(msg):
+@@ -35,20 +38,23 @@ def log_error(msg):
      syslog.closelog()
 
 
+-def getCmdOutput(cmd):
+-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+-    return proc.communicate()[0], proc.returncode
 +def log_warning(msg):
 +    syslog.openlog(SYSLOG_ID)
 +    syslog.syslog(syslog.LOG_WARNING, msg)
 +    syslog.closelog()
-+
-+
- def getCmdOutput(cmd):
-     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-     return proc.communicate()[0], proc.returncode
-@@ -48,7 +57,8 @@ def get_port_channel_config(portChannelName, namespace=""):
-     return json.loads(processStdout)
+
+
+-def get_port_channel_config(portChannelName, namespace=""):
+-    teamdctl_command = ["teamdctl"]
++def get_port_channel_config(lag, namespace=""):
++    command = ["teamdctl"]
+     if namespace:
+-        teamdctl_command += ["-n", namespace.removeprefix("asic")]
+-    (processStdout, _) = getCmdOutput(teamdctl_command + [portChannelName, "state", "dump"])
+-    return json.loads(processStdout)
++        command += ["-n", namespace.removeprefix("asic")]
++    result = subprocess.run(command + [lag, "state", "dump"], check=True,
++                            capture_output=True, timeout=5)
++    return json.loads(result.stdout)
 
 
 -def craft_lacp_packet(portChannelConfig, portName):
@@ -238,7 +262,7 @@ index 22230ab..3421b73 100644
      portConfig = portChannelConfig["ports"][portName]
      actorConfig = portConfig["runner"]["actor_lacpdu_info"]
      partnerConfig = portConfig["runner"]["partner_lacpdu_info"]
-@@ -56,6 +66,35 @@ def craft_lacp_packet(portChannelConfig, portName):
+@@ -56,6 +62,22 @@ def craft_lacp_packet(portChannelConfig, portName):
      l3 = scapy.contrib.lacp.SlowProtocol(subtype=0x01)
      l4 = scapy.contrib.lacp.LACP()
      l4.version = 0x1
@@ -255,73 +279,100 @@ index 22230ab..3421b73 100644
 +            l4 = LACPRetryCount(
 +                version=0xf1, actor_retry_count=actor_retry_count, partner_retry_count=partner_retry_count)
 +        except (KeyError, TypeError, ValueError) as err:
-+            # In the reboot sequence, orchagent has already been paused and shutdown
-+            # must continue so the device can recover. Fall back to standard LACPDUs
-+            # as a degraded mode. lag_keepalive sends once per second and is intended
-+            # to run through the end of shutdown, whereas teamd is stopped earlier
-+            # and, in slow-periodic mode, sends only once every 30 seconds. Continuing
-+            # replay keeps the LAGs fresher than relying on teamd's last packet,
-+            # attempting to reduce the risk of flapping without guaranteeing
-+            # extended timeout protection.
-+            # Local teamd state may not reflect the extended counts advertised to the peer:
-+            # teamd_increase_retry_count.py can inject extended LACPDUs without changing
-+            # local teamd's retry-count configuration. Any failure to configure native
-+            # extended retry counts must be investigated upstream, not by stopping
-+            # keepalive here.
 +            log_warning(
 +                f"Cannot preserve extended retry counts for {portName}: {err}; "
 +                "using standard LACPDU without extended retry-count protection")
      l4.actor_system_priority = actorConfig["system_priority"]
      l4.actor_system = actorConfig["system"]
      l4.actor_key = actorConfig["key"]
-@@ -72,14 +111,29 @@ def craft_lacp_packet(portChannelConfig, portName):
-     return packet
+@@ -73,57 +95,168 @@ def craft_lacp_packet(portChannelConfig, portName):
 
 
--def get_lacpdu_per_lag_member(namespace):
-+def verified_retry_member(state, lag, member, config):
-+    if not state or lag not in state["armed"]:
-+        return False
-+    before = state["attempted"][lag]["ports"]
-+    now = config["ports"]
-+    try:
-+        return (member in before and now[member]["runner"].get("selected") is True
-+                and member_identity(now[member]) == member_identity(before[member])
-+                and config["runner"].get("retry_count") == state["armed"][lag])
-+    except (KeyError, TypeError):
-+        return False
-+
-+
-+def get_lacpdu_per_lag_member(namespace, state=None):
-+    """Cache packets and sockets for active, administratively enabled LAG members."""
-     appDB = ConfigDBConnector(namespace=namespace)
-     appDB.db_connect('APPL_DB')
-     appDB_lag_info = appDB.get_keys('LAG_MEMBER_TABLE')
-     configDB = ConfigDBConnector(namespace=namespace)
-     configDB.connect()
-     active_lag_members = list()
+ def get_lacpdu_per_lag_member(namespace):
+-    appDB = ConfigDBConnector(namespace=namespace)
+-    appDB.db_connect('APPL_DB')
+-    appDB_lag_info = appDB.get_keys('LAG_MEMBER_TABLE')
+-    configDB = ConfigDBConnector(namespace=namespace)
+-    configDB.connect()
+-    active_lag_members = list()
 -    lag_member_to_packet = dict()
-+    lag_member_to_packet = {}
-+    lag_configs = {}
-     for lag_entry in appDB_lag_info:
-         lag_name = str(lag_entry[0])
-         oper_status = appDB.get(appDB.APPL_DB, "LAG_TABLE:{}".format(lag_name), "oper_status")
-@@ -93,37 +147,57 @@ def get_lacpdu_per_lag_member(namespace):
+-    for lag_entry in appDB_lag_info:
+-        lag_name = str(lag_entry[0])
+-        oper_status = appDB.get(appDB.APPL_DB, "LAG_TABLE:{}".format(lag_name), "oper_status")
+-        if oper_status == "up":
+-            # only apply the workaround for active lags
+-            lag_member = str(lag_entry[1])
+-            # Skip admin-down members — L2socket raises ENETDOWN on them
+-            port_admin = configDB.get_entry('PORT', lag_member).get('admin_status')
+-            if port_admin != "up":
+-                log_info("lag member {} is admin-down, skipping".format(lag_member))
++    """Build standard packets independently and report incomplete coverage."""
++    app_db = ConfigDBConnector(namespace=namespace)
++    app_db.db_connect("APPL_DB")
++    config_db = ConfigDBConnector(namespace=namespace)
++    config_db.connect()
++
++    members_by_lag = {}
++    covered = True
++    for lag, member in app_db.get_keys("LAG_MEMBER_TABLE"):
++        try:
++            if app_db.get(app_db.APPL_DB, f"LAG_TABLE:{lag}", "oper_status") != "up":
++                continue
++            admin_status = config_db.get_entry("PORT", member).get("admin_status")
++            if admin_status == "down":
                  continue
-             active_lag_members.append(lag_member)
-             # craft lacpdu packets for each lag member based on config
+-            active_lag_members.append(lag_member)
+-            # craft lacpdu packets for each lag member based on config
 -            port_channel_config = get_port_channel_config(lag_name, namespace)
 -            packet = craft_lacp_packet(port_channel_config, lag_member)
-+            if lag_name not in lag_configs:
-+                lag_configs[lag_name] = get_port_channel_config(lag_name, namespace)
-+            port_channel_config = lag_configs[lag_name]
-+            packet = craft_lacp_packet(
-+                port_channel_config, lag_member,
-+                preserve_retry_count=verified_retry_member(state, lag_name, lag_member, port_channel_config))
-             socket = conf.L2socket(iface=lag_member)
-             lag_member_to_packet[lag_member] = (socket, packet)
+-            socket = conf.L2socket(iface=lag_member)
+-            lag_member_to_packet[lag_member] = (socket, packet)
++            if admin_status != "up":
++                raise ValueError("unknown member admin status")
++            members_by_lag.setdefault(lag, []).append(member)
++        except Exception as error:
++            log_error(f"{lag}/{member}: could not check keepalive eligibility: {error}")
++            covered = False
++
++    packets = {}
++    for lag, members in members_by_lag.items():
++        try:
++            config = get_port_channel_config(lag, namespace)
++        except Exception as error:
++            log_error(f"{lag}: could not read teamd state for keepalive: {error}")
++            covered = False
++            continue
++        for member in members:
++            try:
++                packet = craft_lacp_packet(config, member)
++                bytes(packet)  # Check the on-wire encoding before committing to reboot.
++                identity = member_identity(config["ports"][member])
++                socket = conf.L2socket(iface=member)
++                packets.setdefault(lag, {})[member] = socket, packet, identity
++            except Exception as error:
++                log_error(f"{lag}/{member}: could not prepare LACP keepalive: {error}")
++                covered = False
++    return packets, covered
++
 
-     return active_lag_members, lag_member_to_packet
+-    return active_lag_members, lag_member_to_packet
++def extended_packets(lag, members, snapshot):
++    """Prepare a LAG's extension as one unit, keeping its standard packets."""
++    try:
++        packets = {}
++        for member, port in snapshot["ports"].items():
++            if (member not in members or
++                    member_identity(port) != members[member][2]):
++                raise ValueError(f"{member} changed since keepalive started")
++            packet = craft_lacp_packet(snapshot, member, preserve_retry_count=True)
++            if not packet.haslayer(LACPRetryCount):
++                raise ValueError(f"{member} has no valid extended LACPDU")
++            bytes(packet)
++            packets[member] = packet
++        return packets
++    except Exception as error:
++        log_warning(f"{lag}: keeping standard LACP replay: {error}")
++        return {}
 
 
 -def lag_keepalive(lag_member_to_packet):
@@ -329,8 +380,25 @@ index 22230ab..3421b73 100644
 -    current_iteration = 0
 -    while current_iteration < num_iterations:
 -        for lag_member, (socket, packet) in lag_member_to_packet.items():
--            try:
--                sendp(packet, socket=socket, verbose=False)
++def send_packets(standard, extended):
++    covered = True
++    used_extension = False
++    for lag, members in standard.items():
++        # One failed extended send hands the rest of this LAG's turn
++        # back to standard replay. Other LAGs have independent packets.
++        upgraded = extended.get(lag, {})
++        for member, (socket, packet, _) in members.items():
++            if member in upgraded:
++                try:
++                    sendp(upgraded[member], socket=socket, verbose=False)
++                    used_extension = True
++                    continue
++                except Exception as error:
++                    log_warning(f"{lag}/{member}: extended LACP send failed: {error}")
++                    extended.pop(lag, None)
++                    upgraded = {}
+             try:
+                 sendp(packet, socket=socket, verbose=False)
 -            except Exception:
 -                # log failure and continue to send lacpdu
 -                traceback_msg = traceback.format_exc()
@@ -339,32 +407,73 @@ index 22230ab..3421b73 100644
 -                continue
 -        log_info("sent LACPDU packets via {}".format(lag_member_to_packet.keys()))
 -        current_iteration += 1
-+def send_packets(lag_member_to_packet):
-+    sent_extended = False
-+    for lag_member, (socket, packet) in lag_member_to_packet.items():
-+        try:
-+            sendp(packet, socket=socket, verbose=False)
-+            sent_extended |= packet.haslayer(LACPRetryCount)
-+        except Exception:
-+            log_error("Failed to send LACPDU packet from interface {} with error: {}".format(
-+                lag_member, traceback.format_exc()))
-+    log_info("sent LACPDU packets via {}".format(lag_member_to_packet.keys()))
-+    return sent_extended
++            except Exception as error:
++                log_error(f"{lag}/{member}: standard LACP send failed: {error}")
++                covered = False
++    return covered, used_extension
 +
 +
-+def lag_keepalive(lag_member_to_packet, state_path=None):
++def keepalive_step(standard, state_path, extended, active, preserve_retry_count):
++    if not state_path:
++        send_packets(standard, {})
++        return True, False
++    if not state_path.parent.is_dir():
++        return False, False
++    try:
++        state = read_reboot_state(state_path)
++    except FileNotFoundError:
++        # The worker sends v1 before the probe creates the journal.
++        send_packets(standard, {})
++        return True, False
++    except (OSError, ValueError) as error:
++        log_warning(f"Could not read LACP retry-count state: {error}")
++        send_packets(standard, {})
++        return True, False
++    if state.get("aborted"):
++        return False, False
++    if not preserve_retry_count or not state.get("armed"):
++        send_packets(standard, {})
++        return True, False
++
++    try:
++        # Do not let a slow probe or teamd update interrupt standard replay.
++        # Serialize extended sends with rollback and recheck state under lock.
++        with locked_reboot_state(state_path, transmit=True, blocking=False):
++            state = read_reboot_state(state_path)
++            if state.get("aborted"):
++                return False, False
++            for lag, snapshot in state.get("armed", {}).items():
++                if lag not in active and lag in standard:
++                    active.add(lag)
++                    extended[lag] = extended_packets(lag, standard[lag], snapshot)
++            _, sent = send_packets(standard, extended)
++            return True, sent
++    except (OSError, ValueError):
++        if not state_path.parent.is_dir():
++            return False, False
++        send_packets(standard, {})
++        return True, False
++
++
++def lag_keepalive(standard, state_path=None, preserve_retry_count=False, reboot_owner=None):
++    extended = {}
++    active = set()
 +    reported_extended = False
-+    for _ in range(300):
-+        if state_path:
-+            with locked_reboot_state(state_path) as path:
-+                if not path.exists() or read_reboot_state(path)["aborted"]:
-+                    return
-+                sent_extended = send_packets(lag_member_to_packet)
-+        else:
-+            sent_extended = send_packets(lag_member_to_packet)
-+        if sent_extended and not reported_extended:
++    remaining = 300
++    state_path = Path(state_path) if state_path else None
++    while remaining:
++        shutting_down = not state_path or (state_path.parent / "shutdown").exists()
++        if not shutting_down and reboot_owner and not Path(f"/proc/{reboot_owner}").exists():
++            # A reboot killed during preparation cannot remove its journal.
++            return
++        running, sent = keepalive_step(standard, state_path, extended, active, preserve_retry_count)
++        if not running:
++            return
++        if sent and not reported_extended:
 +            log_info("first extended LACP keepalive packet sent")
 +            reported_extended = True
++        if shutting_down:
++            remaining -= 1
          time.sleep(1)
 
 
@@ -374,6 +483,7 @@ index 22230ab..3421b73 100644
 +    parser.add_argument('--preserve-retry-count', action='store_true',
 +                        help='preserve negotiated retry counts on eligible port channels')
 +    parser.add_argument('--reboot-state', help='private transaction file for reboot coordination')
++    parser.add_argument('--reboot-owner', type=int, help='reboot process PID during preparation')
      parser.add_argument('-n', '--namespace', default="", type=str, help='namespace to use')
      args = parser.parse_args()
 +    if args.preserve_retry_count and not args.reboot_state:
@@ -381,36 +491,58 @@ index 22230ab..3421b73 100644
 
      if multi_asic.is_multi_asic():
          SonicDBConfig.initializeGlobalConfig()
-@@ -135,7 +209,17 @@ def main():
+@@ -133,33 +266,23 @@ def main():
+         global SYSLOG_ID
+         SYSLOG_ID = f"{SYSLOG_ID}_{args.namespace}"
 
-     while True:
-         try:
+-    while True:
+-        try:
 -            active_lag_members, lag_member_to_packet = get_lacpdu_per_lag_member(args.namespace)
-+            state = None
-+            if args.reboot_state:
-+                with locked_reboot_state(args.reboot_state) as path:
-+                    if not path.exists():
-+                        return
-+                    saved = read_reboot_state(path)
-+                    if saved["aborted"]:
-+                        return
-+                    if args.preserve_retry_count:
-+                        state = saved
-+            active_lag_members, lag_member_to_packet = get_lacpdu_per_lag_member(args.namespace, state)
-             if len(active_lag_members) != len(lag_member_to_packet.keys()):
-                 log_error("Failed to craft LACPDU packets for some lag members. " +
-                           "Active lag members: {}. LACPDUs crafted for: {}".format(
-@@ -158,7 +242,7 @@ def main():
+-            if len(active_lag_members) != len(lag_member_to_packet.keys()):
+-                log_error("Failed to craft LACPDU packets for some lag members. " +
+-                          "Active lag members: {}. LACPDUs crafted for: {}".format(
+-                              active_lag_members, lag_member_to_packet.keys()))
+-
+-            log_info("ready to send LACPDU packets via {}".format(lag_member_to_packet.keys()))
+-        except Exception:
+-            traceback_msg = traceback.format_exc()
+-            log_error("Failed to get LAG members and LACPDUs with error: {}".format(
+-                traceback_msg))
+-            # keep attempting until sniffed packets are ready
+-            continue
+-        # if no exceptions are thrown, break from loop as LACPDUs are ready to be sent
+-        break
++    try:
++        standard, covered = get_lacpdu_per_lag_member(args.namespace)
++    except Exception as error:
++        log_error(f"Could not discover LACP keepalive members: {error}")
++        return 1
++    sent, _ = send_packets(standard, {})
++    if not covered or not sent:
++        log_error("Refusing to start keepalive without standard LACP coverage")
++        return 1
 
-     if lag_member_to_packet:
-         # start a loop to keep sending lacpdus from lag member ports
+-    if args.fork_into_background:
+-        pid = os.fork()
+-        if pid != 0:   # The parent process
+-            os._exit(0)   # Exit parent of the child process
+-
+-    if lag_member_to_packet:
+-        # start a loop to keep sending lacpdus from lag member ports
 -        lag_keepalive(lag_member_to_packet)
-+        lag_keepalive(lag_member_to_packet, args.reboot_state)
++    if args.fork_into_background and os.fork() != 0:
++        return 0
++    if standard:
++        time.sleep(1)
++        lag_keepalive(standard, args.reboot_state, args.preserve_retry_count, args.reboot_owner)
++    return 0
 
 
  if __name__ == "__main__":
+-    main()
++    raise SystemExit(main())
 diff --git a/scripts/teamd_increase_retry_count.py b/scripts/teamd_increase_retry_count.py
-index d057704..e14fe98 100755
+index d057704..0a1d529 100755
 --- a/scripts/teamd_increase_retry_count.py
 +++ b/scripts/teamd_increase_retry_count.py
 @@ -8,7 +8,6 @@ from scapy.config import conf
@@ -599,17 +731,34 @@ index d057704..e14fe98 100755
      (processStdout, _) = getCmdOutput(teamdctl_command + [portChannelName, "state", "dump"])
      return json.loads(processStdout)
 
-@@ -191,7 +79,8 @@ def getLldpNeighbors(namespace=""):
+@@ -191,7 +79,25 @@ def getLldpNeighbors(namespace=""):
      except json.JSONDecodeError:
          return None
 
 -def craftLacpPacket(portChannelConfig, portName, isResetPacket=False, newVersion=True):
++def sonic_lldp_members(lldp_info):
++    # lldpctl -f json collapses singleton arrays at every level.
++    interfaces = (lldp_info or {}).get("lldp", {}).get("interface", [])
++    if isinstance(interfaces, dict):
++        interfaces = [interfaces]
++    neighbors = {}
++    for entry in interfaces:
++        for member, info in entry.items():
++            chassis = info.get("chassis", {})
++            if isinstance(chassis, dict):
++                chassis = [chassis]
++            neighbors.setdefault(member, []).extend(
++                peer for group in chassis for peer in group.values())
++    return {member for member, peers in neighbors.items()
++            if len(peers) == 1 and "sonic" in peers[0].get("descr", "").lower()}
++
++
 +def craftLacpPacket(portChannelConfig, portName, isResetPacket=False, newVersion=True,
 +                    actor_count=None):
      portConfig = portChannelConfig["ports"][portName]
      actorConfig = portConfig["runner"]["actor_lacpdu_info"]
      partnerConfig = portConfig["runner"]["partner_lacpdu_info"]
-@@ -216,7 +105,9 @@ def craftLacpPacket(portChannelConfig, portName, isResetPacket=False, newVersion
+@@ -216,7 +122,9 @@ def craftLacpPacket(portChannelConfig, portName, isResetPacket=False, newVersion
      l4.partner_state = partnerConfig["state"]
      if newVersion:
          l4.actor_retry_count = EXTENDED_RETRY_COUNT if not isResetPacket else DEFAULT_RETRY_COUNT
@@ -620,15 +769,12 @@ index d057704..e14fe98 100755
      packet = l2 / l3 / l4
      return packet
 
-@@ -236,11 +127,176 @@ def abortTeamdChanges(signum, frame):
+@@ -236,11 +144,188 @@ def abortTeamdChanges(signum, frame):
      revertTeamdRetryCountChanges = True
 
  def getCmdOutput(cmd):
 -    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
 -    return proc.communicate()[0], proc.returncode
--
--
--def main(probeOnly=False, namespace=""):
 +    result = subprocess.run(cmd, stdout=subprocess.PIPE, timeout=5, check=False)
 +    return result.stdout, result.returncode
 +
@@ -656,13 +802,12 @@ index d057704..e14fe98 100755
 +def probe_reboot_lag(path, state, lag, snapshot, sonic_members):
 +    runner = snapshot["runner"]
 +    count = runner.get("retry_count")
-+    members = snapshot["ports"]
-+    # The native setter works on the whole LAG. Refuse an incomplete
-+    # snapshot, including a member we cannot verify independently.
++    # Probe every selected member, even when other members are inactive.
++    # An unverified selected member would make the LAG-wide setter unsafe.
++    members = selected_members(snapshot)
 +    if (runner.get("enable_retry_count_feature") is not True or
 +            type(count) is not int or not 3 <= count <= 255 or
-+            not members or not members.keys() <= sonic_members or
-+            not all(data["runner"]["selected"] is True for data in members.values())):
++            not members or not members.keys() <= sonic_members):
 +        return False
 +
 +    raised_count = max(count, EXTENDED_RETRY_COUNT)
@@ -687,7 +832,7 @@ index d057704..e14fe98 100755
 +        if not listener.detectedNewVersion or not reset_sent:
 +            return False
 +
-+    state["verified"][lag] = snapshot
++    state["verified"][lag] = dict(snapshot, ports=members)
 +    write_reboot_state(path, state)
 +    return True
 +
@@ -698,13 +843,7 @@ index d057704..e14fe98 100755
 +    lags = get_retry_count_port_channels(namespace)
 +    if not lags:
 +        return 0
-+    lldp_info = getLldpNeighbors(namespace) or {}
-+    sonic_members = set()
-+    for entry in lldp_info.get("lldp", {}).get("interface", []):
-+        for member, info in entry.items():
-+            peers = list(info.get("chassis", {}).values())
-+            if len(peers) == 1 and "sonic" in peers[0].get("descr", "").lower():
-+                sonic_members.add(member)
++    sonic_members = sonic_lldp_members(getLldpNeighbors(namespace))
 +    failed = []
 +    for lag in sorted(lags):
 +        try:
@@ -726,16 +865,25 @@ index d057704..e14fe98 100755
 +    return 2 if failed else 0
 +
 +
++def selected_members(snapshot):
++    return {member: port for member, port in snapshot["ports"].items()
++            if port["runner"]["selected"] is True}
+
+
+-def main(probeOnly=False, namespace=""):
++def same_members(current, verified):
++    return current.keys() == verified.keys() and all(
++        member_identity(port) == member_identity(verified[member])
++        for member, port in current.items())
++
++
 +def arm_reboot_counts(path, state, namespace):
 +    for lag, verified in state["verified"].items():
 +        try:
 +            snapshot = getPortChannelConfig(lag, namespace)
-+            current = snapshot["ports"]
-+            if current.keys() != verified["ports"].keys() or any(
-+                    port["runner"]["selected"] is not True or
-+                    member_identity(port) != member_identity(verified["ports"][member])
-+                    for member, port in current.items()):
-+                log.log_warning(f"{lag}: LACP members changed after the probe")
++            current = selected_members(snapshot)
++            if not same_members(current, verified["ports"]):
++                log.log_warning(f"{lag}: selected LACP members changed after the probe")
 +                continue
 +            runner = snapshot["runner"]
 +            old_count = runner.get("retry_count")
@@ -743,20 +891,28 @@ index d057704..e14fe98 100755
 +                    type(old_count) is not int or not 3 <= old_count <= 255):
 +                continue
 +            new_count = max(old_count, EXTENDED_RETRY_COUNT)
-+            state["attempted"][lag] = snapshot
++            rollback = dict(snapshot, ports=current)
++            state["attempted"][lag] = rollback
 +            write_reboot_state(path, state)
 +            try:
 +                set_reboot_count(namespace, lag, new_count)
-+                applied = getPortChannelConfig(lag, namespace)["runner"]["retry_count"]
-+                if applied != new_count:
++                applied = getPortChannelConfig(lag, namespace)
++                if applied["runner"]["retry_count"] != new_count:
 +                    # teamd queues the state update before replying.
 +                    time.sleep(0.1)
-+                    if getPortChannelConfig(lag, namespace)["runner"]["retry_count"] != new_count:
-+                        raise ValueError("teamd did not publish the requested retry count")
++                    applied = getPortChannelConfig(lag, namespace)
++                selected = selected_members(applied)
++                if (applied["runner"]["retry_count"] != new_count or
++                        not same_members(selected, current)):
++                    raise ValueError("teamd did not confirm the requested count and members")
 +            except (KeyError, OSError, ValueError, subprocess.SubprocessError):
-+                restore_lag(namespace, lag, snapshot)
++                if restore_lag(namespace, lag, rollback):
++                    state["attempted"].pop(lag)
++                    write_reboot_state(path, state)
 +                raise
-+            state["armed"][lag] = new_count
++            # The worker already owns the sockets and standard frames. Give
++            # it the live teamd result without asking it to run teamdctl.
++            state["armed"][lag] = dict(applied, ports=selected)
 +            write_reboot_state(path, state)
 +            log.log_info(f"{lag}: requested LACP retry count {new_count}")
 +        except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
@@ -782,8 +938,11 @@ index d057704..e14fe98 100755
 +            return 0
 +        state = read_reboot_state(path)
 +        if action == "restore":
-+            state["aborted"] = True
-+            write_reboot_state(path, state)
++            # Wait for the worker's last extended send before publishing
++            # abort. No extended frame can follow the explicit peer reset.
++            with locked_reboot_state(path, transmit=True):
++                state["aborted"] = True
++                write_reboot_state(path, state)
 +            if "probe" in state:
 +                probe = state["probe"]
 +                if reset_peer(probe["snapshot"], [probe["member"]]):
@@ -802,7 +961,7 @@ index d057704..e14fe98 100755
      if os.geteuid() != 0:
          log.log_error("Root privileges required for this operation", also_print_to_console=True)
          sys.exit(1)
-@@ -248,7 +304,18 @@ def main(probeOnly=False, namespace=""):
+@@ -248,7 +333,18 @@ def main(probeOnly=False, namespace=""):
          netns.setns(namespace)
      if multi_asic.is_multi_asic():
          SonicDBConfig.initializeGlobalConfig()
@@ -822,7 +981,53 @@ index d057704..e14fe98 100755
      if not portChannels:
          log.log_info("No port channels retrieved; exiting")
          return
-@@ -363,9 +430,13 @@ if __name__ == "__main__":
+@@ -262,6 +358,7 @@ def main(probeOnly=False, namespace=""):
+                               "make sure lldp container is running", also_print_to_console=True)
+                 failedPortChannels.append(portChannel)
+                 continue
++            sonic_members = sonic_lldp_members(lldpInfo)
+             portChannelChecked = False
+             for portName in config["ports"].keys():
+                 if not "runner" in config["ports"][portName] or \
+@@ -271,22 +368,10 @@ def main(probeOnly=False, namespace=""):
+                     failedPortChannels.append(portChannel)
+                     break
+
+-                interfaceLldpInfo = [k for k in lldpInfo["lldp"]["interface"] if portName in k]
+-                if not interfaceLldpInfo:
+-                    log.log_warning("WARNING: No LLDP info available for {}; skipping".format(portName))
+-                    continue
+-                interfaceLldpInfo = interfaceLldpInfo[0][portName]
+-                peerName = list(interfaceLldpInfo["chassis"].keys())[0]
+-                peerInfo = interfaceLldpInfo["chassis"][peerName]
+-                if "descr" not in peerInfo:
+-                    log.log_warning("WARNING: No peer description available via LLDP for {}; skipping".format(portName))
++                if portName not in sonic_members:
++                    log.log_warning(f"No unique SONiC LLDP neighbour for {portName}; skipping")
+                     continue
+                 portChannelChecked = True
+-                if "sonic" not in peerInfo["descr"].lower():
+-                    log.log_warning("WARNING: Peer device is not a SONiC device; skipping")
+-                    failedPortChannels.append(portChannel)
+-                    break
+-
+                 sendReadyEvent = Event()
+
+                 # Start sniffing thread
+@@ -306,10 +391,10 @@ def main(probeOnly=False, namespace=""):
+                 sendp(resetProbePacket, iface=portName, count=2, inter=0.5)
+
+                 if lacpThread.detectedNewVersion:
+-                    log.log_notice("SUCCESS: Peer device {} is running version of SONiC with teamd retry count feature".format(peerName), also_print_to_console=True)
++                    log.log_notice("SUCCESS: SONiC peer on {} supports the teamd retry count feature".format(portName), also_print_to_console=True)
+                     break
+                 else:
+-                    log.log_warning("WARNING: Peer device {} is running version of SONiC without teamd retry count feature".format(peerName), also_print_to_console=True)
++                    log.log_warning("WARNING: SONiC peer on {} did not confirm the teamd retry count feature".format(portName), also_print_to_console=True)
+                     failedPortChannels.append(portChannel)
+                     break
+             if not portChannelChecked:
+@@ -363,9 +448,13 @@ if __name__ == "__main__":
      parser.add_argument('--probe-only', action='store_true',
              help='Probe the peer devices only, to verify that they support the teamd retry count feature')
      parser.add_argument('-n', '--namespace', default="", type=str, help='namespace to use')
@@ -839,10 +1044,10 @@ index d057704..e14fe98 100755
 +    sys.exit(main(args.probe_only, args.namespace, args.reboot_state, args.restore))
 diff --git a/tests/lacp_reboot_backport_test.py b/tests/lacp_reboot_backport_test.py
 new file mode 100644
-index 0000000..c82deaf
+index 0000000..c6298dc
 --- /dev/null
 +++ b/tests/lacp_reboot_backport_test.py
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,347 @@
 +"""Pocket tests for the pinned warm-reboot retry-count backport (no sockets)."""
 +import copy
 +import importlib.util
@@ -931,16 +1136,64 @@ index 0000000..c82deaf
 +    assert bytes(keepalive.craft_lacp_packet(snapshot, "Ethernet0", False)) == expected
 +
 +
-+def test_mixed_lags_and_failed_probe_use_standard_frames(scripts, snapshot):
++def standard_packets(keepalive, snapshot, lags):
++    return {lag: {"Ethernet0": (lag, keepalive.craft_lacp_packet(snapshot, "Ethernet0"),
++                                keepalive.member_identity(snapshot["ports"]["Ethernet0"]))}
++            for lag in lags}
++
++
++@pytest.mark.parametrize("failure", [None, "identity", "wire"])
++def test_worker_switches_verified_lags_without_interrupting_standard_replay(
++        scripts, snapshot, tmp_path, monkeypatch, failure):
 +    keepalive, retry = scripts
++    lags = ("PortChannel1", "PortChannel2", "PortChannel3")
++    standard = standard_packets(keepalive, snapshot, lags)
 +    live = copy.deepcopy(snapshot)
 +    live["runner"]["retry_count"] = 5
-+    retry_state = transaction(attempted={"PortChannel1": snapshot}, armed={"PortChannel1": 5})
-+    for lag, expected in (("PortChannel1", 0xf1), ("PortChannel2", 1), ("PortChannel3", 1)):
-+        preserve = keepalive.verified_retry_member(retry_state, lag, "Ethernet0", live)
-+        assert bytes(keepalive.craft_lacp_packet(live, "Ethernet0", preserve))[15] == expected
-+    live["ports"]["Ethernet0"]["runner"]["partner_lacpdu_info"]["port"] = 99
-+    assert not keepalive.verified_retry_member(retry_state, "PortChannel1", "Ethernet0", live)
++    first = copy.deepcopy(live)
++    if failure == "identity":
++        first["ports"]["Ethernet0"]["runner"]["partner_lacpdu_info"]["port"] = 99
++    path = tmp_path / "host.json"
++    sent = []
++    step = 0
++
++    def send(packet, socket, verbose):
++        version = bytes(packet)[15]
++        if failure == "wire" and socket == lags[0] and version == 0xf1:
++            raise OSError("extended send failed")
++        sent.append((step, socket, version))
++
++    def advance(seconds):
++        nonlocal step
++        assert seconds == 1
++        step += 1
++        if step == 1:
++            retry.write_reboot_state(path, transaction(
++                armed={lags[0]: first, lags[1]: live}))
++        if step == 65:
++            retry.write_reboot_state(path, transaction(aborted=True))
++
++    keepalive.sendp = send
++    keepalive.log_info = Mock()
++    monkeypatch.setattr(keepalive.time, "sleep", advance)
++    keepalive.lag_keepalive(standard, str(path), preserve_retry_count=True)
++    assert sent == [(turn, lag, 0xf1 if turn and (
++        lag == lags[1] or lag == lags[0] and not failure) else 1)
++        for turn in range(65) for lag in lags]
++    keepalive.log_info.assert_called_once_with("first extended LACP keepalive packet sent")
++
++
++def test_standard_replay_continues_during_retry_helper_transaction(scripts, snapshot, tmp_path):
++    keepalive, retry = scripts
++    path = tmp_path / "host.json"
++    standard = standard_packets(keepalive, snapshot, ["PortChannel1"])
++    extended = copy.deepcopy(snapshot)
++    extended["runner"]["retry_count"] = 5
++    retry.write_reboot_state(path, transaction(armed={"PortChannel1": extended}))
++    keepalive.sendp = Mock()
++    with retry.locked_reboot_state(path):
++        assert keepalive.keepalive_step(standard, path, {}, set(), True) == (True, True)
++    assert bytes(keepalive.sendp.call_args.args[0])[15] == 0xf1
 +
 +
 +def test_lag_with_any_unverified_member_never_sends_probe(scripts, snapshot, tmp_path):
@@ -950,6 +1203,41 @@ index 0000000..c82deaf
 +    assert not retry.probe_reboot_lag(tmp_path / "host.json", transaction(),
 +                                     "PortChannel1", snapshot, {"Ethernet0"})
 +    retry.sendp.assert_not_called()
++
++
++@pytest.mark.parametrize("interfaces", [
++    {"Ethernet0": {"chassis": {"peer1": {"descr": "SONiC"}}}},
++    [{"Ethernet0": {"chassis": {"peer1": {"descr": "SONiC"}}}},
++     {"Ethernet4": {"chassis": {"peer2": {"descr": "Arista EOS"}}}}],
++])
++def test_probe_accepts_singleton_and_list_lldp(scripts, snapshot, tmp_path, interfaces):
++    _, retry = scripts
++    retry.get_retry_count_port_channels = Mock(return_value={"PortChannel1"})
++    retry.getLldpNeighbors = Mock(return_value={"lldp": {"interface": interfaces}})
++    snapshot["ports"]["Ethernet4"] = copy.deepcopy(snapshot["ports"]["Ethernet0"])
++    snapshot["ports"]["Ethernet4"]["runner"]["selected"] = False
++    retry.getPortChannelConfig = Mock(return_value=snapshot)
++    retry.sendp = Mock()
++
++    def listener(port, remote, ready, count):
++        assert port == "Ethernet0"
++        ready.set()
++        return Mock(detectedNewVersion=True)
++
++    retry.LacpPacketListenThread = listener
++    path = tmp_path / "host.json"
++    assert retry.reboot_probe(path, "") == 0
++    verified = retry.read_reboot_state(path)["verified"]["PortChannel1"]["ports"]
++    assert set(verified) == {"Ethernet0"}
++    assert all(send.kwargs["iface"] == "Ethernet0" for send in retry.sendp.call_args_list)
++
++    live = copy.deepcopy(snapshot)
++    live["runner"]["retry_count"] = 5
++    retry.getPortChannelConfig.side_effect = [snapshot, live]
++    retry.set_reboot_count = Mock()
++    assert retry.run_reboot_action("arm", str(path), "") == 0
++    armed = retry.read_reboot_state(path)["armed"]["PortChannel1"]
++    assert set(armed["ports"]) == {"Ethernet0"}
 +
 +
 +def test_mixed_probe_retains_only_the_successful_lag(scripts, tmp_path):
@@ -979,7 +1267,7 @@ index 0000000..c82deaf
 +    keepalive, retry = scripts
 +    path = tmp_path / "host.json"
 +    retry.write_reboot_state(path, transaction(
-+        attempted={"PortChannel1": snapshot}, armed={"PortChannel1": 5}))
++        attempted={"PortChannel1": snapshot}, armed={"PortChannel1": snapshot}))
 +    retry.set_reboot_count = Mock()
 +    retry.sendp = Mock()
 +    assert retry.run_reboot_action("restore", str(path), "") == 0
@@ -1007,61 +1295,112 @@ index 0000000..c82deaf
 +    assert bytes(retry.sendp.call_args.args[0])[74] == 4
 +
 +
-+def test_keepalive_refreshes_until_abort(scripts, snapshot, tmp_path, monkeypatch):
-+    keepalive, retry = scripts
-+    path = tmp_path / "host.json"
-+    retry.write_reboot_state(path, transaction())
-+    snapshot["runner"]["retry_count"] = 5
-+    packet = keepalive.craft_lacp_packet(snapshot, "Ethernet0", True)
++def test_worker_reports_missing_active_member_after_sending_covered_bundle(scripts, snapshot, monkeypatch):
++    keepalive, _ = scripts
++    app = Mock()
++    app.get_keys.return_value = [("PortChannel1", "Ethernet0"), ("PortChannel2", "Ethernet4")]
++    app.get.return_value = "up"
++    config = Mock()
++    config.get_entry.return_value = {"admin_status": "up"}
++    keepalive.ConfigDBConnector.side_effect = [app, config]
++    keepalive.get_port_channel_config = Mock(return_value=snapshot)
++    monkeypatch.setattr(keepalive.conf, "L2socket", Mock(return_value="socket0"))
++    monkeypatch.setattr(sys, "argv", ["lag_keepalive.py", "--fork-into-background"])
 +    keepalive.sendp = Mock()
-+    keepalive.log_info = Mock()
++    fork = Mock()
++    monkeypatch.setattr(keepalive.os, "fork", fork)
 +
-+    def advance(seconds):
-+        assert seconds == 1
-+        if keepalive.sendp.call_count == 65:
-+            retry.write_reboot_state(path, transaction(aborted=True))
-+
-+    monkeypatch.setattr(keepalive.time, "sleep", advance)
-+    keepalive.lag_keepalive({"Ethernet0": (object(), packet)}, str(path))
-+    assert keepalive.sendp.call_count == 65
-+    assert all(bytes(sent.args[0])[15] == 0xf1 for sent in keepalive.sendp.call_args_list)
-+    assert keepalive.log_info.call_args_list.count(call("first extended LACP keepalive packet sent")) == 1
++    assert keepalive.main() == 1
++    assert bytes(keepalive.sendp.call_args.args[0])[15] == 1
++    keepalive.sendp.assert_called_once()
++    fork.assert_not_called()
 +
 +
-+def test_shell_keepalive_is_after_pause_and_increase_before_commit():
++@pytest.mark.parametrize(("keepalive_rc", "probe_rc", "arm_rc", "shutdown_rc"), [
++    (124, 0, 0, 0), (1, 0, 0, 0), (0, 2, 0, 0), (0, 0, 1, 0), (0, 0, 0, 99),
++])
++def test_reboot_keepalive_and_abort_lifecycle(tmp_path, keepalive_rc, probe_rc, arm_rc, shutdown_rc):
 +    reboot = (ROOT / "scripts/fast-reboot").read_text()
++    functions = ["execute_in_namespaces", "restore_lacp_retry_counts",
++                 "restore_lacp_retry_counts_all", "start_lag_keepalive", "clear_boot"]
++    definitions = "\n".join(re.search(
++        rf"^function {name}\(\)\n\{{.*?^\}}", reboot, flags=re.M | re.S).group()
++        for name in functions)
++    definitions = definitions.replace("/sbin/kexec -u -a", "fake_unload")
 +    start = reboot.index("\nexecute_in_namespaces all init_warm_reboot_states\n")
-+    end = reboot.index("\nset +e", start)
-+    # Execute only the lifecycle dispatch, with all system operations stubbed.
-+    fragment = re.sub(r"^function \w+\(\)\n\{.*?^\}\n", "", reboot[start:end], flags=re.M | re.S)
-+    env = dict(os.environ, REBOOT_TYPE="warm-reboot", NUM_ASIC="1",
-+               REQUIRE_TEAMD_RETRY_COUNT="no", LACP_REBOOT_DIR="")
-+    run = subprocess.run(["bash", "-ec", '''
-+execute_in_namespaces() { echo "$2"; }
-+mktemp() { echo '/run/test-lacp'; }
++    end = reboot.index("\nif [ -x ${LOG_SSD_HEALTH}", start)
++    # Execute the real lifecycle and EXIT traps, cutting off before service
++    # shutdown. Stub only the switch operations and external command results.
++    commands = tmp_path / "bin"
++    commands.mkdir()
++    retry = commands / "retry"
++    retry.write_text("""#!/bin/bash
++case " $* " in
++    *" --probe-only "*)
++        echo probe
++        touch "${*: -1}"
++        exit "$PROBE_RC"
++        ;;
++    *" --restore "*) echo restore ;;
++    *) echo increase; exit "$ARM_RC" ;;
++esac
++""")
++    retry.chmod(0o755)
++    stub = """
++debug() { :; }
++error() { :; }
++init_warm_reboot_states() { :; }
 +run_reboot_hooks_prepare() { echo prepare; }
-+setup_control_plane_assistant() { echo cpa; }
-+mark_reboot_hooks_committed() { echo committed; }
-+''' + fragment], env=env, text=True, capture_output=True, check=True)
-+    assert run.stdout.splitlines() == [
-+        "init_warm_reboot_states", "prepare", "cpa", "probe_teamd_retry_count",
-+        "pause_orchagent", "increase_teamd_retry_count", "start_lag_keepalive", "committed",
-+    ]
-+
-+
-+def test_abort_and_post_commit_return_have_distinct_cleanup():
-+    reboot = (ROOT / "scripts/fast-reboot").read_text()
-+    clear = reboot.split("function clear_boot()", 1)[1].split("\n}", 1)[0]
-+    assert clear.index("restore_lacp_retry_counts_all") < clear.index("run_reboot_hooks_undo")
-+    after_commit = reboot.split("mark_reboot_hooks_committed\n", 1)[1]
-+    assert "trap restore_lacp_retry_counts_all EXIT" in after_commit
-+    assert "if ${REBOOT_METHOD}; then" in after_commit
++run_reboot_hooks_undo() { echo undo; }
++setup_control_plane_assistant() { :; }
++teardown_control_plane_assistant() { :; }
++clear_fast_boot_table() { :; }
++mark_reboot_hooks_committed() { echo commit; }
++fake_unload() { :; }
++mktemp() { command mktemp -d "$TEST_ROOT/lacp-reboot.XXXXXXXX"; }
++timeout() {
++    if [[ "$1" == "--foreground" ]]; then
++        echo standard
++        return "$KEEPALIVE_RC"
++    fi
++}
++sleep() { echo grace; }
++docker() { echo pause; }
++trap clear_boot EXIT
++"""
++    fragment = reboot[start:end].replace('> /dev/null || RESTARTCHECK_RC', '|| RESTARTCHECK_RC')
++    invocation = reboot[reboot.index('if [[ -n "$LACP_REBOOT_DIR" ]]',
++                                    reboot.index('# Reboot: explicitly call Linux native reboot')):]
++    tail = '\nfake_reboot() { echo shutdown; return "$SHUTDOWN_RC"; }\n' + invocation
++    env = dict(os.environ, REBOOT_TYPE="warm-reboot", NUM_ASIC="1", FORCE="yes",
++               EXIT_FAILURE="1", EXIT_TEAMD_RETRY_COUNT_FAILURE="23",
++               REBOOT_METHOD="fake_reboot", REQUIRE_TEAMD_RETRY_COUNT="yes", LACP_REBOOT_DIR="",
++               RESTARTCHECK_RC="0", WARM_DIR=str(tmp_path / "unused-warm"),
++               TEST_ROOT=str(tmp_path), TEAMD_RETRY_SCRIPT=str(retry),
++               KEEPALIVE_RC=str(keepalive_rc), PROBE_RC=str(probe_rc),
++               ARM_RC=str(arm_rc), SHUTDOWN_RC=str(shutdown_rc))
++    run = subprocess.run(["bash", "-ec", definitions + "\n" + stub + fragment + tail],
++                         env=env, text=True, capture_output=True, timeout=5)
++    events = run.stdout.splitlines()
++    if keepalive_rc:
++        assert run.returncode == 1, run.stderr
++        assert events == ["prepare", "standard", "undo"]
++        assert not list(tmp_path.glob("lacp-reboot.*"))
++    elif probe_rc:
++        assert run.returncode == 23, run.stderr
++        assert events == ["prepare", "standard", "grace", "probe", "restore", "undo"]
++        assert not list(tmp_path.glob("lacp-reboot.*"))
++    else:
++        assert run.returncode == (1 if shutdown_rc else 0), run.stderr
++        assert events[:7] == ["prepare", "standard", "grace", "probe", "pause", "increase", "commit"]
++        assert events[7:] == (["shutdown", "restore"] if shutdown_rc else ["shutdown"])
++        assert bool(list(tmp_path.glob("lacp-reboot.*"))) is not bool(shutdown_rc)
 diff --git a/utilities_common/lacp.py b/utilities_common/lacp.py
 new file mode 100644
-index 0000000..055b3b1
+index 0000000..323a03b
 --- /dev/null
 +++ b/utilities_common/lacp.py
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,163 @@
 +"""Shared LACP retry-count packet format and port-channel selection."""
 +
 +from contextlib import contextmanager
@@ -1123,12 +1462,13 @@ index 0000000..055b3b1
 +
 +
 +@contextmanager
-+def locked_reboot_state(path):
-+    # The keepalive and rollback serialize sends so an extended packet
-+    # cannot follow the rollback packet from a racing keepalive worker.
++def locked_reboot_state(path, *, blocking=True, transmit=False):
++    # Keep transmit locking independent of slow probe and teamd operations.
 +    path = Path(path)
-+    with path.with_suffix(".lock").open("a") as lock:
-+        fcntl.flock(lock, fcntl.LOCK_EX)
++    suffix = ".tx.lock" if transmit else ".lock"
++    with path.with_suffix(suffix).open("a") as lock:
++        operation = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
++        fcntl.flock(lock, operation)
 +        yield path
 +
 +
