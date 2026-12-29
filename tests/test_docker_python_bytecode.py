@@ -111,20 +111,26 @@ def test_compile_failure_names_file_and_keeps_good_bytecode(tmp_path):
     assert Path(importlib.util.cache_from_source(str(good))).is_file()
 
 
-def test_failed_finalization_removes_container_and_temporary_tag(tmp_path):
+@pytest.mark.parametrize(("stale_container", "final_status"), [(False, 37), (True, 0)],
+                         ids=["finalization-failure", "stale-container-retry"])
+def test_finalization_cleans_temporary_docker_state(tmp_path, stale_container, final_status):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     docker = bin_dir / "docker"
     docker.write_text("""#!/bin/sh
 echo "$*" >> "$DOCKER_CALLS"
-case "$1 $2" in
-    "container inspect") exit 1 ;;
+case "$1 $2 $3" in
+    "container inspect docker-orchagent-test") test -f "$STALE_CONTAINER"; exit $? ;;
+    "container inspect "*) exit 1 ;;
+    "container rm docker-orchagent-test") rm "$STALE_CONTAINER"; exit $? ;;
 esac
 case "$1" in
-    create) echo fixture-container-id ;;
+    create)
+        test ! -f "$STALE_CONTAINER" || exit 125
+        echo fixture-container-id ;;
     build)
         case " $* " in
-            *" --target final "*) exit 37 ;;
+            *" --target final "*) exit "$FINAL_STATUS" ;;
         esac ;;
 esac
 """)
@@ -136,19 +142,30 @@ esac
     hooks.mkdir(parents=True)
     (hooks / "utils.sh").touch()
     calls = tmp_path / "docker-calls"
+    stale = tmp_path / "stale-container"
+    if stale_container:
+        stale.touch()
 
     result = subprocess.run(
         ["bash", ROOT / "scripts/collect_docker_version_files.sh",
          "docker-orchagent", "target", "docker-orchagent:test", ".", "Dockerfile"],
         cwd=tmp_path,
         env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
-             "DOCKER_CALLS": str(calls)},
+             "DOCKER_CALLS": str(calls), "STALE_CONTAINER": str(stale),
+             "FINAL_STATUS": str(final_status), "SONIC_VERSION_CACHE": ""},
         capture_output=True,
         text=True,
     )
 
-    assert result.returncode == 37, result.stderr
-    assert calls.read_text().splitlines()[-2:] == [
+    assert result.returncode == final_status, result.stderr
+    commands = calls.read_text().splitlines()
+    if stale_container:
+        assert commands[:3] == [
+            "container inspect docker-orchagent-test",
+            "container rm docker-orchagent-test",
+            "create --name docker-orchagent-test --entrypoint /bin/bash docker-orchagent:test",
+        ]
+    assert commands[-2:] == [
         "container rm fixture-container-id",
         "rmi tmp-docker-orchagent:test",
     ]
