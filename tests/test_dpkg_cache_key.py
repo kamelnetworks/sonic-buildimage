@@ -141,6 +141,40 @@ class DpkgCacheKeyTest(unittest.TestCase):
         _, after = self.dep_hash()
         self.assertNotEqual(before, after, f'changing {DEVICE_FILE} left the dep hash unchanged')
 
+    def test_docker_finalization_change_invalidates_normal_and_debug_keys(self):
+        template = "files/build_templates/build_docker_cache.j2"
+        paths = [self.tree / f"target/docker-orchagent{suffix}.gz.dep"
+                 for suffix in ("", "-dbg")]
+
+        def image_hashes():
+            self.make(*(str(path.relative_to(self.tree)) for path in paths))
+            for path in paths:
+                inputs = path.read_text().split()
+                self.assertIn(template, inputs)
+                self.assertIn("scripts/collect_docker_version_files.sh", inputs)
+            return [Path(str(path) + ".sha").read_text() for path in paths]
+
+        before = image_hashes()
+        self.touch(template)
+        for old, new in zip(before, image_hashes()):
+            self.assertNotEqual(old, new)
+
+    def test_host_cleanup_change_invalidates_rootfs_key(self):
+        target = "target/sonic-marvell-teralynx.bin__marvell-teralynx__rfs.squashfs.dep"
+        hook = "src/sonic-build-hooks/scripts/post_run_cleanup"
+        cleanup = "src/sonic-build-hooks/scripts/remove_host_python_caches"
+
+        def rootfs_hash():
+            self.make(target)
+            inputs = (self.tree / target).read_text().split()
+            self.assertIn(hook, inputs)
+            self.assertIn(cleanup, inputs)
+            return (self.tree / (target + ".sha")).read_text()
+
+        before = rootfs_hash()
+        self.touch(cleanup)
+        self.assertNotEqual(before, rootfs_hash())
+
     def test_submodule_change_invalidates_key(self):
         listing, before = self.smdep_hash()
         self.assertEqual(listing.split(), ['scripts/caclmgrd', 'setup.py'])

@@ -8,4 +8,25 @@ COPY --from={{IMAGENAME}} /cache.tgz cache.tgz
 # Clean up the cache data
 FROM {{IMAGENAME}} AS final
 RUN rm /cache.tgz
-
+{% set image = DOCKER_IMAGE_NAME | default('') %}
+{% set image = image[:-4] if image.endswith('-dbg') else image %}
+{% if image in ('docker-orchagent', 'docker-teamd', 'docker-database', 'docker-fpm-frr') or image.startswith('docker-syncd-') %}
+# Precompile the final runtime Python tree, after the builder cleanup has
+# removed its caches. Checked hashes keep bytecode valid across layer copies
+# and make Python recompile when the source changes, even at the same mtime.
+# Leave pip's tooling and test fixtures out of this boot optimization.
+# One -q keeps compiler diagnostics for each individual file.
+RUN set -e; \
+    unset PYTHONPATH PYTHONPYCACHEPREFIX PYTHONOPTIMIZE; \
+    export PYTHONHASHSEED=0; \
+    if command -v python3 >/dev/null; then \
+        python_dirs=$(python3 -Bs -c 'import os, sys; print(" ".join(p for p in sys.path if sys.version_info >= (3, 7) and p.startswith(("/usr/lib/python3", "/usr/local/lib/python3")) and os.path.isdir(p)))'); \
+        if [ -n "$python_dirs" ]; then \
+            set -- $python_dirs; \
+            python3 -Bs -m compileall -q -f -x '/(pip|test|tests)/' --invalidation-mode checked-hash "$@" >&2 || \
+                echo "Some Python sources could not be precompiled" >&2; \
+            find "$@" -name __pycache__ -type d -exec touch -m -d @0 {} +; \
+            find "$@" -path '*/__pycache__/*.pyc' -type f -exec touch -m -d @0 {} +; \
+        fi; \
+    fi
+{% endif %}
