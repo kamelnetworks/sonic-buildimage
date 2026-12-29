@@ -1,6 +1,11 @@
 depmod -a
 
-/usr/local/bin/platform_api_mgnt.sh install
-
-systemctl enable platform-modules-questone2.service
-systemctl start platform-modules-questone2.service
+# pybuild already installs sonic_platform in this package.
+# Add the native WantedBy link without handing over to the SysV installer.
+unit=platform-modules-questone2.service
+if [ -z "${2:-}" ]; then
+    systemctl --no-reload add-wants multi-user.target "$unit"
+else
+    systemctl add-wants multi-user.target "$unit"
+fi
+systemctl start "$unit"
