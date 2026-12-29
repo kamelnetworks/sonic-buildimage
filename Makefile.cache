@@ -753,6 +753,11 @@ $(eval $(call SMSHA_DEP_RULES, $(SONIC_DOCKER_IMAGES) $(SONIC_DOCKER_DBG_IMAGES)
 #          $(3)  => target file extension
 #
 
+# Docker artifact finalization runs after the main Dockerfile. Include its
+# inputs so images cached before a finalization change are not reused.
+DOCKER_FINALIZE_DEP_FILES := scripts/collect_docker_version_files.sh \
+                            files/build_templates/build_docker_cache.j2
+
 # Recipes in this define go through $(eval $(call ...)) and then recipe
 # expansion, so a shell command substitution needs $$$$(...) to reach the
 # shell; $$(...) is consumed by make as an (empty) variable (#138).
@@ -761,11 +766,11 @@ ALL_DEP_FILES_LIST += $(foreach pkg,$(2), $($(filter none,$($(1)_CACHE_MODE)), \
                       $(addsuffix .$(3),$(addprefix $(pkg)/, $(1))) \
                       $(addsuffix .$(3).sha,$(addprefix $(pkg)/, $(1)))))
 $(foreach docker, $(filter $(SONIC_DOCKER_IMAGES), $(1)), \
-	$(eval $(docker)_DEP_FILES+=$(wildcard files/build/versions/default/*) \
+	$(eval $(docker)_DEP_FILES+=$(DOCKER_FINALIZE_DEP_FILES) $(wildcard files/build/versions/default/*) \
 	$(wildcard files/build/versions/dockers/$(basename $(docker))/*) \
 	$(foreach docker_file, $($(docker)_FILES), $(addprefix $(if $($(docker_file)_PATH), $($(docker_file)_PATH), $(FILES_PATH))/, $(docker_file))) ))
 $(foreach docker, $(filter $(SONIC_DOCKER_DBG_IMAGES), $(1)), \
-	$(eval $(docker)_DEP_FILES+=$(wildcard files/build/versions/default/*) \
+	$(eval $(docker)_DEP_FILES+=$(DOCKER_FINALIZE_DEP_FILES) $(wildcard files/build/versions/default/*) \
 	$(wildcard files/build/versions/dockers/$(patsubst %-$(DBG_IMAGE_MARK).gz,%,$(docker))/*) \
 	$(foreach docker_file, $($(docker)_FILES), $(addprefix $(if $($(docker_file)_PATH), $($(docker_file)_PATH), $(FILES_PATH))/, $(docker_file))) ))
 $(addsuffix .$(3),$(addprefix $(2)/, $(1))) : $(2)/%.$(3) : \
