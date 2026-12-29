@@ -32,8 +32,9 @@ rm -rf /sonic/target /ssh
 rm -rf /tmp/*
 rm -rf /debs /python-wheels  ~/.cache
 if [[ "$IMAGENAME" == host-image ]]; then
-    # docker load has already populated the host image's Docker store.
-    /usr/local/share/buildinfo/scripts/remove_host_python_caches / || exit $?
+    # A failed scan must not prevent the build hooks from being disabled.
+    /usr/local/share/buildinfo/scripts/remove_host_python_caches / ||
+        echo "Warning: host Python cache cleanup was incomplete" >&2
 else
     find / | grep -E "__pycache__" | xargs rm -rf
 fi
