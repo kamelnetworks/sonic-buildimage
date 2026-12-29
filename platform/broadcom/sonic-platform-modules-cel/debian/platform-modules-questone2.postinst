@@ -1,22 +1,11 @@
 depmod -a
 
-fresh_warm_install=
-if [ "${1:-}" = configure ] && [ -z "${2:-}" ]; then
-    case " $(cat /proc/cmdline) " in
-        *" SONIC_BOOT_TYPE=warm "*) fresh_warm_install=yes ;;
-    esac
-fi
-
+# pybuild already installs sonic_platform in this package.
+# Add the native WantedBy link without handing over to the SysV installer.
 unit=platform-modules-questone2.service
-if [ "$fresh_warm_install" = yes ]; then
-    # The package ships one local wheel with no Python package dependencies.
-    pip3 install --no-index --no-deps /usr/share/sonic/device/x86_64-cel_questone_2-r0/sonic_platform-1.0-py3-none-any.whl
-
-    # Starting the newly installed unit loads it on demand. A package upgrade
-    # may replace an already loaded unit, so keep the reload on that path.
-    systemctl --no-reload enable "$unit"
+if [ -z "${2:-}" ]; then
+    systemctl --no-reload add-wants multi-user.target "$unit"
 else
-    /usr/local/bin/platform_api_mgnt.sh install
-    systemctl enable "$unit"
+    systemctl add-wants multi-user.target "$unit"
 fi
 systemctl start "$unit"
