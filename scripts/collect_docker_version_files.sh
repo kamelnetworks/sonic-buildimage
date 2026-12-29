@@ -35,7 +35,15 @@ export DOCKER_CLI_EXPERIMENTAL=enabled
 if docker container inspect $DOCKER_IMAGE > /dev/null 2>&1; then
     docker container rm $DOCKER_IMAGE > /dev/null
 fi
-docker create --name $DOCKER_CONTAINER --entrypoint /bin/bash $DOCKER_IMAGE_TAG
+container_id=$(docker create --name "$DOCKER_CONTAINER" --entrypoint /bin/bash "$DOCKER_IMAGE_TAG") || exit $?
+temporary_tag=
+cleanup_buildinfo() {
+    docker container rm "$container_id" || true
+    if [[ -n "$temporary_tag" ]]; then
+        docker rmi "$temporary_tag" || true
+    fi
+}
+trap cleanup_buildinfo EXIT
 docker cp -L $DOCKER_CONTAINER:/etc/os-release $TARGET_VERSIONS_PATH/
 docker cp -L $DOCKER_CONTAINER:/usr/local/share/buildinfo/pre-versions $TARGET_VERSIONS_PATH/
 docker cp -L $DOCKER_CONTAINER:/usr/local/share/buildinfo/post-versions $TARGET_VERSIONS_PATH/
@@ -52,10 +60,10 @@ CACHE_ENCODE_FILE=${DOCKER_PATH}/vcache/cache.base64
 rm -rf target/vcache/${DOCKER_IMAGE_NAME}
 rm -f ${CACHE_ENCODE_FILE}
 
-docker tag ${DOCKER_IMAGE_TAG} tmp-${DOCKER_IMAGE_TAG}
+docker tag "$DOCKER_IMAGE_TAG" "tmp-$DOCKER_IMAGE_TAG" || exit $?
+temporary_tag="tmp-$DOCKER_IMAGE_TAG"
 DOCKER_BUILDKIT=1 docker build -f ${DOCKER_PATH}/Dockerfile.cleanup  --target output -o target/vcache/${DOCKER_IMAGE_NAME} ${DOCKER_PATH}
-DOCKER_BUILDKIT=1 docker build -f ${DOCKER_PATH}/Dockerfile.cleanup  --no-cache --target final --tag ${DOCKER_IMAGE_TAG} ${DOCKER_PATH} || exit $?
-docker rmi tmp-${DOCKER_IMAGE_TAG}
+DOCKER_BUILDKIT=1 docker build -f ${DOCKER_PATH}/Dockerfile.cleanup  --progress=plain --no-cache --target final --tag ${DOCKER_IMAGE_TAG} ${DOCKER_PATH} || exit $?
 docker cp -L $DOCKER_CONTAINER:/usr/local/share/buildinfo/log ${BUILD_LOG_PATH}/
 
 # Decode the cache content into gz format (legacy path: when an encoded blob
@@ -106,5 +114,3 @@ if [[ ! -z ${SONIC_VERSION_CACHE} && -s ${LOCAL_CACHE_FILE} ]]; then
 		fi
 	fi
 fi
-
-docker container rm $DOCKER_CONTAINER

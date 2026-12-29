@@ -1,0 +1,6 @@
+#!/bin/bash
+
+root=${1:?root directory required}
+root=${root%/}
+find "${root:-/}" -path "$root/var/lib/docker" -prune -o \
+    -name '*__pycache__*' -prune -exec rm -rf -- {} +

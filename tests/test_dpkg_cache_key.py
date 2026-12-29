@@ -159,6 +159,22 @@ class DpkgCacheKeyTest(unittest.TestCase):
         for old, new in zip(before, image_hashes()):
             self.assertNotEqual(old, new)
 
+    def test_host_cleanup_change_invalidates_rootfs_key(self):
+        target = "target/sonic-marvell-teralynx.bin__marvell-teralynx__rfs.squashfs.dep"
+        hook = "src/sonic-build-hooks/scripts/post_run_cleanup"
+        cleanup = "src/sonic-build-hooks/scripts/remove_host_python_caches"
+
+        def rootfs_hash():
+            self.make(target)
+            inputs = (self.tree / target).read_text().split()
+            self.assertIn(hook, inputs)
+            self.assertIn(cleanup, inputs)
+            return (self.tree / (target + ".sha")).read_text()
+
+        before = rootfs_hash()
+        self.touch(cleanup)
+        self.assertNotEqual(before, rootfs_hash())
+
     def test_submodule_change_invalidates_key(self):
         listing, before = self.smdep_hash()
         self.assertEqual(listing.split(), ['scripts/caclmgrd', 'setup.py'])

@@ -46,7 +46,7 @@ python3() {
     fi
 }
 """
-    subprocess.run(
+    return subprocess.run(
         ["sh", "-c", probe + "set -e;" + command],
         env={**os.environ, "MODULE_DIR": str(module_dir), "TEST_PYTHON": sys.executable},
         check=True,
@@ -97,3 +97,58 @@ def test_precompiled_module_is_deterministic_and_rejects_stale_code(tmp_path):
     source.write_text('VALUE = "new"\n')
     os.utime(source, (2000, 2000))
     assert import_value(tmp_path) == "new"
+
+
+def test_compile_failure_names_file_and_keeps_good_bytecode(tmp_path):
+    (tmp_path / "bad.py").write_text("def invalid(\n")
+    good = tmp_path / "good.py"
+    good.write_text("VALUE = 1\n")
+
+    result = run_final_compile(tmp_path)
+
+    assert "bad.py" in result.stderr
+    assert "SyntaxError" in result.stderr
+    assert Path(importlib.util.cache_from_source(str(good))).is_file()
+
+
+def test_failed_finalization_removes_container_and_temporary_tag(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text("""#!/bin/sh
+echo "$*" >> "$DOCKER_CALLS"
+case "$1 $2" in
+    "container inspect") exit 1 ;;
+esac
+case "$1" in
+    create) echo fixture-container-id ;;
+    build)
+        case " $* " in
+            *" --target final "*) exit 37 ;;
+        esac ;;
+esac
+""")
+    docker.chmod(0o755)
+    j2 = bin_dir / "j2"
+    j2.write_text("#!/bin/sh\nexit 0\n")
+    j2.chmod(0o755)
+    hooks = tmp_path / "src/sonic-build-hooks/scripts"
+    hooks.mkdir(parents=True)
+    (hooks / "utils.sh").touch()
+    calls = tmp_path / "docker-calls"
+
+    result = subprocess.run(
+        ["bash", ROOT / "scripts/collect_docker_version_files.sh",
+         "docker-orchagent", "target", "docker-orchagent:test", ".", "Dockerfile"],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+             "DOCKER_CALLS": str(calls)},
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 37, result.stderr
+    assert calls.read_text().splitlines()[-2:] == [
+        "container rm fixture-container-id",
+        "rmi tmp-docker-orchagent:test",
+    ]

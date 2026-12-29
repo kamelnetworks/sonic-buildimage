@@ -31,7 +31,12 @@ fi
 rm -rf /sonic/target /ssh
 rm -rf /tmp/*
 rm -rf /debs /python-wheels  ~/.cache
-find / | grep -E "__pycache__" | xargs rm -rf
+if [[ "$IMAGENAME" == host-image ]]; then
+    # docker load has already populated the host image's Docker store.
+    /usr/local/share/buildinfo/scripts/remove_host_python_caches / || exit $?
+else
+    find / | grep -E "__pycache__" | xargs rm -rf
+fi
 
 rm -rf $BUILD_VERSION_PATH/*
 
