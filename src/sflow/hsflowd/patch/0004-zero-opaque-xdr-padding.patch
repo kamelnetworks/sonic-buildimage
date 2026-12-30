@@ -1,0 +1,12 @@
+diff --git a/src/sflow/sflow_xdr.c b/src/sflow/sflow_xdr.c
+--- a/src/sflow/sflow_xdr.c
++++ b/src/sflow/sflow_xdr.c
+@@ -56,6 +56,8 @@ extern "C" {
+       SFD_ASSERT(buf->cursor < SFD_MAX_SAMPLE_QUADS-1);
+       buf->xdr[buf->cursor] = 0; // Clear the 'landing pad' (so any pad bytes are 00s).
+       memcpy(ptr, data, len);
++      // That word is past the end: also clear the pad bytes in the last word.
++      memset(ptr + len, 0, (quads << 2) - len);
+     }
+   }
+ 
