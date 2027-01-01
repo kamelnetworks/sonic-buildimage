@@ -18,6 +18,7 @@ DOCKER_PATH=$4
 DOCKER_FILE=$5
 
 [ -z "$TARGET_PATH" ] && TARGET_PATH=./target
+[ -z "$DOCKER_FILE" ] && DOCKER_FILE=${DOCKER_PATH}/Dockerfile
 
 DOCKER_IMAGE_NAME=$(echo $DOCKER_IMAGE | cut -d: -f1 | sed "s/-$DOCKER_USERNAME\$//")
 #Create the container specific to the user tag and slave tag
@@ -62,8 +63,8 @@ rm -f ${CACHE_ENCODE_FILE}
 
 docker tag "$DOCKER_IMAGE_TAG" "tmp-$DOCKER_IMAGE_TAG" || exit $?
 temporary_tag="tmp-$DOCKER_IMAGE_TAG"
-DOCKER_BUILDKIT=1 docker build -f ${DOCKER_PATH}/Dockerfile.cleanup  --target output -o target/vcache/${DOCKER_IMAGE_NAME} ${DOCKER_PATH}
-DOCKER_BUILDKIT=1 docker build -f ${DOCKER_PATH}/Dockerfile.cleanup  --progress=plain --no-cache --target final --tag ${DOCKER_IMAGE_TAG} ${DOCKER_PATH} || exit $?
+DOCKER_BUILDKIT=1 docker build -f "${DOCKER_FILE}.cleanup"  --target output -o target/vcache/${DOCKER_IMAGE_NAME} ${DOCKER_PATH}
+DOCKER_BUILDKIT=1 docker build -f "${DOCKER_FILE}.cleanup"  --progress=plain --no-cache --target final --tag ${DOCKER_IMAGE_TAG} ${DOCKER_PATH} || exit $?
 docker cp -L $DOCKER_CONTAINER:/usr/local/share/buildinfo/log ${BUILD_LOG_PATH}/
 
 # Decode the cache content into gz format (legacy path: when an encoded blob
