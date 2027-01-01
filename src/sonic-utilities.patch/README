@@ -183,3 +183,8 @@ eligible for that probe if the live route has a matching source on a directly
 connected LAG in the same VRF. Explicit or inherited update-source settings
 still take precedence. Interface-name neighbours and link-local peers cannot
 qualify through implicit source discovery.
+
+0024 adds 'counterpoll buffer_pool_occupancy enable|disable|interval' (#368).
+It changes only the requested CONFIG_DB field and uses the existing show row.
+The accepted interval is 100..2147483647 ms, matching the occupancy YANG leaf
+and syncd's signed parser. Setting the interval alone does not enable polling.
