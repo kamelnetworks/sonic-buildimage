@@ -169,3 +169,43 @@ esac
         "container rm fixture-container-id",
         "rmi tmp-docker-orchagent:test",
     ]
+
+
+@pytest.mark.parametrize(("dockerfile_args", "cleanup_file"), [
+    (["ctx/Dockerfile"], "ctx/Dockerfile.cleanup"),
+    (["ctx/Dockerfile-dbg"], "ctx/Dockerfile-dbg.cleanup"),
+    ([], "ctx/Dockerfile.cleanup"),
+], ids=["release", "debug", "default"])
+def test_finalization_builds_the_generated_cleanup_file(tmp_path, dockerfile_args, cleanup_file):
+    (tmp_path / "ctx").mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    # Like docker build, fail when the file named by -f does not exist.
+    docker.write_text("""#!/bin/sh
+case "$1 $2" in
+    "container inspect") exit 1 ;;
+    "build -f") echo "$3" >> "$BUILD_FILES"; test -f "$3" ;;
+esac
+""")
+    docker.chmod(0o755)
+    j2 = bin_dir / "j2"
+    j2.write_text("#!/bin/sh\nexit 0\n")
+    j2.chmod(0o755)
+    hooks = tmp_path / "src/sonic-build-hooks/scripts"
+    hooks.mkdir(parents=True)
+    (hooks / "utils.sh").touch()
+    build_files = tmp_path / "build-files"
+
+    result = subprocess.run(
+        ["bash", ROOT / "scripts/collect_docker_version_files.sh",
+         "docker-database", "target", "docker-database:test", "ctx", *dockerfile_args],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+             "BUILD_FILES": str(build_files), "SONIC_VERSION_CACHE": ""},
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert build_files.read_text().splitlines() == [cleanup_file, cleanup_file]
