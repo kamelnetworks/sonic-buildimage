@@ -1,0 +1,144 @@
+From 5d7066ac709cd9923800c913a9cbf8158a26f2dd Mon Sep 17 00:00:00 2001
+From: Codex <noreply@openai.com>
+Date: Fri, 1 Jan 2027 01:40:38 +0000
+Subject: [PATCH] Add counterpoll commands for buffer pool occupancy
+
+Use the intersection of the occupancy schema and the signed interval parser in syncd. Keep status and interval updates independent.
+
+Co-Authored-By: Codex <noreply@openai.com>
+---
+ counterpoll/main.py       | 35 ++++++++++++++++++++++++++++++++++
+ doc/Command-Reference.md  | 22 +++++++++++++++++++++
+ tests/counterpoll_test.py | 40 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 97 insertions(+)
+
+diff --git a/counterpoll/main.py b/counterpoll/main.py
+index 9fc1a76..851eb4f 100755
+--- a/counterpoll/main.py
++++ b/counterpoll/main.py
+@@ -363,6 +363,41 @@ def watermark_disable(ctx):
+     ctx.obj.mod_entry("FLEX_COUNTER_TABLE", BUFFER_POOL_WATERMARK, fc_info)
+
+
++# Buffer pool occupancy counter commands
++@cli.group(name='buffer_pool_occupancy')
++@click.option('-n', '--namespace', help='Namespace name',
++              required=False,
++              type=click.Choice(get_valid_namespace_choices()),
++              default=multi_asic.get_current_namespace())
++@click.pass_context
++def buffer_pool_occupancy(ctx, namespace):
++    """Configure buffer pool occupancy polling. Setting the interval alone does not enable polling."""
++    ctx.obj = connect_to_db(namespace)
++
++
++@buffer_pool_occupancy.command(name='interval')
++# Match the occupancy YANG leaf and syncd's signed-integer parser.
++@click.argument('poll_interval', type=click.IntRange(100, 2147483647))
++@click.pass_context
++def buffer_pool_occupancy_interval(ctx, poll_interval):
++    """Set the interval in milliseconds. This does not enable polling."""
++    ctx.obj.mod_entry(CFG_FLEX_COUNTER_TABLE, BUFFER_POOL_OCCUPANCY, {'POLL_INTERVAL': poll_interval})
++
++
++@buffer_pool_occupancy.command(name='enable')
++@click.pass_context
++def buffer_pool_occupancy_enable(ctx):
++    """Enable buffer pool occupancy polling."""
++    ctx.obj.mod_entry(CFG_FLEX_COUNTER_TABLE, BUFFER_POOL_OCCUPANCY, {'FLEX_COUNTER_STATUS': ENABLE})
++
++
++@buffer_pool_occupancy.command(name='disable')
++@click.pass_context
++def buffer_pool_occupancy_disable(ctx):
++    """Disable buffer pool occupancy polling."""
++    ctx.obj.mod_entry(CFG_FLEX_COUNTER_TABLE, BUFFER_POOL_OCCUPANCY, {'FLEX_COUNTER_STATUS': DISABLE})
++
++
+ # ACL counter commands
+ @cli.group()
+ @click.option('-n', '--namespace', help='Namespace name',
+diff --git a/doc/Command-Reference.md b/doc/Command-Reference.md
+index 8017502..414cabf 100644
+--- a/doc/Command-Reference.md
++++ b/doc/Command-Reference.md
+@@ -12807,6 +12807,28 @@ Optionally, you can specify an interface name in order to display only that part
+ This sub-section explains the following buffer pool parameters that can be displayed using "show buffer_pool" command.
+ 1) buffer pool watermark
+ 2) buffer pool persistent-watermark
++3) current buffer pool occupancy
++
++**counterpoll buffer_pool_occupancy**
++
++These commands enable or disable current buffer pool occupancy polling, or set
++the polling interval. The interval accepts 100 through 2147483647 milliseconds
++and defaults to 10000 milliseconds. Setting the interval alone does not enable polling.
++
++- Usage:
++  ```
++  counterpoll buffer_pool_occupancy enable
++  counterpoll buffer_pool_occupancy disable
++  counterpoll buffer_pool_occupancy interval <milliseconds>
++  ```
++
++- Example:
++  ```
++  sudo counterpoll buffer_pool_occupancy interval 2000
++  sudo counterpoll buffer_pool_occupancy enable
++  counterpoll show
++  show buffer_pool occupancy
++  ```
+
+ **show buffer_pool watermark**
+
+diff --git a/tests/counterpoll_test.py b/tests/counterpoll_test.py
+index c58ff1b..2357efd 100644
+--- a/tests/counterpoll_test.py
++++ b/tests/counterpoll_test.py
+@@ -90,6 +90,46 @@ class TestCounterpoll(object):
+                 if line.startswith("BUFFER_POOL_OCCUPANCY")]
+         assert rows == [["BUFFER_POOL_OCCUPANCY", "2300", status]]
+
++    @pytest.mark.parametrize(
++        "command, initial, updates, expected",
++        [
++            (["enable"], {"POLL_INTERVAL": "2300"}, {"FLEX_COUNTER_STATUS": "enable"},
++             ["2300", "enable"]),
++            (["disable"], {"FLEX_COUNTER_STATUS": "enable"}, {"FLEX_COUNTER_STATUS": "disable"},
++             ["default (10000)", "disable"]),
++            (["interval", "100"], {}, {"POLL_INTERVAL": 100}, ["100", "disable"]),
++            (["interval", "2147483647"], {"FLEX_COUNTER_STATUS": "enable"},
++             {"POLL_INTERVAL": 2147483647}, ["2147483647", "enable"]),
++            (["interval", "99"], {"POLL_INTERVAL": "2300", "FLEX_COUNTER_STATUS": "enable"},
++             None, ["2300", "enable"]),
++            (["interval", "2147483648"], {"POLL_INTERVAL": "2300"}, None, ["2300", "disable"]),
++        ],
++    )
++    def test_buffer_pool_occupancy_command(self, command, initial, updates, expected):
++        key = ("FLEX_COUNTER_TABLE", "BUFFER_POOL_OCCUPANCY")
++        row = dict(initial)
++        configdb = mock.Mock()
++        configdb.get_entry.side_effect = lambda *args: row if args == key else {}
++        configdb.mod_entry.side_effect = lambda table, group, fields: row.update(fields)
++        runner = CliRunner()
++        with mock.patch.object(counterpoll, "connect_to_db", return_value=configdb), \
++                mock.patch.object(counterpoll, "is_dpu", return_value=False):
++            result = runner.invoke(counterpoll.cli, ["buffer_pool_occupancy", *command])
++            if updates is None:
++                assert result.exit_code == 2, result.output
++                assert "is not in the range" in result.output
++                configdb.mod_entry.assert_not_called()
++            else:
++                assert result.exit_code == 0, result.output
++                configdb.mod_entry.assert_called_once_with(*key, updates)
++
++            show = runner.invoke(counterpoll.cli, ["show"])
++
++        assert show.exit_code == 0, show.output
++        rows = [line.split(None, 1)[1].rsplit(None, 1) for line in show.output.splitlines()
++                if line.startswith("BUFFER_POOL_OCCUPANCY")]
++        assert rows == [expected]
++
+     @mock.patch('counterpoll.main.device_info.get_platform_info')
+     def test_show_dpu(self, mock_get_platform_info):
+         mock_get_platform_info.return_value = {'switch_type': 'dpu'}

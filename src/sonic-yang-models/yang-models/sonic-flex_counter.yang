@@ -79,7 +79,10 @@ module sonic-flex_counter {
                 }
                 leaf POLL_INTERVAL {
                     description "Buffer pool occupancy polling interval in milliseconds";
-                    type poll_interval;
+                    type poll_interval {
+                        // syncd parses the interval as a signed integer.
+                        range 100..2147483647;
+                    }
                 }
             }
 
