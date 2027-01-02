@@ -1,0 +1,110 @@
+diff --git a/sonic-xcvrd/tests/test_cmis_deinit_wait.py b/sonic-xcvrd/tests/test_cmis_deinit_wait.py
+new file mode 100644
+index 0000000..d1f661c
+--- /dev/null
++++ b/sonic-xcvrd/tests/test_cmis_deinit_wait.py
+@@ -0,0 +1,84 @@
++"""Regression test for kamelnetworks/sonic-buildimage#400.
++
++The wait after a forced datapath deinit must cover the module's DPDeinit time.
++When host_tx_ready goes false and then true again within a few milliseconds (swss
++restart), the state machine waits for the datapath that it has just deinitialized.
++A 400ZR module advertising 5 ms Tx turn-off and 5 s DPDeinit used all its retries
++in about half a second and stayed in FAILED with its datapath down.
++"""
++
++import datetime
++import sys
++import types
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++try:
++    from swsscommon import swsscommon  # noqa: F401
++except ImportError:
++    # The upstream daemon tests run after a SONiC build.  In the fork unit-test
++    # job only the Python tree is available, so provide the symbols xcvrd uses.
++    package = types.ModuleType('swsscommon')
++    module = types.ModuleType('swsscommon.swsscommon')
++    module.CFG_PORT_TABLE_NAME = 'PORT'
++    module.APP_PORT_TABLE_NAME = 'PORT_TABLE'
++    module.STATE_PORT_TABLE_NAME = 'PORT_TABLE'
++    module.DEL_COMMAND = 'DEL_COMMAND'
++    module.SET_COMMAND = 'SET_COMMAND'
++    module.FieldValuePairs = lambda pairs: list(pairs)
++    module.Table = MagicMock()
++    module.ProducerStateTable = MagicMock()
++    module.SubscriberStateTable = MagicMock()
++    module.Select = MagicMock()
++    module.SonicDBConfig = MagicMock()
++    module.SonicV2Connector = MagicMock()
++    module.DBConnector = MagicMock()
++    module.ConfigDBConnector = MagicMock()
++    package.swsscommon = module
++    sys.modules['swsscommon'] = package
++    sys.modules['swsscommon.swsscommon'] = module
++
++import xcvrd.xcvrd  # noqa: F401  (import first: xcvrd.cmis imports it back)
++from xcvrd.cmis import CmisManagerTask
++
++
++@pytest.mark.parametrize('txoff_ms, deinit_ms, expected_secs', [
++    (5.0, 5000.0, 5.0),     # 400ZR: the DPDeinit time dominates
++    (500.0, 10.0, 0.5),     # slow Tx turn-off still respected
++])
++def test_wait_covers_datapath_deinit(txoff_ms, deinit_ms, expected_secs):
++    api = MagicMock()
++    api.get_datapath_tx_turnoff_duration.return_value = txoff_ms
++    api.get_datapath_deinit_duration.return_value = deinit_ms
++    api.get_media_lane_count.return_value = 1
++    api.get_media_lane_assignment_option.return_value = 1
++
++    task = CmisManagerTask.__new__(CmisManagerTask)
++    for name in ('log_notice', 'log_error', 'post_port_active_apsel_to_db',
++                 'update_port_transceiver_status_table_sw_cmis_state'):
++        setattr(task, name, MagicMock())
++    task.is_fast_reboot_enabled_for_lport = MagicMock(return_value=False)
++    task.is_decommission_required = MagicMock(return_value=False)
++    task.is_decomm_lead_lport = MagicMock(return_value=False)
++    task.is_decomm_pending = MagicMock(return_value=False)
++    task.get_cmis_max_host_lanes_mask = MagicMock(return_value=0xff)
++    task.get_cmis_host_lanes_mask = MagicMock(return_value=0xff)
++    task.get_cmis_media_lanes_mask = MagicMock(return_value=0x1)
++    port = {'api': api, 'host_lane_count': 8, 'speed': 400000, 'subport': 0,
++            'host_tx_ready': 'false', 'admin_status': 'up', 'forced_tx_disabled': False}
++    task.port_dict = {'Ethernet0': port}
++
++    def remaining():
++        return (port['cmis_expired'] - datetime.datetime.now()).total_seconds()
++
++    with patch('xcvrd.cmis.cmis_manager_task.common.get_cmis_application_desired', return_value=1):
++        # Host not ready: the datapath is deinitialized and Tx turned off
++        assert task.handle_cmis_inserted_state('Ethernet0') is False
++        api.set_datapath_deinit.assert_called_once_with(0xff)
++        assert expected_secs - 0.2 < remaining() <= expected_secs + 0.1
++
++        # Host ready again at once: the re-armed timer must cover the same wait
++        port['host_tx_ready'] = 'true'
++        assert task.handle_cmis_inserted_state('Ethernet0') is True
++        assert expected_secs - 0.2 < remaining() <= expected_secs + 0.1
+diff --git a/sonic-xcvrd/xcvrd/cmis/cmis_manager_task.py b/sonic-xcvrd/xcvrd/cmis/cmis_manager_task.py
+index 443bec9..f5c4203 100644
+--- a/sonic-xcvrd/xcvrd/cmis/cmis_manager_task.py
++++ b/sonic-xcvrd/xcvrd/cmis/cmis_manager_task.py
+@@ -956,9 +956,13 @@ class CmisManagerTask(threading.Thread):
+                 # Force DataPath re-init
+                 api.tx_disable_channel(media_lanes_mask, True)
+                 self.port_dict[lport]['forced_tx_disabled'] = True
+-                txoff_duration = self.get_cmis_dp_tx_turnoff_duration_secs(api)
++                # Both DataPathDeinit and Tx disable were requested above. The datapath can stay in
++                # DataPathDeinit for up to the advertised DPDeinit duration, which on coherent
++                # modules is far longer than the Tx turn-off time.
++                txoff_duration = max(self.get_cmis_dp_tx_turnoff_duration_secs(api),
++                                     self.get_cmis_dp_deinit_duration_secs(api))
+                 self.port_dict[lport]['txoff_duration'] = txoff_duration
+-                self.log_notice("{}: Tx turn off duration {} secs".format(lport, txoff_duration))
++                self.log_notice("{}: DataPath deinit/Tx turn off duration {} secs".format(lport, txoff_duration))
+                 self.update_cmis_state_expiration_time(lport, txoff_duration)
+                 self.post_port_active_apsel_to_db(api, lport, host_lanes_mask, reset_apsel=True)
+             self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_READY)
