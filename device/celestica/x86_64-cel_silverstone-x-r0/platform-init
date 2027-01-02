@@ -1,0 +1,8 @@
+#!/bin/sh
+# Run by docker-init in the swss container, before orchagent starts.
+#
+# sFlow drop notifications need a CPU queue that is served by the user-space
+# RX ring (rxring 3 in config_32x400G_silverstone-x.yaml, queues 42-46).
+# On other queues the dropped packets enter Linux as normal traffic, without
+# a rate limit. The SDK rejects orchagent's default, 47, and 46 is in use.
+cp /usr/share/sonic/platform/sflow_mod.json /usr/share/sonic/templates/sflow_mod.json
