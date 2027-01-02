@@ -1,9 +1,9 @@
 diff --git a/sonic-xcvrd/tests/test_cmis_deinit_wait.py b/sonic-xcvrd/tests/test_cmis_deinit_wait.py
 new file mode 100644
-index 0000000..d1f661c
+index 0000000..811e8fb
 --- /dev/null
 +++ b/sonic-xcvrd/tests/test_cmis_deinit_wait.py
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,142 @@
 +"""Regression test for kamelnetworks/sonic-buildimage#400.
 +
 +The wait after a forced datapath deinit must cover the module's DPDeinit time.
@@ -47,52 +47,120 @@ index 0000000..d1f661c
 +
 +import xcvrd.xcvrd  # noqa: F401  (import first: xcvrd.cmis imports it back)
 +from xcvrd.cmis import CmisManagerTask
++from xcvrd.xcvrd_utilities.port_event_helper import PortChangeEvent
 +
 +
-+@pytest.mark.parametrize('txoff_ms, deinit_ms, expected_secs', [
-+    (5.0, 5000.0, 5.0),     # 400ZR: the DPDeinit time dominates
-+    (500.0, 10.0, 0.5),     # slow Tx turn-off still respected
-+])
-+def test_wait_covers_datapath_deinit(txoff_ms, deinit_ms, expected_secs):
++class Clock:
++    """Stands in for the datetime module inside cmis_manager_task."""
++    timedelta = datetime.timedelta
++
++    def __init__(self):
++        self.time = datetime.datetime(2027, 1, 1)
++        self.datetime = self
++
++    def now(self):
++        return self.time
++
++    def advance(self, seconds):
++        self.time += datetime.timedelta(seconds=seconds)
++
++
++@pytest.fixture
++def clock():
++    fake = Clock()
++    with patch('xcvrd.cmis.cmis_manager_task.datetime', fake), \
++            patch('xcvrd.cmis.cmis_manager_task.common.get_cmis_application_desired', return_value=1):
++        yield fake
++
++
++def make_task(txoff_ms, deinit_ms):
 +    api = MagicMock()
 +    api.get_datapath_tx_turnoff_duration.return_value = txoff_ms
 +    api.get_datapath_deinit_duration.return_value = deinit_ms
 +    api.get_media_lane_count.return_value = 1
 +    api.get_media_lane_assignment_option.return_value = 1
++    api.is_coherent_module.return_value = False
 +
 +    task = CmisManagerTask.__new__(CmisManagerTask)
 +    for name in ('log_notice', 'log_error', 'post_port_active_apsel_to_db',
-+                 'update_port_transceiver_status_table_sw_cmis_state'):
++                 'update_port_transceiver_status_table_sw_cmis_state', 'clear_decomm_pending'):
 +        setattr(task, name, MagicMock())
-+    task.is_fast_reboot_enabled_for_lport = MagicMock(return_value=False)
-+    task.is_decommission_required = MagicMock(return_value=False)
-+    task.is_decomm_lead_lport = MagicMock(return_value=False)
-+    task.is_decomm_pending = MagicMock(return_value=False)
++    for name in ('is_fast_reboot_enabled_for_lport', 'is_decommission_required',
++                 'is_decomm_lead_lport', 'is_decomm_pending', 'check_datapath_state'):
++        setattr(task, name, MagicMock(return_value=False))
++    task.is_cmis_application_update_required = MagicMock(return_value=True)
 +    task.get_cmis_max_host_lanes_mask = MagicMock(return_value=0xff)
 +    task.get_cmis_host_lanes_mask = MagicMock(return_value=0xff)
 +    task.get_cmis_media_lanes_mask = MagicMock(return_value=0x1)
 +    port = {'api': api, 'host_lane_count': 8, 'speed': 400000, 'subport': 0,
-+            'host_tx_ready': 'false', 'admin_status': 'up', 'forced_tx_disabled': False}
++            'host_tx_ready': 'false', 'admin_status': 'up', 'forced_tx_disabled': False,
++            'cmis_retries': 0}
 +    task.port_dict = {'Ethernet0': port}
++    return task, port, api
 +
-+    def remaining():
-+        return (port['cmis_expired'] - datetime.datetime.now()).total_seconds()
 +
-+    with patch('xcvrd.cmis.cmis_manager_task.common.get_cmis_application_desired', return_value=1):
-+        # Host not ready: the datapath is deinitialized and Tx turned off
-+        assert task.handle_cmis_inserted_state('Ethernet0') is False
-+        api.set_datapath_deinit.assert_called_once_with(0xff)
-+        assert expected_secs - 0.2 < remaining() <= expected_secs + 0.1
++@pytest.mark.parametrize('txoff_ms, deinit_ms, wait', [
++    (5.0, 5000.0, 5.0),     # 400ZR: the DPDeinit time dominates
++    (500.0, 10.0, 0.5),     # slow Tx turn-off still respected
++])
++def test_no_retry_before_datapath_deinit_time(clock, txoff_ms, deinit_ms, wait):
++    task, port, api = make_task(txoff_ms, deinit_ms)
 +
-+        # Host ready again at once: the re-armed timer must cover the same wait
-+        port['host_tx_ready'] = 'true'
-+        assert task.handle_cmis_inserted_state('Ethernet0') is True
-+        assert expected_secs - 0.2 < remaining() <= expected_secs + 0.1
++    # Host not ready: the datapath is deinitialized and Tx turned off
++    assert task.handle_cmis_inserted_state('Ethernet0') is False
++    api.set_datapath_deinit.assert_called_once_with(0xff)
++
++    # Host ready again much later: the timer is armed again for the whole wait
++    clock.advance(100)
++    port['host_tx_ready'] = 'true'
++    assert task.handle_cmis_inserted_state('Ethernet0') is True
++
++    # Still in DataPathDeinit: no retry until the advertised time has passed
++    clock.advance(wait - 0.1)
++    assert task.handle_cmis_dp_pre_init_check_state('Ethernet0') is False
++    assert port['cmis_retries'] == 0
++    clock.advance(0.2)
++    assert task.handle_cmis_dp_pre_init_check_state('Ethernet0') is False
++    assert port['cmis_retries'] == 1
++
++
++def test_continues_as_soon_as_datapath_is_down(clock):
++    task, port, _ = make_task(5.0, 5000.0)
++    task.handle_cmis_inserted_state('Ethernet0')
++    port['host_tx_ready'] = 'true'
++    task.handle_cmis_inserted_state('Ethernet0')
++
++    task.check_datapath_state.return_value = True
++    assert task.handle_cmis_dp_pre_init_check_state('Ethernet0') is True
++    assert port['forced_tx_disabled'] is False
++    assert port['cmis_retries'] == 0
++
++
++def test_replacement_module_does_not_inherit_the_wait(clock):
++    task, port, _ = make_task(5.0, 5000.0)
++    task.handle_cmis_inserted_state('Ethernet0')
++    assert port['forced_tx_disabled'] is True
++
++    event = PortChangeEvent('Ethernet0', 1, 0, PortChangeEvent.PORT_DEL, {},
++                            'STATE_DB', 'TRANSCEIVER_INFO')
++    task.port_obj_dict = {1: MagicMock()}
++    task.on_port_update_event(event)
++    assert port['forced_tx_disabled'] is False
 diff --git a/sonic-xcvrd/xcvrd/cmis/cmis_manager_task.py b/sonic-xcvrd/xcvrd/cmis/cmis_manager_task.py
-index 443bec9..f5c4203 100644
+index 443bec9..601a1c3 100644
 --- a/sonic-xcvrd/xcvrd/cmis/cmis_manager_task.py
 +++ b/sonic-xcvrd/xcvrd/cmis/cmis_manager_task.py
-@@ -956,9 +956,13 @@ class CmisManagerTask(threading.Thread):
+@@ -191,6 +191,9 @@ class CmisManagerTask(threading.Thread):
+             # remove the lport from port_dict.
+             if lport in self.port_dict:
+                 self.update_port_transceiver_status_table_sw_cmis_state(lport, CMIS_STATE_REMOVED)
++                if port_change_event.table_name == 'TRANSCEIVER_INFO':
++                    # A replacement module must not inherit the pending wait of the removed one
++                    self.port_dict[lport]['forced_tx_disabled'] = False
+ 
+             if port_change_event.db_name == 'CONFIG_DB' and port_change_event.table_name == 'PORT':
+                 self.clear_decomm_pending(lport)
+@@ -956,9 +959,13 @@ class CmisManagerTask(threading.Thread):
                  # Force DataPath re-init
                  api.tx_disable_channel(media_lanes_mask, True)
                  self.port_dict[lport]['forced_tx_disabled'] = True
