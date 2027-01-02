@@ -13,6 +13,7 @@ nodes:
     ilpm_enable: "1"
     forward_profile: "IFCS_FORWARD_PROFILE_ID_PROFILE_E"
     ecn_stats_enable: "1"
+    viz_bdc_enable: "1"
     txring:
     - txring_id: "0"
       desc_count: "1024"
